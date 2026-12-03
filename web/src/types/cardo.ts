@@ -9,25 +9,6 @@
 
 export type Severity = "ok" | "warn" | "critical" | "unknown";
 
-export type Plane = "yang" | "yin";
-
-export type EndpointKind =
-  | "cloudflare_ingress"
-  | "tailscale_serve"
-  | "local_service"
-  | "remote_node"
-  | "portal_site"
-  | "mcp_upstream"
-  | "model_upstream";
-
-export type TransportKind =
-  | "http"
-  | "https"
-  | "sse"
-  | "streamable_http"
-  | "tcp"
-  | "unix_socket";
-
 export type HealthStatus = "healthy" | "degraded" | "unhealthy" | "unknown";
 
 export type StreamKind =
@@ -108,34 +89,8 @@ export type SlotLifecycleState =
   | "disabled";
 
 // ---------------------------------------------------------------------------
-// Three Core Primitives: Endpoint, Policy, StreamEvent
+// Stream Event Wire Primitive
 // ---------------------------------------------------------------------------
-
-export interface Endpoint {
-  id: string;
-  kind: EndpointKind;
-  plane: Plane;
-  address: string;
-  transport: TransportKind;
-  tls: boolean;
-  auth_ref: string | null;
-  health: HealthStatus;
-  labels: Record<string, string>;
-}
-
-export interface Policy {
-  id: string;
-  scope: string;
-  allow_tools: string[];
-  deny_tools: string[];
-  strip_headers: string[];
-  inject_headers: Record<string, string>;
-  max_response_bytes: number | null;
-  rate_limit_rpm: number | null;
-  model_aliases: Record<string, string>;
-  redact_rules: string[];
-  read_only: boolean;
-}
 
 export interface StreamEvent {
   ts: string;
@@ -168,6 +123,16 @@ export interface ApiEnvelope<T> {
   data: T | null;
   error: ApiError | null;
   warnings: string[];
+}
+
+export interface HealthzResponse {
+  status: string;
+  version: string;
+  active_streams: number;
+  dropped_events: number;
+  rss_kib: number | null;
+  modules_healthy: boolean;
+  idle_gate_ready: boolean;
 }
 
 // ---------------------------------------------------------------------------

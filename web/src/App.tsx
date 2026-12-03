@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { fetchHub } from "./api/client.ts";
 import {
   CardoMark,
@@ -8,14 +8,21 @@ import {
 } from "./components/Icons.tsx";
 import { StatusDot } from "./components/Primitives.tsx";
 import { severityTone } from "./lib/format.ts";
+import { useResource } from "./lib/useResource.ts";
 import type { HubSnapshot } from "./types/cardo.ts";
 import { AiConnectView } from "./views/AiConnectView.tsx";
 import { HubView } from "./views/HubView.tsx";
 import { LogsView } from "./views/LogsView.tsx";
 import { NetworkView } from "./views/NetworkView.tsx";
 
-type PageId = "hub" | "network" | "ai-connect" | "logs";
+export type PageId = "hub" | "network" | "ai-connect" | "logs";
 type ThemeMode = "dark" | "light";
+
+export interface ResolvedRoute {
+  page: PageId;
+  canonicalPath: string;
+  needsNormalization: boolean;
+}
 
 const PAGES: ReadonlyArray<{ id: PageId; label: string }> = [
   { id: "hub", label: "Hub" },
@@ -26,17 +33,51 @@ const PAGES: ReadonlyArray<{ id: PageId; label: string }> = [
 
 const THEME_STORAGE_KEY = "cardo-theme";
 
-function readInitialPage(): PageId {
-  const hash = window.location.hash.replace(/^#\/?/, "");
-  if (
-    hash === "hub" ||
-    hash === "network" ||
-    hash === "ai-connect" ||
-    hash === "logs"
-  ) {
-    return hash;
+function isPageId(value: string): value is PageId {
+  return (
+    value === "hub" ||
+    value === "network" ||
+    value === "ai-connect" ||
+    value === "logs"
+  );
+}
+
+export function pageToPath(page: PageId): string {
+  return page === "hub" ? "/" : `/${page}`;
+}
+
+/**
+ * Resolves pathname SPA routes (`/`, `/network`, `/ai-connect`, `/logs`) while
+ * retaining backward compatibility for legacy `#network` / `#/logs` hash URLs.
+ */
+export function resolvePageRoute(
+  pathname: string,
+  hash: string,
+): ResolvedRoute {
+  const hashSlug = hash.replace(/^#\/?/, "").replace(/\/+$/, "").toLowerCase();
+  if (isPageId(hashSlug)) {
+    return {
+      page: hashSlug,
+      canonicalPath: pageToPath(hashSlug),
+      needsNormalization: true,
+    };
   }
-  return "hub";
+
+  const pathSlug = pathname.replace(/^\/+|\/+$/g, "").toLowerCase();
+  if (isPageId(pathSlug)) {
+    const canonicalPath = pageToPath(pathSlug);
+    return {
+      page: pathSlug,
+      canonicalPath,
+      needsNormalization: pathname !== canonicalPath,
+    };
+  }
+
+  return {
+    page: "hub",
+    canonicalPath: "/",
+    needsNormalization: false,
+  };
 }
 
 function readInitialTheme(): ThemeMode {
@@ -50,13 +91,12 @@ function readInitialTheme(): ThemeMode {
 }
 
 export function App() {
-  const [page, setPage] = useState<PageId>(readInitialPage);
+  const [page, setPage] = useState<PageId>(
+    () =>
+      resolvePageRoute(window.location.pathname, window.location.hash).page,
+  );
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [refreshSeq, setRefreshSeq] = useState<number>(0);
-
-  const [hubSnapshot, setHubSnapshot] = useState<HubSnapshot | null>(null);
-  const [hubLoading, setHubLoading] = useState<boolean>(true);
-  const [hubError, setHubError] = useState<string | null>(null);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -68,46 +108,49 @@ export function App() {
   }, [theme]);
 
   useEffect(() => {
-    const onHashChange = () => setPage(readInitialPage());
-    window.addEventListener("hashchange", onHashChange);
-    return () => window.removeEventListener("hashchange", onHashChange);
-  }, []);
-
-  const loadHub = useCallback(async (signal?: AbortSignal) => {
-    setHubLoading(true);
-    try {
-      const res = await fetchHub(signal);
-      setHubSnapshot(res.data);
-      setHubError(null);
-    } catch (err) {
-      if (signal?.aborted) return;
-      setHubError(
-        err instanceof Error ? err.message : "Failed to load Cardo hub status",
+    const syncFromLocation = () => {
+      const resolved = resolvePageRoute(
+        window.location.pathname,
+        window.location.hash,
       );
-    } finally {
-      if (!signal?.aborted) setHubLoading(false);
-    }
+      setPage(resolved.page);
+      if (resolved.needsNormalization) {
+        window.history.replaceState(
+          null,
+          "",
+          `${resolved.canonicalPath}${window.location.search}`,
+        );
+      }
+    };
+
+    syncFromLocation();
+    window.addEventListener("popstate", syncFromLocation);
+    window.addEventListener("hashchange", syncFromLocation);
+    return () => {
+      window.removeEventListener("popstate", syncFromLocation);
+      window.removeEventListener("hashchange", syncFromLocation);
+    };
   }, []);
 
-  useEffect(() => {
-    const ctrl = new AbortController();
-    void loadHub(ctrl.signal);
-    return () => ctrl.abort();
-  }, [loadHub, refreshSeq]);
-
-  useEffect(() => {
-    const interval = window.setInterval(() => {
-      if (document.visibilityState === "visible") {
-        void loadHub();
-      }
-    }, 15000);
-    return () => window.clearInterval(interval);
-  }, [loadHub]);
+  const {
+    data: hubSnapshot,
+    loading: hubLoading,
+    refreshing: hubRefreshing,
+    error: hubError,
+  } = useResource<HubSnapshot>(
+    (signal) => fetchHub(signal).then((res) => res.data),
+    {
+      refreshSeq,
+      pollIntervalMs: 15000,
+      errorFallback: "Failed to load Cardo hub status",
+    },
+  );
 
   function selectPage(next: PageId) {
     setPage(next);
-    if (window.location.hash !== `#${next}`) {
-      window.history.replaceState(null, "", `#${next}`);
+    const target = pageToPath(next);
+    if (window.location.pathname !== target || window.location.hash !== "") {
+      window.history.pushState({ page: next }, "", target);
     }
   }
 
@@ -184,13 +227,13 @@ export function App() {
               type="button"
               className="icon-btn"
               onClick={handleManualRefresh}
-              disabled={hubLoading}
+              disabled={hubRefreshing}
               aria-label="Refresh telemetry"
               title="Refresh telemetry"
             >
               <RefreshIcon
                 size={14}
-                className={hubLoading ? "spin" : undefined}
+                className={hubRefreshing ? "spin" : undefined}
               />
             </button>
           </div>

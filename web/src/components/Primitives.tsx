@@ -41,6 +41,39 @@ export function Badge({
   return <span className={classes}>{children}</span>;
 }
 
+export function InlineBanner({
+  tone,
+  role,
+  onRetry,
+  onDismiss,
+  children,
+}: {
+  tone: "crit" | "ok" | "warn";
+  role?: "alert" | "status";
+  onRetry?: () => void;
+  onDismiss?: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <div
+      className={`inline-banner inline-banner-${tone}`}
+      role={role ?? (tone === "crit" ? "alert" : "status")}
+    >
+      {children}
+      {onRetry ? (
+        <button type="button" className="btn btn-sm" onClick={onRetry}>
+          Retry
+        </button>
+      ) : null}
+      {onDismiss ? (
+        <button type="button" className="btn btn-ghost btn-sm" onClick={onDismiss}>
+          Dismiss
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
 export function InlineErrorBanner({
   message,
   onRetry,
@@ -49,14 +82,9 @@ export function InlineErrorBanner({
   onRetry?: () => void;
 }) {
   return (
-    <div className="inline-error" role="alert">
+    <InlineBanner tone="crit" role="alert" onRetry={onRetry}>
       <span>{message}</span>
-      {onRetry ? (
-        <button type="button" className="btn btn-sm" onClick={onRetry}>
-          Retry
-        </button>
-      ) : null}
-    </div>
+    </InlineBanner>
   );
 }
 

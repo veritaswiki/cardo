@@ -4,16 +4,17 @@
  * 或上游模型变更触发 404 雪崩；同时提供 30 秒脱敏接入片段与可 Dry-Run / 回滚的 Cardo MCP 控制面。
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useState } from "react";
 import {
+  CardoApiError,
   fetchAiConnect,
   postControlApply,
   postControlPlan,
   postControlRollback,
 } from "../api/client.ts";
+import { Drawer } from "../components/Drawer.tsx";
 import {
   CheckIcon,
-  CloseIcon,
   CopyIcon,
   DiffIcon,
   LockIcon,
@@ -22,6 +23,7 @@ import {
 import {
   Badge,
   EmptyState,
+  InlineBanner,
   InlineErrorBanner,
   StatusDot,
 } from "../components/Primitives.tsx";
@@ -33,6 +35,8 @@ import {
   formatShortSha,
   healthTone,
 } from "../lib/format.ts";
+import { useCopyFeedback } from "../lib/useCopyFeedback.ts";
+import { useResource } from "../lib/useResource.ts";
 import type {
   AiConnectSnapshot,
   ApplyReceipt,
@@ -51,6 +55,31 @@ server:
   port: 18080
 `;
 
+function isApplyReceipt(value: unknown): value is ApplyReceipt {
+  if (typeof value !== "object" || value === null) return false;
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate.plan_id === "string" &&
+    typeof candidate.applied_at === "string" &&
+    typeof candidate.old_sha256 === "string" &&
+    typeof candidate.new_sha256 === "string" &&
+    typeof candidate.rolled_back_on_error === "boolean"
+  );
+}
+
+function planStatusTone(status: string): "ok" | "accent" | "warn" | "muted" {
+  switch (status) {
+    case "applied":
+      return "ok";
+    case "pending":
+      return "accent";
+    case "expired":
+      return "warn";
+    default:
+      return "muted";
+  }
+}
+
 function PlanDiffDrawer({
   onClose,
   onApplied,
@@ -64,14 +93,6 @@ function PlanDiffDrawer({
   const [drawerError, setDrawerError] = useState<string | null>(null);
   const [planReceipt, setPlanReceipt] = useState<PlanReceipt | null>(null);
   const [applyReceipt, setApplyReceipt] = useState<ApplyReceipt | null>(null);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
 
   async function handlePlan() {
     if (!yamlText.trim()) {
@@ -101,7 +122,14 @@ function PlanDiffDrawer({
       setApplyReceipt(res.data);
       onApplied(res.data);
     } catch (err) {
-      setDrawerError(err instanceof Error ? err.message : "Apply plan failed");
+      if (err instanceof CardoApiError && isApplyReceipt(err.data)) {
+        const receipt = err.data;
+        setApplyReceipt(receipt);
+        setDrawerError(err.message);
+        onApplied(receipt);
+      } else {
+        setDrawerError(err instanceof Error ? err.message : "Apply plan failed");
+      }
     } finally {
       setApplying(false);
     }
@@ -114,233 +142,186 @@ function PlanDiffDrawer({
     : 0;
 
   return (
-    <div
-      className="drawer-scrim"
-      role="presentation"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+    <Drawer
+      title="Declarative Config Plan / Dry-Run"
+      subtitle="POST /api/control/plan → review diff → POST /api/control/apply"
+      width="wide"
+      closeLabel="Close plan drawer"
+      onClose={onClose}
     >
-      <aside
-        className="drawer-panel drawer-panel-wide"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Cardo YAML Plan and Apply"
-      >
-        <div className="drawer-head">
-          <div className="cell-stack">
-            <h3 className="drawer-title">Declarative Config Plan / Dry-Run</h3>
-            <span className="drawer-subtitle">
-              POST /api/control/plan → review diff → POST /api/control/apply
-            </span>
-          </div>
+      {drawerError ? <InlineErrorBanner message={drawerError} /> : null}
+
+      {applyReceipt ? (
+        <InlineBanner
+          tone={applyReceipt.rolled_back_on_error ? "warn" : "ok"}
+          role="status"
+        >
+          <span className="mono num">
+            {applyReceipt.rolled_back_on_error
+              ? `Self-check failed; auto-rolled back ${applyReceipt.plan_id} (${formatShortSha(applyReceipt.old_sha256)})`
+              : `Applied ${applyReceipt.plan_id} (${formatShortSha(applyReceipt.old_sha256)} → ${formatShortSha(applyReceipt.new_sha256)})`}
+          </span>
+        </InlineBanner>
+      ) : null}
+
+      <section className="section-block">
+        <label htmlFor="cardo-plan-yaml" className="section-eyebrow">
+          Proposed YAML (zero plaintext secrets; use env: / file: references)
+        </label>
+        <textarea
+          id="cardo-plan-yaml"
+          className="yaml-textarea"
+          value={yamlText}
+          onChange={(e) => setYamlText(e.target.value)}
+          placeholder={SAMPLE_PLAN_PLACEHOLDER}
+          spellCheck={false}
+        />
+        <div className="section-actions">
           <button
             type="button"
-            className="icon-btn"
-            onClick={onClose}
-            aria-label="Close plan drawer"
+            className="btn btn-primary"
+            onClick={() => void handlePlan()}
+            disabled={planning || applying}
           >
-            <CloseIcon size={14} />
+            <DiffIcon size={14} />
+            {planning ? "Validating..." : "Run Dry-Run Plan"}
           </button>
-        </div>
-
-        <div className="drawer-body">
-          {drawerError ? <InlineErrorBanner message={drawerError} /> : null}
-
-          {applyReceipt ? (
-            <div className="inline-notice" role="status">
-              <span className="mono">
-                {applyReceipt.rolled_back_on_error
-                  ? `Self-check failed; auto-rolled back (${formatShortSha(applyReceipt.old_sha256)})`
-                  : `Applied ${applyReceipt.plan_id} (${formatShortSha(applyReceipt.old_sha256)} → ${formatShortSha(applyReceipt.new_sha256)})`}
-              </span>
-            </div>
-          ) : null}
-
-          <section className="section-block">
-            <label htmlFor="cardo-plan-yaml" className="section-eyebrow">
-              Proposed YAML (zero plaintext secrets; use env: / file: references)
-            </label>
-            <textarea
-              id="cardo-plan-yaml"
-              className="yaml-textarea"
-              value={yamlText}
-              onChange={(e) => setYamlText(e.target.value)}
-              placeholder={SAMPLE_PLAN_PLACEHOLDER}
-              spellCheck={false}
-            />
-            <div className="section-actions">
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => void handlePlan()}
-                disabled={planning || applying}
-              >
-                <DiffIcon size={14} />
-                {planning ? "Validating..." : "Run Dry-Run Plan"}
-              </button>
-              {planReceipt ? (
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => void handleApply()}
-                  disabled={!planReceipt.diff.valid || applying || Boolean(applyReceipt)}
-                >
-                  {applying ? "Applying..." : `Apply Plan (${planReceipt.plan_id.slice(0, 12)})`}
-                </button>
-              ) : null}
-            </div>
-          </section>
-
           {planReceipt ? (
-            <section className="section-block">
-              <header className="section-header">
-                <div className="section-title-group">
-                  <h4 className="section-eyebrow">Dry-Run Diff</h4>
-                  <Badge tone={planReceipt.diff.valid ? "ok" : "crit"}>
-                    {planReceipt.diff.valid ? "Valid" : "Blocked"}
-                  </Badge>
-                </div>
-                <span className="cell-sub mono num">
-                  {formatShortSha(planReceipt.diff.old_sha256)} →{" "}
-                  {formatShortSha(planReceipt.proposed_sha256)}
-                </span>
-              </header>
-
-              {planReceipt.diff.errors.length > 0 ? (
-                <div className="inline-error" role="alert">
-                  <div className="cell-stack">
-                    {planReceipt.diff.errors.map((e, idx) => (
-                      <span key={idx} className="mono">
-                        {e}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-
-              {planReceipt.diff.warnings.length > 0 ? (
-                <div className="confirm-bar">
-                  <div className="cell-stack">
-                    {planReceipt.diff.warnings.map((w, idx) => (
-                      <span key={idx} className="mono">
-                        Warning: {w}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              ) : null}
-
-              {totalDiffItems === 0 ? (
-                <EmptyState text="No structural diff between active configuration and proposed YAML." />
-              ) : (
-                <div className="diff-list">
-                  {planReceipt.diff.added.map((entry, idx) => (
-                    <div key={`add-${idx}`} className="diff-row diff-add">
-                      <span>+</span>
-                      <span>
-                        {entry.path} = {formatDiffValue(entry.value)}
-                      </span>
-                    </div>
-                  ))}
-                  {planReceipt.diff.changed.map((chg, idx) => (
-                    <div key={`chg-${idx}`} className="diff-row diff-chg">
-                      <span>~</span>
-                      <span>
-                        {chg.path}: {formatDiffValue(chg.before)} →{" "}
-                        {formatDiffValue(chg.after)}
-                      </span>
-                    </div>
-                  ))}
-                  {planReceipt.diff.removed.map((entry, idx) => (
-                    <div key={`rem-${idx}`} className="diff-row diff-rem">
-                      <span>-</span>
-                      <span>
-                        {entry.path} = {formatDiffValue(entry.value)}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </section>
+            <button
+              type="button"
+              className="btn mono num"
+              onClick={() => void handleApply()}
+              disabled={!planReceipt.diff.valid || applying || Boolean(applyReceipt)}
+            >
+              {applying ? "Applying..." : `Apply Plan (${planReceipt.plan_id})`}
+            </button>
           ) : null}
         </div>
-      </aside>
-    </div>
+      </section>
+
+      {planReceipt ? (
+        <section className="section-block">
+          <header className="section-header">
+            <div className="section-title-group">
+              <h4 className="section-eyebrow">Dry-Run Diff</h4>
+              <Badge tone={planReceipt.diff.valid ? "ok" : "crit"}>
+                {planReceipt.diff.valid ? "Valid" : "Blocked"}
+              </Badge>
+            </div>
+            <span className="cell-sub mono num">
+              {formatShortSha(planReceipt.diff.old_sha256)} →{" "}
+              {formatShortSha(planReceipt.proposed_sha256)}
+            </span>
+          </header>
+
+          {planReceipt.diff.errors.length > 0 ? (
+            <InlineBanner tone="crit" role="alert">
+              <div className="cell-stack">
+                {planReceipt.diff.errors.map((e, idx) => (
+                  <span key={idx} className="mono">
+                    {e}
+                  </span>
+                ))}
+              </div>
+            </InlineBanner>
+          ) : null}
+
+          {planReceipt.diff.warnings.length > 0 ? (
+            <InlineBanner tone="warn" role="status">
+              <div className="cell-stack">
+                {planReceipt.diff.warnings.map((w, idx) => (
+                  <span key={idx} className="mono">
+                    Warning: {w}
+                  </span>
+                ))}
+              </div>
+            </InlineBanner>
+          ) : null}
+
+          {totalDiffItems === 0 ? (
+            <EmptyState text="No structural diff between active configuration and proposed YAML." />
+          ) : (
+            <div className="diff-list">
+              {planReceipt.diff.added.map((entry, idx) => (
+                <div key={`add-${idx}`} className="diff-row diff-add">
+                  <span>+</span>
+                  <span>
+                    {entry.path} = {formatDiffValue(entry.value)}
+                  </span>
+                </div>
+              ))}
+              {planReceipt.diff.changed.map((chg, idx) => (
+                <div key={`chg-${idx}`} className="diff-row diff-chg">
+                  <span>~</span>
+                  <span>
+                    {chg.path}: {formatDiffValue(chg.before)} →{" "}
+                    {formatDiffValue(chg.after)}
+                  </span>
+                </div>
+              ))}
+              {planReceipt.diff.removed.map((entry, idx) => (
+                <div key={`rem-${idx}`} className="diff-row diff-rem">
+                  <span>-</span>
+                  <span>
+                    {entry.path} = {formatDiffValue(entry.value)}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      ) : null}
+    </Drawer>
   );
 }
 
 export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
-  const [snapshot, setSnapshot] = useState<AiConnectSnapshot | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
   const [activeClient, setActiveClient] = useState<string>("");
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [planOpen, setPlanOpen] = useState(false);
   const [confirmRollback, setConfirmRollback] = useState(false);
   const [rollingBack, setRollingBack] = useState(false);
-  const [controlNotice, setControlNotice] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [controlNotice, setControlNotice] = useState<{
+    tone: "ok" | "warn";
+    text: string;
+  } | null>(null);
 
-  const load = useCallback(async (signal?: AbortSignal) => {
-    setLoading(true);
-    try {
-      const res = await fetchAiConnect(signal);
-      setSnapshot(res.data);
-      setActiveClient((prev) => {
-        if (prev && res.data.client_snippets.some((s) => s.client === prev)) {
-          return prev;
-        }
-        return res.data.client_snippets[0]?.client ?? "";
-      });
-      setError(null);
-    } catch (err) {
-      if (signal?.aborted) return;
-      setError(
-        err instanceof Error ? err.message : "Failed to load AI Connect snapshot",
-      );
-    } finally {
-      if (!signal?.aborted) setLoading(false);
-    }
-  }, []);
+  const { copiedKey, copyError, copy, clearCopyError } = useCopyFeedback();
 
-  useEffect(() => {
-    const ctrl = new AbortController();
-    void load(ctrl.signal);
-    return () => ctrl.abort();
-  }, [load, refreshSeq]);
-
-  async function handleCopy(key: string, text: string) {
-    try {
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(key);
-      window.setTimeout(() => {
-        setCopiedKey((current) => (current === key ? null : current));
-      }, 1800);
-    } catch {
-      setError("Clipboard write unavailable in this browser context.");
-    }
-  }
+  const {
+    data: snapshot,
+    loading,
+    error,
+    reload,
+  } = useResource<AiConnectSnapshot>(
+    (signal) => fetchAiConnect(signal).then((res) => res.data),
+    {
+      refreshSeq,
+      errorFallback: "Failed to load AI Connect snapshot",
+    },
+  );
 
   async function handleRollback() {
     setRollingBack(true);
-    setError(null);
+    setActionError(null);
     try {
       const res = await postControlRollback();
       const receipt: RollbackReceipt = res.data;
       setConfirmRollback(false);
-      setControlNotice(
-        `Rolled back to ${formatShortSha(receipt.restored_sha256)} (${receipt.restored_from})`,
-      );
-      await load();
+      setControlNotice({
+        tone: "ok",
+        text: `Rolled back to ${formatShortSha(receipt.restored_sha256)} (${receipt.restored_from})`,
+      });
+      reload();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Rollback failed");
+      setActionError(err instanceof Error ? err.message : "Rollback failed");
     } finally {
       setRollingBack(false);
     }
   }
 
   if (error && !snapshot) {
-    return <InlineErrorBanner message={error} onRetry={() => void load()} />;
+    return <InlineErrorBanner message={error} onRetry={reload} />;
   }
 
   if (!snapshot) {
@@ -358,21 +339,27 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
 
   return (
     <div className="view-stack">
-      {error ? (
-        <InlineErrorBanner message={error} onRetry={() => void load()} />
+      {error ? <InlineErrorBanner message={error} onRetry={reload} /> : null}
+
+      {actionError ? (
+        <InlineBanner tone="crit" onDismiss={() => setActionError(null)}>
+          <span>{actionError}</span>
+        </InlineBanner>
+      ) : null}
+
+      {copyError ? (
+        <InlineBanner tone="crit" onDismiss={clearCopyError}>
+          <span>{copyError}</span>
+        </InlineBanner>
       ) : null}
 
       {controlNotice ? (
-        <div className="inline-notice" role="status">
-          <span className="mono">{controlNotice}</span>
-          <button
-            type="button"
-            className="btn btn-ghost btn-sm"
-            onClick={() => setControlNotice(null)}
-          >
-            Dismiss
-          </button>
-        </div>
+        <InlineBanner
+          tone={controlNotice.tone}
+          onDismiss={() => setControlNotice(null)}
+        >
+          <span className="mono">{controlNotice.text}</span>
+        </InlineBanner>
       ) : null}
 
       {/* 1. Virtual MCP Policy Table */}
@@ -416,7 +403,10 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                       <td>
                         <div className="cell-stack">
                           <div className="cell-inline">
-                            <StatusDot tone={healthTone(prof.health)} />
+                            <StatusDot
+                              tone={healthTone(prof.health)}
+                              label={`Health: ${prof.health}`}
+                            />
                             <span className="cell-primary">{prof.id}</span>
                           </div>
                           <span className="cell-sub mono">{prof.path}</span>
@@ -529,7 +519,10 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                   <tr key={mc.alias}>
                     <td>
                       <div className="cell-inline">
-                        <StatusDot tone={mc.enabled ? "ok" : "muted"} />
+                        <StatusDot
+                          tone={mc.enabled ? "ok" : "muted"}
+                          label={mc.enabled ? "Contract enabled" : "Contract disabled"}
+                        />
                         <span className="mono cell-primary">{mc.alias}</span>
                         {!mc.enabled ? <Badge tone="muted">Disabled</Badge> : null}
                       </div>
@@ -613,7 +606,7 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                   type="button"
                   className="btn btn-sm"
                   onClick={() =>
-                    void handleCopy(activeSnippet.client, activeSnippet.snippet)
+                    void copy(activeSnippet.snippet, activeSnippet.client)
                   }
                 >
                   {copiedKey === activeSnippet.client ? (
@@ -635,15 +628,18 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
               <EmptyState text="No client snippets returned by Cardo." />
             ) : (
               <>
-                <div className="client-tab-strip" role="tablist">
+                <div
+                  className="client-tab-strip"
+                  role="group"
+                  aria-label="Client configuration snippets"
+                >
                   {snapshot.client_snippets.map((bundle) => {
                     const isActive = bundle.client === activeSnippet?.client;
                     return (
                       <button
                         key={bundle.client}
                         type="button"
-                        role="tab"
-                        aria-selected={isActive}
+                        aria-pressed={isActive}
                         className={`client-tab${isActive ? " client-tab-active" : ""}`}
                         onClick={() => setActiveClient(bundle.client)}
                       >
@@ -715,7 +711,7 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
             </div>
 
             {confirmRollback ? (
-              <div className="confirm-bar" role="alert">
+              <InlineBanner tone="warn" role="alert">
                 <span>Restore the previous 0600 config snapshot and hot-swap?</span>
                 <div className="section-actions">
                   <button
@@ -735,62 +731,55 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                     Cancel
                   </button>
                 </div>
-              </div>
+              </InlineBanner>
             ) : null}
 
             {snapshot.recent_plans.length === 0 ? (
               <EmptyState text="No recent plan/apply transactions recorded." />
             ) : (
-              <table className="data-table">
-                <thead>
-                  <tr>
-                    <th>Plan</th>
-                    <th>Status</th>
-                    <th>Diff</th>
-                    <th>SHA / Time</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {snapshot.recent_plans.map((plan) => (
-                    <tr key={plan.plan_id}>
-                      <td>
-                        <div className="cell-stack">
-                          <span className="mono cell-primary">
-                            {plan.plan_id.slice(0, 12)}
-                          </span>
-                          <span className="cell-sub">{plan.summary}</span>
-                        </div>
-                      </td>
-                      <td>
-                        <Badge
-                          tone={
-                            plan.status === "applied"
-                              ? "ok"
-                              : plan.status === "rolled_back"
-                                ? "warn"
-                                : "muted"
-                          }
-                          mono
-                        >
-                          {plan.status}
-                        </Badge>
-                      </td>
-                      <td className="mono num">
-                        +{plan.added_count} ~{plan.changed_count} -
-                        {plan.removed_count}
-                      </td>
-                      <td>
-                        <div className="cell-stack mono">
-                          <span>{formatShortSha(plan.config_sha256)}</span>
-                          <span className="cell-sub">
-                            {formatRelativeTime(plan.created_at)}
-                          </span>
-                        </div>
-                      </td>
+              <div className="table-surface">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Plan</th>
+                      <th>Status</th>
+                      <th>Diff</th>
+                      <th>SHA / Time</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {snapshot.recent_plans.map((plan) => (
+                      <tr key={plan.plan_id}>
+                        <td>
+                          <div className="cell-stack">
+                            <span className="mono num cell-primary">
+                              {plan.plan_id}
+                            </span>
+                            <span className="cell-sub">{plan.summary}</span>
+                          </div>
+                        </td>
+                        <td>
+                          <Badge tone={planStatusTone(plan.status)} mono>
+                            {plan.status}
+                          </Badge>
+                        </td>
+                        <td className="mono num">
+                          +{plan.added_count} ~{plan.changed_count} -
+                          {plan.removed_count}
+                        </td>
+                        <td>
+                          <div className="cell-stack mono">
+                            <span>{formatShortSha(plan.config_sha256)}</span>
+                            <span className="cell-sub">
+                              {formatRelativeTime(plan.created_at)}
+                            </span>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             )}
           </div>
         </div>
@@ -802,10 +791,16 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
           onApplied={(receipt) => {
             setControlNotice(
               receipt.rolled_back_on_error
-                ? `Plan ${receipt.plan_id} failed self-check and rolled back automatically.`
-                : `Applied plan ${receipt.plan_id} (${formatShortSha(receipt.new_sha256)}).`,
+                ? {
+                    tone: "warn",
+                    text: `Plan ${receipt.plan_id} failed self-check and rolled back automatically (${formatShortSha(receipt.old_sha256)}).`,
+                  }
+                : {
+                    tone: "ok",
+                    text: `Applied plan ${receipt.plan_id} (${formatShortSha(receipt.new_sha256)}).`,
+                  },
             );
-            void load();
+            reload();
           }}
         />
       ) : null}

@@ -4,16 +4,16 @@
  * 本页提供极简三筛选统一脱敏流与网关脉冲归因标签，并支持一键导出脱敏诊断快照交给任意 Agent 排障。
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   diagnosticSnapshotFilename,
   fetchDiagnostics,
   fetchLogs,
   formatDiagnosticSnapshot,
 } from "../api/client.ts";
+import { Drawer } from "../components/Drawer.tsx";
 import {
   CheckIcon,
-  CloseIcon,
   CopyIcon,
   DownloadIcon,
   PauseIcon,
@@ -23,6 +23,7 @@ import {
 import {
   Badge,
   EmptyState,
+  InlineBanner,
   InlineErrorBanner,
   StatusDot,
 } from "../components/Primitives.tsx";
@@ -35,6 +36,8 @@ import {
   severityTone,
   streamKindLabel,
 } from "../lib/format.ts";
+import { useCopyFeedback } from "../lib/useCopyFeedback.ts";
+import { useResource } from "../lib/useResource.ts";
 import type {
   DiagnosticBundle,
   LogQueryParams,
@@ -68,23 +71,10 @@ function DiagnosticDrawer({
   bundle: DiagnosticBundle;
   onClose: () => void;
 }) {
-  const [copied, setCopied] = useState(false);
+  const { copiedKey, copyError, copy, clearCopyError } = useCopyFeedback();
   const formattedJson = formatDiagnosticSnapshot(bundle);
   const filename = diagnosticSnapshotFilename(bundle);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [onClose]);
-
-  async function handleCopy() {
-    await navigator.clipboard.writeText(formattedJson);
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1800);
-  }
+  const copied = copiedKey === "diagnostic-json";
 
   function handleDownload() {
     const blob = new Blob([formattedJson], {
@@ -101,82 +91,64 @@ function DiagnosticDrawer({
   }
 
   return (
-    <div
-      className="drawer-scrim"
-      role="presentation"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+    <Drawer
+      title="脱敏诊断快照（Redacted Diagnostic Pack）"
+      subtitle={filename}
+      width="wide"
+      closeLabel="Close diagnostic export"
+      onClose={onClose}
     >
-      <aside
-        className="drawer-panel drawer-panel-wide"
-        role="dialog"
-        aria-modal="true"
-        aria-label="Redacted Diagnostic Snapshot"
-      >
-        <div className="drawer-head">
-          <div className="cell-stack">
-            <h3 className="drawer-title">脱敏诊断快照（Redacted Diagnostic Pack）</h3>
-            <span className="drawer-subtitle">{filename}</span>
-          </div>
-          <button
-            type="button"
-            className="icon-btn"
-            onClick={onClose}
-            aria-label="Close diagnostic export"
-          >
-            <CloseIcon size={14} />
-          </button>
+      {copyError ? (
+        <InlineBanner tone="crit" onDismiss={clearCopyError}>
+          <span>{copyError}</span>
+        </InlineBanner>
+      ) : null}
+
+      <div className="kv-grid">
+        <div className="kv-cell">
+          <span className="kv-label">Cardo Version</span>
+          <span className="kv-value">v{bundle.cardo_version}</span>
         </div>
-
-        <div className="drawer-body">
-          <div className="kv-grid">
-            <div className="kv-cell">
-              <span className="kv-label">Cardo Version</span>
-              <span className="kv-value">v{bundle.cardo_version}</span>
-            </div>
-            <div className="kv-cell">
-              <span className="kv-label">Overall / Config SHA</span>
-              <span className="kv-value">
-                {bundle.overall} · {formatShortSha(bundle.config_sha256)}
-              </span>
-            </div>
-            <div className="kv-cell">
-              <span className="kv-label">Active Streams / Dropped</span>
-              <span className="kv-value">
-                {bundle.active_streams} / {bundle.dropped_events}
-              </span>
-            </div>
-            <div className="kv-cell">
-              <span className="kv-label">Payload Coverage</span>
-              <span className="kv-value">
-                {bundle.nodes.length} nodes · {bundle.recent_errors.length} errs ·{" "}
-                {bundle.recent_pulses.length} pulses
-              </span>
-            </div>
-          </div>
-
-          <div className="section-actions">
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => void handleCopy()}
-            >
-              {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
-              {copied ? "Copied JSON" : "Copy JSON for Agent"}
-            </button>
-            <button type="button" className="btn" onClick={handleDownload}>
-              <DownloadIcon size={14} />
-              Download .json
-            </button>
-          </div>
-
-          <pre className="code-block" style={{ maxHeight: "480px" }}>
-            <code>{formattedJson}</code>
-          </pre>
+        <div className="kv-cell">
+          <span className="kv-label">Overall / Config SHA</span>
+          <span className="kv-value">
+            {bundle.overall} · {formatShortSha(bundle.config_sha256)}
+          </span>
         </div>
-      </aside>
-    </div>
+        <div className="kv-cell">
+          <span className="kv-label">Active Streams / Dropped</span>
+          <span className="kv-value">
+            {bundle.active_streams} / {bundle.dropped_events}
+          </span>
+        </div>
+        <div className="kv-cell">
+          <span className="kv-label">Payload Coverage</span>
+          <span className="kv-value">
+            {bundle.nodes.length} nodes · {bundle.recent_errors.length} errs ·{" "}
+            {bundle.recent_pulses.length} pulses
+          </span>
+        </div>
+      </div>
+
+      <div className="section-actions">
+        <button
+          type="button"
+          className="btn btn-primary"
+          onClick={() => void copy(formattedJson, "diagnostic-json")}
+        >
+          {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+          {copied ? "Copied JSON" : "Copy JSON for Agent"}
+        </button>
+        <button type="button" className="btn" onClick={handleDownload}>
+          <DownloadIcon size={14} />
+          Download .json
+        </button>
+      </div>
+
+      <pre className="code-block">
+        <code>{formattedJson}</code>
+      </pre>
+    </Drawer>
   );
 }
 
@@ -187,11 +159,8 @@ export function LogsView({ refreshSeq }: LogsViewProps) {
   const [debouncedKeyword, setDebouncedKeyword] = useState<string>("");
   const [live, setLive] = useState<boolean>(true);
 
-  const [response, setResponse] = useState<LogsResponse | null>(null);
-  const [loading, setLoading] = useState<boolean>(true);
-  const [error, setError] = useState<string | null>(null);
-
   const [exporting, setExporting] = useState<boolean>(false);
+  const [exportError, setExportError] = useState<string | null>(null);
   const [diagnosticBundle, setDiagnosticBundle] =
     useState<DiagnosticBundle | null>(null);
 
@@ -202,61 +171,42 @@ export function LogsView({ refreshSeq }: LogsViewProps) {
     return () => window.clearTimeout(timer);
   }, [keywordInput]);
 
-  const buildQuery = useCallback((): LogQueryParams => {
-    const query: LogQueryParams = {
-      only_errors: onlyErrors,
-      keyword: debouncedKeyword || undefined,
-      limit: 200,
-    };
-    if (sourceFilter.startsWith("kind:")) {
-      query.kind = sourceFilter.slice(5) as StreamKind;
-    } else if (sourceFilter.startsWith("source:")) {
-      query.source = sourceFilter.slice(7);
-    }
-    return query;
-  }, [sourceFilter, onlyErrors, debouncedKeyword]);
-
-  const load = useCallback(
-    async (signal?: AbortSignal) => {
-      setLoading(true);
-      try {
-        const res = await fetchLogs(buildQuery(), signal);
-        setResponse(res.data);
-        setError(null);
-      } catch (err) {
-        if (signal?.aborted) return;
-        setError(err instanceof Error ? err.message : "Failed to load logs");
-      } finally {
-        if (!signal?.aborted) setLoading(false);
+  const {
+    data: response,
+    loading,
+    error,
+    reload,
+  } = useResource<LogsResponse>(
+    (signal) => {
+      const query: LogQueryParams = {
+        only_errors: onlyErrors,
+        keyword: debouncedKeyword || undefined,
+        limit: 200,
+      };
+      if (sourceFilter.startsWith("kind:")) {
+        query.kind = sourceFilter.slice(5) as StreamKind;
+      } else if (sourceFilter.startsWith("source:")) {
+        query.source = sourceFilter.slice(7);
       }
+      return fetchLogs(query, signal).then((res) => res.data);
     },
-    [buildQuery],
+    {
+      refreshSeq,
+      deps: [sourceFilter, onlyErrors, debouncedKeyword],
+      pollIntervalMs: 5000,
+      pollEnabled: live,
+      errorFallback: "Failed to load logs",
+    },
   );
-
-  useEffect(() => {
-    const ctrl = new AbortController();
-    void load(ctrl.signal);
-    return () => ctrl.abort();
-  }, [load, refreshSeq]);
-
-  useEffect(() => {
-    if (!live) return undefined;
-    const interval = window.setInterval(() => {
-      if (document.visibilityState === "visible") {
-        void load();
-      }
-    }, 5000);
-    return () => window.clearInterval(interval);
-  }, [live, load]);
 
   async function handleExportDiagnostics() {
     setExporting(true);
-    setError(null);
+    setExportError(null);
     try {
       const res = await fetchDiagnostics();
       setDiagnosticBundle(res.data);
     } catch (err) {
-      setError(
+      setExportError(
         err instanceof Error
           ? err.message
           : "Failed to fetch diagnostic snapshot",
@@ -292,8 +242,12 @@ export function LogsView({ refreshSeq }: LogsViewProps) {
         </div>
       </header>
 
-      {error ? (
-        <InlineErrorBanner message={error} onRetry={() => void load()} />
+      {error ? <InlineErrorBanner message={error} onRetry={reload} /> : null}
+
+      {exportError ? (
+        <InlineBanner tone="crit" onDismiss={() => setExportError(null)}>
+          <span>{exportError}</span>
+        </InlineBanner>
       ) : null}
 
       {/* Minimal 3-Control Filter Bar */}
@@ -413,7 +367,10 @@ export function LogsView({ refreshSeq }: LogsViewProps) {
                     <td>
                       <div className="cell-stack">
                         <div className="cell-inline">
-                          <StatusDot tone={rowTone} />
+                          <StatusDot
+                            tone={rowTone}
+                            label={`Severity: ${entry.severity}`}
+                          />
                           <span className="cell-primary">{entry.source}</span>
                         </div>
                         {sourceMeta ? (

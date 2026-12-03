@@ -5,6 +5,7 @@ import {
   diagnosticSnapshotFilename,
   fetchAiConnect,
   fetchDiagnostics,
+  fetchHealthz,
   fetchHub,
   fetchLogs,
   fetchModules,
@@ -17,6 +18,7 @@ import {
   unwrapEnvelope,
   type FetchLike,
 } from "../src/api/client.ts";
+import { pageToPath, resolvePageRoute } from "../src/App.tsx";
 import {
   accessBadgeLabel,
   errorClassTone,
@@ -30,6 +32,7 @@ import type {
   ApiEnvelope,
   ApplyReceipt,
   DiagnosticBundle,
+  HealthzResponse,
   HubSnapshot,
   LogsResponse,
   ModuleStatusView,
@@ -349,7 +352,75 @@ describe("ApiEnvelope & wire contract parsing", () => {
       expect(apiErr.code).toBe("policy_blocked");
       expect(apiErr.errClass).toBe("policy_blocked");
       expect(apiErr.httpStatus).toBe(403);
+      expect(apiErr.data).toBeNull();
     }
+  });
+
+  it("preserves ApplyReceipt data on HTTP 422 auto-rollback error envelopes", async () => {
+    const rolledBackReceipt: ApplyReceipt = {
+      plan_id: "plan_0123456789ab",
+      applied_at: SAMPLE_TS,
+      backup_path: "./data/backups/cardo-20261203.yaml",
+      old_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      new_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      rolled_back_on_error: true,
+    };
+    const env: ApiEnvelope<ApplyReceipt> = {
+      ok: false,
+      ts: SAMPLE_TS,
+      data: rolledBackReceipt,
+      error: {
+        code: "apply_self_check_failed_rolled_back",
+        err_class: "config_invalid",
+        message: "upstream listener self-check failed",
+      },
+      warnings: ["previous RuntimeState preserved (auto-rollback)"],
+    };
+
+    let caught: unknown = null;
+    try {
+      await postControlApply(
+        rolledBackReceipt.plan_id,
+        undefined,
+        makeMockFetch(422, env),
+      );
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(CardoApiError);
+    const apiErr = caught as CardoApiError<ApplyReceipt>;
+    expect(apiErr.httpStatus).toBe(422);
+    expect(apiErr.code).toBe("apply_self_check_failed_rolled_back");
+    expect(apiErr.errClass).toBe("config_invalid");
+    expect(apiErr.warnings).toEqual([
+      "previous RuntimeState preserved (auto-rollback)",
+    ]);
+    expect(apiErr.data).toEqual(rolledBackReceipt);
+    expect(apiErr.data?.rolled_back_on_error).toBe(true);
+  });
+
+  it("parses GET /healthz envelope into locked HealthzResponse contract", async () => {
+    const sampleHealthz: HealthzResponse = {
+      status: "ok",
+      version: "0.1.0",
+      active_streams: 2,
+      dropped_events: 0,
+      rss_kib: 14200,
+      modules_healthy: true,
+      idle_gate_ready: false,
+    };
+    const seen: string[] = [];
+    const res = await fetchHealthz(
+      undefined,
+      makeMockFetch(
+        200,
+        { ok: true, ts: SAMPLE_TS, data: sampleHealthz, error: null, warnings: [] },
+        (url) => seen.push(url),
+      ),
+    );
+    expect(seen).toEqual(["/healthz"]);
+    expect(res.data).toEqual(sampleHealthz);
   });
 
   it("rejects malformed or empty-data envelopes", () => {
@@ -541,5 +612,75 @@ describe("buildLogQueryParams & formatDiagnosticSnapshot", () => {
     expect(errorClassTone("policy_blocked")).toBe("crit");
     expect(errorClassTone("bad_header")).toBe("warn");
     expect(errorClassTone("truncated")).toBe("accent");
+  });
+});
+
+describe("SPA pathname and legacy hash route resolution", () => {
+  it("resolves canonical pathname routes without extra normalization", () => {
+    expect(resolvePageRoute("/", "")).toEqual({
+      page: "hub",
+      canonicalPath: "/",
+      needsNormalization: false,
+    });
+    expect(resolvePageRoute("/network", "")).toEqual({
+      page: "network",
+      canonicalPath: "/network",
+      needsNormalization: false,
+    });
+    expect(resolvePageRoute("/ai-connect", "")).toEqual({
+      page: "ai-connect",
+      canonicalPath: "/ai-connect",
+      needsNormalization: false,
+    });
+    expect(resolvePageRoute("/logs", "")).toEqual({
+      page: "logs",
+      canonicalPath: "/logs",
+      needsNormalization: false,
+    });
+  });
+
+  it("normalizes trailing slashes, /hub alias, and legacy hash routes to canonical pathnames", () => {
+    expect(resolvePageRoute("/hub", "")).toEqual({
+      page: "hub",
+      canonicalPath: "/",
+      needsNormalization: true,
+    });
+    expect(resolvePageRoute("/network/", "")).toEqual({
+      page: "network",
+      canonicalPath: "/network",
+      needsNormalization: true,
+    });
+    expect(resolvePageRoute("/", "#network")).toEqual({
+      page: "network",
+      canonicalPath: "/network",
+      needsNormalization: true,
+    });
+    expect(resolvePageRoute("/", "#/ai-connect")).toEqual({
+      page: "ai-connect",
+      canonicalPath: "/ai-connect",
+      needsNormalization: true,
+    });
+    expect(resolvePageRoute("/network", "#logs")).toEqual({
+      page: "logs",
+      canonicalPath: "/logs",
+      needsNormalization: true,
+    });
+    expect(resolvePageRoute("/", "#hub")).toEqual({
+      page: "hub",
+      canonicalPath: "/",
+      needsNormalization: true,
+    });
+  });
+
+  it("falls back unknown paths to hub and maps PageId to canonical paths", () => {
+    expect(resolvePageRoute("/unknown-route", "")).toEqual({
+      page: "hub",
+      canonicalPath: "/",
+      needsNormalization: false,
+    });
+    expect(pageToPath("hub")).toBe("/");
+    expect(pageToPath("network")).toBe("/network");
+    expect(pageToPath("ai-connect")).toBe("/ai-connect");
+    expect(pageToPath("logs")).toBe("/logs");
   });
 });

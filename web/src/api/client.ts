@@ -4,6 +4,7 @@ import type {
   ApplyReceipt,
   DiagnosticBundle,
   ErrorClass,
+  HealthzResponse,
   HubSnapshot,
   LogQueryParams,
   LogsResponse,
@@ -20,11 +21,12 @@ export interface UnwrappedEnvelope<T> {
   warnings: string[];
 }
 
-export class CardoApiError extends Error {
+export class CardoApiError<T = unknown> extends Error {
   readonly code: string;
   readonly errClass: ErrorClass;
   readonly httpStatus: number;
   readonly warnings: string[];
+  readonly data: T | null;
 
   constructor(
     message: string,
@@ -33,6 +35,7 @@ export class CardoApiError extends Error {
       errClass?: ErrorClass;
       httpStatus?: number;
       warnings?: string[];
+      data?: T | null;
     } = {},
   ) {
     super(message);
@@ -41,6 +44,7 @@ export class CardoApiError extends Error {
     this.errClass = opts.errClass ?? "internal";
     this.httpStatus = opts.httpStatus ?? 500;
     this.warnings = opts.warnings ?? [];
+    this.data = opts.data ?? null;
   }
 }
 
@@ -79,13 +83,14 @@ export function unwrapEnvelope<T>(
 
   if (!candidate.ok) {
     const apiErr = candidate.error;
-    throw new CardoApiError(
+    throw new CardoApiError<T>(
       apiErr?.message ?? `Request failed (HTTP ${httpStatus})`,
       {
         code: apiErr?.code ?? `http_${httpStatus}`,
         errClass: apiErr?.err_class ?? "internal",
         httpStatus,
         warnings,
+        data: candidate.data ?? null,
       },
     );
   }
@@ -209,6 +214,13 @@ async function requestEnvelope<T>(
   }
 
   return unwrapEnvelope<T>(parsed, res.status);
+}
+
+export function fetchHealthz(
+  signal?: AbortSignal,
+  fetchFn?: FetchLike,
+): Promise<UnwrappedEnvelope<HealthzResponse>> {
+  return requestEnvelope<HealthzResponse>("/healthz", { signal, fetchFn });
 }
 
 export function fetchHub(

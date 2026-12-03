@@ -133,6 +133,27 @@ export function HubView({ snapshot, loading, error, onRetry }: HubViewProps) {
     ? `v${snapshot.update.latest_version} ready (${snapshot.update.state})`
     : `v${snapshot.update.current_version} · ${snapshot.update.state}`;
 
+  const updateTitle = snapshot.update.defer_reasons.join("; ") || undefined;
+
+  const statusControls = (
+    <div className="quiet-capsule-right">
+      <span className="quiet-meta">
+        Streams <strong className="mono">{snapshot.active_streams}</strong>
+      </span>
+      <button
+        type="button"
+        className="btn btn-ghost btn-sm mono"
+        onClick={() => setShowSlots((prev) => !prev)}
+        aria-expanded={showSlots}
+      >
+        Slots {healthyModules}/{totalModules}
+      </button>
+      <span className="quiet-meta mono" title={updateTitle}>
+        {updateSummary}
+      </span>
+    </div>
+  );
+
   return (
     <div className="view-stack">
       {error ? <InlineErrorBanner message={error} onRetry={onRetry} /> : null}
@@ -154,20 +175,7 @@ export function HubView({ snapshot, loading, error, onRetry }: HubViewProps) {
                 {snapshot.alerts.length === 1 ? "" : "s"}
               </strong>
             </div>
-            <div className="quiet-capsule-right">
-              <span className="quiet-meta">
-                Streams <strong className="mono">{snapshot.active_streams}</strong>
-              </span>
-              <button
-                type="button"
-                className="btn btn-ghost btn-sm mono"
-                onClick={() => setShowSlots((prev) => !prev)}
-                aria-expanded={showSlots}
-              >
-                Slots {healthyModules}/{totalModules}
-              </button>
-              <span className="quiet-meta mono">{updateSummary}</span>
-            </div>
+            {statusControls}
           </div>
 
           <ul className="alert-list">
@@ -205,22 +213,7 @@ export function HubView({ snapshot, loading, error, onRetry }: HubViewProps) {
               </Badge>
             ) : null}
           </div>
-          <div className="quiet-capsule-right">
-            <span className="quiet-meta">
-              Streams <strong className="mono">{snapshot.active_streams}</strong>
-            </span>
-            <button
-              type="button"
-              className="btn btn-ghost btn-sm mono"
-              onClick={() => setShowSlots((prev) => !prev)}
-              aria-expanded={showSlots}
-            >
-              Slots {healthyModules}/{totalModules}
-            </button>
-            <span className="quiet-meta mono" title={snapshot.update.defer_reasons.join("; ") || undefined}>
-              {updateSummary}
-            </span>
-          </div>
+          {statusControls}
         </section>
       )}
 
@@ -242,7 +235,7 @@ export function HubView({ snapshot, loading, error, onRetry }: HubViewProps) {
                 className="slot-chip"
                 title={`${mod.module_id} v${mod.version} (${reason})`}
               >
-                <StatusDot tone={modTone} />
+                <StatusDot tone={modTone} label={`Status: ${mod.health.status}`} />
                 <span className="cell-primary">{slotLabel(mod.slot)}</span>
                 <span className="mono">{mod.version}</span>
                 {mod.inflight > 0 ? (
