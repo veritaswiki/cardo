@@ -1,0 +1,20 @@
+[package]
+name = "cardo-modules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Dual-slot hot-swappable module registry, capability sandbox guard, and Bagua 8-slot implementations for Cardo"
+
+[lints]
+workspace = true
+
+# Wave 2 `modules-engineer` may add any pre-declared workspace dependencies from
+# root Cargo.toml (e.g. jsonwebtoken, reqwest, rusqlite, regex, base64, etc.)
+# without modifying root Cargo.toml.
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+async-trait.workspace = true
+cardo-core.workspace = true
+chrono.workspace = true
+serde_json.workspace = true

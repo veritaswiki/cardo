@@ -1,0 +1,76 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/cardo-core",
+    "crates/cardo-modules",
+    "crates/cardo-kernel",
+    "crates/cardo-probe",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+disallowed_methods = "deny"
+todo = "deny"
+unwrap_used = "deny"
+
+[workspace.lints.cargo]
+# Wave 1 pre-declares all Wave 2 workspace dependencies so parallel Wave 2
+# workers never edit root Cargo.toml.
+unused_workspace_dependencies = "allow"
+
+[workspace.dependencies]
+cardo-core = { path = "crates/cardo-core" }
+cardo-modules = { path = "crates/cardo-modules" }
+
+anyhow = "1"
+arc-swap = "1"
+async-trait = "0.1"
+axum = "0.8"
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+futures-util = "0.3"
+hex = "0.4"
+hmac = "0.12"
+http = "1"
+http-body-util = "0.1"
+jsonwebtoken = "9"
+mime_guess = "2"
+qbsdiff = "1.4"
+rand = "0.8"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "socks"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+rust-embed = "8"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+subtle = "2"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "sync", "time", "process", "signal", "fs", "macros", "io-util"] }
+tokio-stream = "0.1"
+tower = "0.5"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+url = { version = "2", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,19 @@
+[package]
+name = "cardo-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Ultra-lightweight edge telemetry and redacted log forwarder for Cardo (< 8 MiB RSS)"
+
+[[bin]]
+name = "cardo-probe"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+# Wave 2 `kernel-probe-engineer` may add any pre-declared workspace dependencies
+# from root Cargo.toml (clap, reqwest, tokio, tracing-subscriber, etc.) without
+# modifying root Cargo.toml.
+[dependencies]
+cardo-core.workspace = true

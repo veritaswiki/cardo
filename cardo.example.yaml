@@ -1,0 +1,295 @@
+# Cardo Unified Personal Network, Ops & AI Hub — Declarative Configuration Example
+# All domains use RFC 2606 reserved names (`cardo.example`, `example.com`),
+# private/Tailnet RFC 6598 (`100.64.x.x`) / loopback (`127.0.0.1`) addresses,
+# and zero-plaintext `env:` / `file:` secret references.
+
+version: 1
+
+server:
+  bind_host: "127.0.0.1"
+  port: 18080
+  data_dir: "./data"
+  max_request_body_bytes: 4194304
+  drain_timeout_secs: 15
+  pulse_channel_capacity: 1024
+
+identity:
+  admin_session_secret: "env:CARDO_ADMIN_SESSION_SECRET"
+  admin_bearer_token: "file:/run/secrets/cardo-admin.token"
+  probe_hmac_secret: "file:/run/secrets/cardo-probe-hmac.key"
+  probe_replay_window_secs: 300
+  amp_jwt:
+    enabled: true
+    issuer: "https://auth.example.com/api/workload-identity"
+    jwks_url: "https://auth.example.com/api/workload-identity/jwks.json"
+    audience: "https://mem.cardo.example"
+    allowed_subjects:
+      - "user_example_owner_001"
+    required_token_use: "mcp"
+    proxy_url: "http://127.0.0.1:7891"
+    clock_skew_secs: 30
+  oauth21:
+    enabled: true
+    public_base_url: "https://mem.cardo.example"
+    passphrase_ref: "env:CARDO_OAUTH_PASSPHRASE"
+    jwt_secret_ref: "file:/run/secrets/cardo-oauth-jwt.key"
+    csrf_secret_ref: "file:/run/secrets/cardo-oauth-csrf.key"
+    static_client_id: "cardo-example-client"
+    static_client_secret_ref: "file:/run/secrets/cardo-oauth-client.secret"
+    allowed_scopes:
+      - "mcp:tools"
+      - "mcp:nmem"
+      - "mcp:ov"
+    access_token_ttl_secs: 86400
+    refresh_token_ttl_days: 90
+    state_file: "./data/oauth-state.json"
+  static_bearers:
+    - id: "desktop-cli"
+      token_ref: "env:CARDO_DESKTOP_BEARER"
+      scopes:
+        - "mcp:tools"
+        - "mcp:nmem"
+      allowed_routes:
+        - "/mcp/nmem/ro"
+        - "/mcp/ov/ro"
+
+vault:
+  enforce_mode_0600: true
+  extra_redact_patterns:
+    - "CUSTOM_SECRET_[A-Z0-9]{12,}"
+  named_secrets:
+    openviking_api_key: "file:/run/secrets/ovcli.conf#json:api_key"
+    search_mcp_token: "file:/run/secrets/search-mcp.env#env:MCP_TOKEN"
+    model_hub_token: "env:CARDO_MODEL_UPSTREAM_TOKEN"
+
+ingress:
+  primary_domain: "cardo.example"
+  dual_track_domains:
+    - "legacy.cardo.example"
+  cloudflare_account_id_ref: "env:CARDO_CF_ACCOUNT_ID"
+  cloudflare_api_token_ref: "env:CARDO_CF_API_TOKEN"
+  routes:
+    - id: "hub-primary"
+      host: "hub.cardo.example"
+      path_prefix: "/"
+      exposure: "cloudflare_public"
+      auth_mode: "admin_session"
+      target_url: "http://127.0.0.1:18080"
+      track: "primary"
+    - id: "mem-primary"
+      host: "mem.cardo.example"
+      path_prefix: "/mcp"
+      exposure: "cloudflare_public"
+      auth_mode: "amp_jwt"
+      target_url: "http://127.0.0.1:18080"
+      track: "primary"
+    - id: "mem-dual-track"
+      host: "legacy.cardo.example"
+      path_prefix: "/mcp"
+      exposure: "cloudflare_public"
+      auth_mode: "amp_jwt"
+      target_url: "http://127.0.0.1:18080"
+      track: "dual_track"
+
+mesh:
+  node_id: "hub-main"
+  sample_interval_secs: 30
+  probe_stale_after_secs: 120
+  tailscale_enabled: true
+  system_units:
+    - "tailscaled"
+  user_units:
+    - "cardo"
+  mounts:
+    - "/"
+  disk_warn_pct: 80
+  disk_critical_pct: 90
+  steal_warn_pct: 35.0
+  nodes:
+    - id: "edge-relay-1"
+      display_name: "Edge Relay 01"
+      role: "relay"
+      tailscale_ip: "100.64.0.11"
+      expected_services:
+        - "sing-box"
+    - id: "workstation-1"
+      display_name: "Desktop Workstation"
+      role: "workstation"
+      tailscale_ip: "100.64.0.21"
+      expected_services: []
+
+ai_pipe:
+  upstreams:
+    - id: "nmem-local"
+      kind: "mcp_upstream"
+      url: "http://127.0.0.1:14242/mcp"
+      auth_mode: "strip"
+      disable_keepalive: true
+      timeout_secs: 60
+    - id: "ov-local"
+      kind: "mcp_upstream"
+      url: "http://127.0.0.1:1933/mcp"
+      auth_mode: "bearer_inject"
+      auth_secret_ref: "file:/run/secrets/ovcli.conf#json:api_key"
+      disable_keepalive: true
+      timeout_secs: 60
+    - id: "search-local"
+      kind: "mcp_upstream"
+      url: "http://127.0.0.1:3431/mcp"
+      auth_mode: "bearer_inject"
+      auth_secret_ref: "file:/run/secrets/search-mcp.env#env:MCP_TOKEN"
+      disable_keepalive: true
+      timeout_secs: 30
+    - id: "model-gateway-local"
+      kind: "model_upstream"
+      url: "http://127.0.0.1:8317/v1"
+      auth_mode: "bearer_inject"
+      auth_secret_ref: "env:CARDO_MODEL_UPSTREAM_TOKEN"
+      disable_keepalive: true
+      timeout_secs: 120
+  mcp_profiles:
+    - id: "nmem-ro"
+      path: "/mcp/nmem/ro"
+      upstream_id: "nmem-local"
+      auth_scheme: "amp_jwt"
+      read_only: true
+      allow_tools:
+        - "memory_search"
+        - "memory_get"
+        - "memory_list_spaces"
+        - "working_memory_read"
+      deny_tools:
+        - "memory_delete"
+        - "memory_purge"
+      strip_headers:
+        - "x-nmem-space-protocol"
+      inject_headers:
+        x-nowledge-tool-schema-profile: "google_genai"
+      max_response_bytes: 262144
+      rate_limit_rpm: 120
+      resource_name: "Nowledge Mem MCP (Read-Only)"
+      scopes:
+        - "mcp:tools"
+        - "mcp:nmem"
+    - id: "ov-ro"
+      path: "/mcp/ov/ro"
+      upstream_id: "ov-local"
+      auth_scheme: "oauth21"
+      read_only: true
+      allow_tools:
+        - "ov_find"
+        - "ov_search"
+        - "ov_read"
+        - "ov_ls"
+      deny_tools: []
+      strip_headers:
+        - "x-nmem-space-protocol"
+      inject_headers: {}
+      max_response_bytes: 262144
+      rate_limit_rpm: 120
+      resource_name: "OpenViking MCP (Read-Only)"
+      scopes:
+        - "mcp:tools"
+        - "mcp:ov"
+    - id: "search-lite"
+      path: "/mcp/search"
+      upstream_id: "search-local"
+      auth_scheme: "amp_jwt"
+      read_only: true
+      allow_tools:
+        - "web_search"
+        - "web_fetch"
+      deny_tools: []
+      strip_headers:
+        - "x-nmem-space-protocol"
+      inject_headers: {}
+      max_response_bytes: 131072
+      rate_limit_rpm: 60
+      resource_name: "Search MCP"
+      scopes:
+        - "mcp:tools"
+  model_aliases:
+    - alias: "cardo/reasoner-high"
+      upstream_id: "model-gateway-local"
+      upstream_model: "example-reasoner-v4"
+      context_window: 200000
+      max_output_tokens: 16384
+      allowed_efforts:
+        - "low"
+        - "medium"
+        - "high"
+      denied_efforts: []
+      rpm_limit: 30
+      daily_budget_usd: 15.0
+      enabled: true
+      phase_note: "Phase 2 north-bound logical model contract"
+    - alias: "cardo/fast-lite"
+      upstream_id: "model-gateway-local"
+      upstream_model: "example-fast-v4"
+      context_window: 128000
+      max_output_tokens: 8192
+      allowed_efforts:
+        - "low"
+        - "medium"
+      denied_efforts:
+        - "high"
+      rpm_limit: 120
+      daily_budget_usd: 5.0
+      enabled: true
+      phase_note: "Fast batch alias with effort cap"
+
+portal:
+  title: "Cardo Hub"
+  groups:
+    - id: "ai-infra"
+      title: "AI Infrastructure"
+      services:
+        - id: "nmem-ui"
+          name: "Memory Store"
+          local_url: "http://127.0.0.1:14242"
+          tailnet_url: "http://100.64.0.10:14242"
+          public_url: "https://mem.cardo.example"
+          health_url: "http://127.0.0.1:14242/health"
+          endpoint_id: "nmem-local"
+        - id: "model-hub"
+          name: "Model Gateway"
+          local_url: "http://127.0.0.1:8317"
+          tailnet_url: "http://100.64.0.10:8317"
+          endpoint_id: "model-gateway-local"
+    - id: "workspace-apps"
+      title: "Personal Apps"
+      services:
+        - id: "vault-idp"
+          name: "Identity Vault"
+          tailnet_url: "https://vault.cardo.example"
+          public_url: "https://vault.cardo.example"
+
+ledger:
+  retention_days: 7
+  max_query_limit: 500
+  allowed_systemd_units:
+    - "cardo"
+    - "tailscaled"
+  tail_files:
+    - id: "cardo-audit"
+      service: "cardo"
+      path: "./data/audit.log"
+  accept_probe_logs: true
+
+control_mcp:
+  enabled: true
+  path: "/cardo/mcp"
+  auth_scheme: "admin_bearer"
+  plan_ttl_secs: 600
+  allow_apply: true
+  max_backups: 20
+
+update:
+  enabled: true
+  repo: "example-org/cardo"
+  api_base: "https://api.github.com"
+  proxy_url: "socks5h://127.0.0.1:7891"
+  idle_window_start: "03:00"
+  idle_window_end: "05:00"
+  min_idle_secs: 120
+  github_token_ref: "env:CARDO_GITHUB_TOKEN"

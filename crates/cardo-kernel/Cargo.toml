@@ -1,0 +1,21 @@
+[package]
+name = "cardo-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cardo unified hub microkernel binary (Yang/Yin dual-plane runtime)"
+
+[[bin]]
+name = "cardo"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+# Wave 2 `kernel-probe-engineer` may add any pre-declared workspace dependencies
+# from root Cargo.toml (axum, clap, rusqlite, rust-embed, reqwest, tower-http,
+# tracing-subscriber, etc.) without modifying root Cargo.toml.
+[dependencies]
+anyhow.workspace = true
+cardo-core.workspace = true
+cardo-modules.workspace = true
