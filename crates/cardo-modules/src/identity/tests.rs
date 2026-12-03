@@ -830,3 +830,168 @@ async fn oauth21_full_pkce_dcr_refresh_rotation_and_rfc8707_isolation() {
         .unwrap();
     assert_eq!(bad_pkce_resp.status, 400);
 }
+
+#[test]
+fn oauth_state_store_prunes_expired_tokens_dead_families_and_enforces_caps() {
+    use oauth_store::{AccessTokenRecord, MAX_ACCESS_TOKENS, RefreshTokenRecord};
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = dir.path().join("oauth-state.json");
+    let mut store = OAuthStateStore::new(state_path.clone());
+    let now_ms = Utc::now().timestamp_millis();
+
+    // Seed expired & active access/refresh tokens + rotated refresh hashes for live & dead families
+    store.state.access_tokens.insert(
+        "expired_at".to_string(),
+        AccessTokenRecord {
+            client_id: "c1".to_string(),
+            subject: "owner".to_string(),
+            scope: "mcp:tools".to_string(),
+            resource: "https://mem.cardo.example".to_string(),
+            family_id: "fam_dead".to_string(),
+            issued_at_ms: now_ms - 10_000,
+            expires_at_ms: now_ms - 1,
+        },
+    );
+    store.state.access_tokens.insert(
+        "live_at".to_string(),
+        AccessTokenRecord {
+            client_id: "c1".to_string(),
+            subject: "owner".to_string(),
+            scope: "mcp:tools".to_string(),
+            resource: "https://mem.cardo.example".to_string(),
+            family_id: "fam_live".to_string(),
+            issued_at_ms: now_ms,
+            expires_at_ms: now_ms + 60_000,
+        },
+    );
+    store.state.refresh_tokens.insert(
+        "expired_rt".to_string(),
+        RefreshTokenRecord {
+            client_id: "c1".to_string(),
+            subject: "owner".to_string(),
+            scope: "mcp:tools".to_string(),
+            resource: "https://mem.cardo.example".to_string(),
+            family_id: "fam_dead".to_string(),
+            issued_at_ms: now_ms - 10_000,
+            expires_at_ms: now_ms - 1,
+        },
+    );
+    store.state.refresh_tokens.insert(
+        "live_rt".to_string(),
+        RefreshTokenRecord {
+            client_id: "c1".to_string(),
+            subject: "owner".to_string(),
+            scope: "mcp:tools".to_string(),
+            resource: "https://mem.cardo.example".to_string(),
+            family_id: "fam_live".to_string(),
+            issued_at_ms: now_ms,
+            expires_at_ms: now_ms + 60_000,
+        },
+    );
+    store
+        .state
+        .rotated_refresh_hashes
+        .insert("rot_dead".to_string(), "fam_dead".to_string());
+    store
+        .state
+        .rotated_refresh_hashes
+        .insert("rot_live".to_string(), "fam_live".to_string());
+
+    assert!(store.prune_expired(now_ms));
+    assert!(!store.state.access_tokens.contains_key("expired_at"));
+    assert!(store.state.access_tokens.contains_key("live_at"));
+    assert!(!store.state.refresh_tokens.contains_key("expired_rt"));
+    assert!(store.state.refresh_tokens.contains_key("live_rt"));
+    assert!(!store.state.rotated_refresh_hashes.contains_key("rot_dead"));
+    assert!(store.state.rotated_refresh_hashes.contains_key("rot_live"));
+
+    // Verify hard upper cap on access_tokens evicts earliest-expiring entries
+    for i in 0..(MAX_ACCESS_TOKENS + 5) {
+        store.state.access_tokens.insert(
+            format!("cap_at_{i:05}"),
+            AccessTokenRecord {
+                client_id: "c1".to_string(),
+                subject: "owner".to_string(),
+                scope: "mcp:tools".to_string(),
+                resource: "https://mem.cardo.example".to_string(),
+                family_id: "fam_live".to_string(),
+                issued_at_ms: now_ms,
+                expires_at_ms: now_ms + 1_000 + (i as i64),
+            },
+        );
+    }
+    store.save(now_ms).unwrap();
+    assert_eq!(store.state.access_tokens.len(), MAX_ACCESS_TOKENS);
+    verify_mode_0600(&state_path).unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn malformed_oauth_authorize_post_returns_http_400_not_err() {
+    let dir = tempfile::tempdir().unwrap();
+    let pass_file = dir.path().join("passphrase.secret");
+    let jwt_file = dir.path().join("jwt.secret");
+    let csrf_file = dir.path().join("csrf.secret");
+    write_file_0600(&pass_file, b"owner-test-passphrase-01").unwrap();
+    write_file_0600(&jwt_file, b"0123456789abcdef0123456789abcdef").unwrap();
+    write_file_0600(&csrf_file, b"fedcba9876543210fedcba9876543210").unwrap();
+
+    let vault: Arc<dyn VaultRefSlot> = Arc::new(DefaultVaultRef::new(
+        test_manifest(
+            SlotKind::VaultRef,
+            vec![Capability::ReadConfig, Capability::ReadSecretsRef],
+        ),
+        VaultConfig::default(),
+    ));
+    let cfg = IdentityConfig {
+        admin_session_secret: None,
+        admin_bearer_token: None,
+        probe_hmac_secret: None,
+        probe_replay_window_secs: 300,
+        amp_jwt: None,
+        oauth21: Some(OAuth21Config {
+            enabled: true,
+            public_base_url: "https://mem.cardo.example".to_string(),
+            passphrase_ref: SecretRef::new(format!("file:{}", pass_file.display())),
+            jwt_secret_ref: SecretRef::new(format!("file:{}", jwt_file.display())),
+            csrf_secret_ref: SecretRef::new(format!("file:{}", csrf_file.display())),
+            static_client_id: None,
+            static_client_secret_ref: None,
+            allowed_scopes: vec!["mcp:tools".to_string()],
+            access_token_ttl_secs: 3600,
+            refresh_token_ttl_days: 30,
+            state_file: PathBuf::from("./data/oauth-state.json"),
+        }),
+        static_bearers: Vec::new(),
+    };
+
+    let id = DefaultIdentity::new(
+        test_manifest(
+            SlotKind::Identity,
+            vec![Capability::ReadConfig, Capability::ReadSecretsRef],
+        ),
+        cfg,
+        vec![make_profile("nmem", "/mcp/nmem/ro")],
+        dir.path().to_path_buf(),
+        vault,
+    );
+
+    let json_hdrs = BTreeMap::from([("content-type".to_string(), "application/json".to_string())]);
+    let bad_json = id
+        .handle_oauth_endpoint("POST", "/oauth/authorize", None, &json_hdrs, b"{invalid")
+        .await
+        .expect("malformed JSON POST /oauth/authorize must return Ok(400), never Err")
+        .expect("expected OAuth response");
+    assert_eq!(bad_json.status, 400);
+
+    let form_hdrs = BTreeMap::from([(
+        "content-type".to_string(),
+        "application/x-www-form-urlencoded".to_string(),
+    )]);
+    let bad_utf8 = id
+        .handle_oauth_endpoint("POST", "/oauth/authorize", None, &form_hdrs, &[0xff, 0xfe])
+        .await
+        .expect("non-UTF8 POST /oauth/authorize must return Ok(400), never Err")
+        .expect("expected OAuth response");
+    assert_eq!(bad_utf8.status, 400);
+}

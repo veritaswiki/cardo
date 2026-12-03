@@ -166,24 +166,50 @@ pub trait SandboxGuard: Send + Sync {
     fn check_capability(&self, required: Capability) -> std::result::Result<(), SandboxViolation>;
 }
 
+impl Capability {
+    #[inline]
+    const fn bit(self) -> u32 {
+        match self {
+            Self::ReadConfig => 1 << 0,
+            Self::ProposeConfig => 1 << 1,
+            Self::ApplyConfig => 1 << 2,
+            Self::ReadSecretsRef => 1 << 3,
+            Self::ReadTelemetry => 1 << 4,
+            Self::ReadLogs => 1 << 5,
+            Self::WriteLogs => 1 << 6,
+            Self::InspectTraffic => 1 << 7,
+            Self::ModifyHeaders => 1 << 8,
+            Self::EnforceToolPolicy => 1 << 9,
+            Self::RouteModels => 1 << 10,
+            Self::NetworkProbe => 1 << 11,
+            Self::ReadTailscale => 1 << 12,
+            Self::ManageUpdate => 1 << 13,
+        }
+    }
+}
+
 /// Concrete default Deny-All capability guard constructed from a verified `ModuleManifest`.
 #[derive(Debug, Clone)]
 pub struct CapabilityGuard {
     module_id: String,
     slot: SlotKind,
     granted_list: Vec<Capability>,
-    granted_set: BTreeSet<Capability>,
+    granted_mask: u32,
 }
 
 impl CapabilityGuard {
     pub fn from_manifest(manifest: &ModuleManifest) -> Self {
         let granted_set: BTreeSet<Capability> = manifest.capabilities.iter().copied().collect();
-        let granted_list: Vec<Capability> = granted_set.iter().copied().collect();
+        let mut granted_mask = 0u32;
+        for cap in &granted_set {
+            granted_mask |= cap.bit();
+        }
+        let granted_list: Vec<Capability> = granted_set.into_iter().collect();
         Self {
             module_id: manifest.id.clone(),
             slot: manifest.slot,
             granted_list,
-            granted_set,
+            granted_mask,
         }
     }
 
@@ -192,7 +218,7 @@ impl CapabilityGuard {
             module_id: module_id.into(),
             slot,
             granted_list: Vec::new(),
-            granted_set: BTreeSet::new(),
+            granted_mask: 0,
         }
     }
 }
@@ -210,8 +236,9 @@ impl SandboxGuard for CapabilityGuard {
         &self.granted_list
     }
 
+    #[inline]
     fn check_capability(&self, required: Capability) -> std::result::Result<(), SandboxViolation> {
-        if self.granted_set.contains(&required) {
+        if (self.granted_mask & required.bit()) != 0 {
             Ok(())
         } else {
             Err(SandboxViolation {

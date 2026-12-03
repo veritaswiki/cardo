@@ -5,7 +5,7 @@
 //! - `/v1/*` (Logical Model Northbound routes delegated to `AiPipeSlot`)
 //! - Dynamic `control_mcp.path` (`/cardo/mcp`) & Virtual MCP Data-Plane profiles (`ArcSwap` live reload!)
 //! - Fail-Closed 404 for unknown reserved API/MCP/OAuth/V1/Control/Well-Known paths
-//! - Embedded Desktop UI (`rust-embed` from `$OUT_DIR/web-dist`)
+//! - Embedded Desktop UI (compile-time gzip-9 + SHA-256 ETag/304 + immutable cache)
 
 mod admin;
 mod control;
@@ -18,20 +18,21 @@ use crate::proxy::{handle_mcp_proxy, handle_v1_model_proxy, handle_v1_models};
 use crate::state::KernelState;
 use axum::Json;
 use axum::Router;
+use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::header::HeaderValue;
-use axum::http::{Method, StatusCode, Uri, header};
+use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
-use cardo_core::config::{normalize_route_path, path_matches_prefix};
+use bytes::Bytes;
+use cardo_core::config::{normalize_route_path_str, path_matches_prefix};
 use cardo_core::model::{ApiEnvelope, ErrorClass};
-use rust_embed::Embed;
+use flate2::read::GzDecoder;
+use std::io::Read;
 use std::sync::Arc;
 
-#[derive(Embed)]
-#[folder = "$OUT_DIR/web-dist"]
-struct WebAssets;
+include!(concat!(env!("OUT_DIR"), "/embedded_ui.rs"));
 
 /// Builds the complete Cardo Axum router backed by lock-free `ArcSwap<RuntimeState>`.
 /// Request body size limits are enforced dynamically per-request from live
@@ -120,8 +121,10 @@ pub fn build_router(state: Arc<KernelState>) -> Router {
 }
 
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
-    let path = req.uri().path().to_string();
-    let is_dynamic_or_api = is_reserved_non_ui_prefix(&path) || path == "/healthz";
+    let is_dynamic_or_api = {
+        let path = req.uri().path();
+        is_reserved_non_ui_prefix(path) || path == "/healthz"
+    };
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert(
@@ -158,68 +161,162 @@ pub(super) async fn fail_closed_not_found() -> impl IntoResponse {
 
 async fn dynamic_dispatch_or_ui(State(state): State<Arc<KernelState>>, req: Request) -> Response {
     let rt = state.runtime.load_full();
-    let norm_path = normalize_route_path(req.uri().path());
+    let norm_path = normalize_route_path_str(req.uri().path());
 
     // 1. Dynamic Control MCP path (e.g. `/cardo/mcp`)
     if rt.config.control_mcp.enabled
-        && norm_path == normalize_route_path(&rt.config.control_mcp.path)
+        && norm_path == normalize_route_path_str(&rt.config.control_mcp.path)
     {
         return control::handle_control_mcp(state, rt, req).await;
     }
 
     // 2. Dynamic Virtual MCP Data-Plane profiles (hot-reloaded via ArcSwap!)
-    if let Some(profile) = rt.modules.ai_pipe().match_profile(&norm_path) {
+    if let Some(profile) = rt.modules.ai_pipe().match_profile(norm_path) {
         return handle_mcp_proxy(state, rt, profile, req).await;
     }
 
     // 3. Fail-Closed 404 for ANY unknown reserved route prefix (never fall through to SPA HTML!)
-    if is_reserved_non_ui_prefix(&norm_path) {
+    if is_reserved_non_ui_prefix(norm_path) {
         return fail_closed_not_found().await.into_response();
     }
 
-    // 4. Embedded Desktop UI (`rust-embed` from `$OUT_DIR/web-dist`)
+    // 4. Embedded Desktop UI (pre-compressed gzip-9 + ETag/304 + immutable assets)
     if !matches!(*req.method(), Method::GET | Method::HEAD) {
         return fail_closed_not_found().await.into_response();
     }
-    serve_embedded_ui(req.uri())
+    serve_embedded_ui(req.uri(), req.headers())
 }
 
-fn serve_embedded_ui(uri: &Uri) -> Response {
+fn client_accepts_gzip(headers: &HeaderMap) -> bool {
+    for hv in headers.get_all(header::ACCEPT_ENCODING) {
+        let Ok(raw) = hv.to_str() else {
+            continue;
+        };
+        for item in raw.split(',') {
+            let mut parts = item.split(';');
+            let coding = parts.next().map(str::trim).unwrap_or("");
+            if !coding.eq_ignore_ascii_case("gzip") {
+                continue;
+            }
+            let mut disallowed = false;
+            for param in parts {
+                if let Some((k, v)) = param.split_once('=')
+                    && k.trim().eq_ignore_ascii_case("q")
+                    && let Ok(q) = v.trim().parse::<f32>()
+                    && q <= 0.0
+                {
+                    disallowed = true;
+                }
+            }
+            if !disallowed {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn strip_weak_etag(tag: &str) -> &str {
+    let trimmed = tag.trim();
+    trimmed
+        .strip_prefix("W/")
+        .or_else(|| trimmed.strip_prefix("w/"))
+        .unwrap_or(trimmed)
+}
+
+fn if_none_match_matches(headers: &HeaderMap, current_etag: &str) -> bool {
+    let current_norm = strip_weak_etag(current_etag);
+    for hv in headers.get_all(header::IF_NONE_MATCH) {
+        let Ok(raw) = hv.to_str() else {
+            continue;
+        };
+        for candidate in raw.split(',') {
+            let cand = candidate.trim();
+            if cand == "*" || strip_weak_etag(cand) == current_norm {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn build_embedded_asset_response(asset: &'static EmbeddedAsset, headers: &HeaderMap) -> Response {
+    let serve_gzip = asset.is_gzip && client_accepts_gzip(headers);
+    let etag = if serve_gzip {
+        asset.etag_gzip.unwrap_or(asset.etag_raw)
+    } else {
+        asset.etag_raw
+    };
+    let cache = if asset.immutable {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+
+    if if_none_match_matches(headers, etag) {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::NOT_MODIFIED;
+        let h = resp.headers_mut();
+        h.insert(header::ETAG, HeaderValue::from_static(etag));
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+        if asset.is_gzip {
+            h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+        if serve_gzip {
+            h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        }
+        return resp;
+    }
+
+    let body = if serve_gzip {
+        // Zero-copy, zero-CPU serving directly from static embedded gzip-9 bytes
+        Body::from(Bytes::from_static(asset.data))
+    } else if asset.is_gzip {
+        // Transparent fallback for clients without `Accept-Encoding: gzip`
+        let mut decoder = GzDecoder::new(asset.data);
+        let mut plain = Vec::with_capacity(asset.raw_len);
+        if decoder.read_to_end(&mut plain).is_err() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "asset decode error").into_response();
+        }
+        Body::from(plain)
+    } else {
+        Body::from(Bytes::from_static(asset.data))
+    };
+
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(asset.content_type),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    h.insert(header::ETAG, HeaderValue::from_static(etag));
+    if asset.is_gzip {
+        h.insert(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    if serve_gzip {
+        h.insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    }
+    resp
+}
+
+fn serve_embedded_ui(uri: &Uri, headers: &HeaderMap) -> Response {
     let path = uri.path().trim_start_matches('/');
     if path.contains("..") {
         return (StatusCode::BAD_REQUEST, "invalid path").into_response();
     }
     let candidate = if path.is_empty() { "index.html" } else { path };
 
-    if let Some(file) = WebAssets::get(candidate) {
-        let mime = mime_guess::from_path(candidate).first_or_octet_stream();
-        let cache = if candidate.starts_with("assets/") {
-            "public, max-age=31536000, immutable"
-        } else {
-            "no-cache"
-        };
-        return (
-            [
-                (header::CONTENT_TYPE, mime.as_ref()),
-                (header::CACHE_CONTROL, cache),
-            ],
-            file.data,
-        )
-            .into_response();
+    if let Some(asset) = find_embedded_asset(candidate) {
+        return build_embedded_asset_response(asset, headers);
     }
 
     // SPA fallback ONLY for extensionless UI paths (e.g. /network, /ai-connect, /logs)
     if !candidate.contains('.')
-        && let Some(index) = WebAssets::get("index.html")
+        && let Some(index) = find_embedded_asset("index.html")
     {
-        return (
-            [
-                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
-                (header::CACHE_CONTROL, "no-cache"),
-            ],
-            index.data,
-        )
-            .into_response();
+        return build_embedded_asset_response(index, headers);
     }
 
     (StatusCode::NOT_FOUND, "asset not found").into_response()

@@ -12,6 +12,7 @@ use cardo_kernel::updater::{
 };
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
+use std::time::Duration;
 
 /// Cardo unified hub microkernel (Yang/Yin dual-plane runtime).
 #[derive(Parser, Debug)]
@@ -193,8 +194,31 @@ fn load_config(path: Option<&PathBuf>) -> Result<CardoConfig> {
     }
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn resolve_worker_threads() -> usize {
+    if let Ok(raw) = std::env::var("CARDO_WORKER_THREADS")
+        && let Ok(parsed) = raw.trim().parse::<usize>()
+        && parsed >= 1
+    {
+        return parsed.clamp(1, 32);
+    }
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2)
+        .clamp(2, 3)
+}
+
+fn build_bounded_runtime() -> Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(resolve_worker_threads())
+        .max_blocking_threads(3)
+        .thread_keep_alive(Duration::from_secs(15))
+        .thread_name("cardo-rt")
+        .enable_all()
+        .build()
+        .context("failed building bounded Tokio runtime")
+}
+
+fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -207,7 +231,10 @@ async fn main() -> Result<()> {
     if let Some(cmd) = cli.command {
         return match cmd {
             CardoCommand::Validate(args) => handle_validate(args),
-            CardoCommand::SelfUpdate(args) => handle_self_update(args).await,
+            CardoCommand::SelfUpdate(args) => {
+                let rt = build_bounded_runtime()?;
+                rt.block_on(handle_self_update(args))
+            }
             CardoCommand::Module(m) => match m.action {
                 ModuleAction::Verify(v) => handle_module_verify(v),
             },
@@ -224,27 +251,30 @@ async fn main() -> Result<()> {
     }
     cfg.validate()?;
 
-    if cli.snapshot_once {
-        let (state, _rx) = KernelState::initialize(cfg, cli.config)?;
-        let (hub, network) = state.collect_snapshots_once().await;
-        let rt = state.runtime.load();
-        let ai_connect = rt.modules.ai_pipe().ai_connect_snapshot(
-            rt.modules.control_mcp().recent_plans(),
-            state.can_rollback(),
-        );
-        let mut out = serde_json::json!({
-            "version": CARDO_VERSION,
-            "hub": hub,
-            "network": network,
-            "ai_connect": ai_connect,
-            "modules": rt.modules.status_views(),
-        });
-        redact_json_value(&mut out);
-        println!("{}", serde_json::to_string_pretty(&out)?);
-        return Ok(());
-    }
+    let rt = build_bounded_runtime()?;
+    rt.block_on(async move {
+        if cli.snapshot_once {
+            let (state, _rx) = KernelState::initialize(cfg, cli.config)?;
+            let (hub, network) = state.collect_snapshots_once().await;
+            let loaded_rt = state.runtime.load();
+            let ai_connect = loaded_rt.modules.ai_pipe().ai_connect_snapshot(
+                loaded_rt.modules.control_mcp().recent_plans(),
+                state.can_rollback(),
+            );
+            let mut out = serde_json::json!({
+                "version": CARDO_VERSION,
+                "hub": hub,
+                "network": network,
+                "ai_connect": ai_connect,
+                "modules": loaded_rt.modules.status_views(),
+            });
+            redact_json_value(&mut out);
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            return Ok(());
+        }
 
-    run_server(cfg, cli.config).await
+        run_server(cfg, cli.config).await
+    })
 }
 
 fn handle_validate(args: ValidateArgs) -> Result<()> {

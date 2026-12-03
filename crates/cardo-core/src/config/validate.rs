@@ -126,6 +126,9 @@ impl CardoConfig {
         if self.server.pulse_channel_capacity == 0 {
             errors.push("server.pulse_channel_capacity must be > 0".to_string());
         }
+        if self.server.max_inflight_streams == 0 {
+            errors.push("server.max_inflight_streams must be > 0".to_string());
+        }
 
         // 2. Identity & SecretRef guards
         if let Some(ref s) = self.identity.admin_session_secret

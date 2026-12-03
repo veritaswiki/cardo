@@ -449,8 +449,16 @@ pub(super) async fn handle_control_mcp(
 
     let ctx = state.build_runtime_context_for_logs(log_query_opt).await;
     let mut result = match rt.modules.control_mcp().handle_call(&call, &ctx).await {
-        Ok(res) => res,
+        Ok(res) => {
+            rt.modules.registry().control_mcp.record_success();
+            res
+        }
         Err(err) => {
+            let _ = rt
+                .modules
+                .registry()
+                .control_mcp
+                .record_failure_and_maybe_trip();
             let clean = scrub_text(&rt, &err.to_string());
             let summary = format!("control_mcp error: {clean}");
             emit_gateway_pulse(

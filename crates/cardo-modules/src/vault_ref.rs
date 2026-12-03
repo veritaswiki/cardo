@@ -5,8 +5,8 @@
 //! contents, or raw credential file paths.
 
 use anyhow::{Result, bail};
+use arc_swap::ArcSwap;
 use cardo_core::config::{SecretRef, SecretRefKind, VaultConfig};
-use cardo_core::crypto::verify_mode_0600;
 use cardo_core::module::{
     Capability, CapabilityGuard, ModuleManifest, SandboxGuard, SlotHealth, VaultRefSlot,
 };
@@ -14,15 +14,34 @@ use cardo_core::redact::{
     compile_extra_patterns, redact_json_value_with_extra, redact_text_with_extra,
 };
 use regex::Regex;
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::RwLock;
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Default TTL between `stat(2)` mtime/permission re-validations for cached
+/// `file:` secrets. Eliminates repeated syscalls under burst traffic while
+/// preserving live secret rotation and `0600` enforcement within 500ms.
+pub const DEFAULT_STAT_COOLDOWN: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 struct CachedSecret {
+    key: String,
     mtime: Option<SystemTime>,
+    expires_at: Instant,
     value: String,
+}
+
+fn metadata_has_strict_0600(meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o077) == 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
 }
 
 /// Builtin 坤 (`VaultRefSlot`) implementation.
@@ -32,7 +51,11 @@ pub struct DefaultVaultRef {
     config: VaultConfig,
     extra_patterns: Vec<Regex>,
     health: SlotHealth,
-    cache: RwLock<HashMap<String, CachedSecret>>,
+    stat_cooldown: Duration,
+    /// Wait-free snapshot for hot-path cached `file:` secret hits (no locks, no SipHash).
+    fast_cache: ArcSwap<Vec<CachedSecret>>,
+    /// Serializes cold-path cache updates/evictions before publishing to `fast_cache`.
+    cache_writer: Mutex<Vec<CachedSecret>>,
 }
 
 impl DefaultVaultRef {
@@ -53,45 +76,88 @@ impl DefaultVaultRef {
             config,
             extra_patterns,
             health,
-            cache: RwLock::new(HashMap::new()),
+            stat_cooldown: DEFAULT_STAT_COOLDOWN,
+            fast_cache: ArcSwap::from_pointee(Vec::new()),
+            cache_writer: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Overrides the `stat(2)` re-validation cooldown (set `Duration::ZERO` to
+    /// force immediate `stat(2)` verification on every lookup).
+    pub fn with_stat_cooldown(mut self, cooldown: Duration) -> Self {
+        self.stat_cooldown = cooldown;
+        self
+    }
+
+    fn evict_cache_key(&self, cache_key: &str) {
+        if let Ok(mut entries) = self.cache_writer.lock() {
+            let before = entries.len();
+            entries.retain(|e| e.key != cache_key);
+            if entries.len() != before {
+                self.fast_cache.store(Arc::new(entries.clone()));
+            }
         }
     }
 
     fn resolve_file_secret(&self, secret_ref: &SecretRef, raw_path: &str) -> Result<String> {
-        let path = Path::new(raw_path);
-        let meta = std::fs::metadata(path)
-            .map_err(|_| anyhow::anyhow!("secret file reference is unavailable"))?;
+        let cache_key = secret_ref.as_str();
+        let now = Instant::now();
 
-        if self.config.enforce_mode_0600 {
-            if verify_mode_0600(path).is_err() {
+        // Single `stat(2)` syscall validates BOTH existence, `0600` permissions, and `mtime`.
+        let path = Path::new(raw_path);
+        let meta = match std::fs::metadata(path) {
+            Ok(m) => m,
+            Err(_) => {
+                self.evict_cache_key(cache_key);
+                bail!("secret file reference is unavailable");
+            }
+        };
+
+        if !metadata_has_strict_0600(&meta) {
+            if self.config.enforce_mode_0600 {
+                self.evict_cache_key(cache_key);
                 bail!("secret file reference failed strict 0600 permission policy");
             }
-        } else if verify_mode_0600(path).is_err() {
             tracing::warn!(
                 "secret file reference has group/world permissions; recommend chmod 0600"
             );
         }
 
-        let cache_key = secret_ref.as_str();
         let mtime = meta.modified().ok();
-        if let Ok(cache) = self.cache.read()
-            && let Some(hit) = cache.get(cache_key)
+        let expires_at = now + self.stat_cooldown;
+        if mtime.is_some()
+            && let Ok(mut entries) = self.cache_writer.lock()
+            && let Some(hit) = entries.iter_mut().find(|e| e.key == cache_key)
             && hit.mtime == mtime
-            && mtime.is_some()
         {
-            return Ok(hit.value.clone());
+            hit.expires_at = expires_at;
+            let val = hit.value.clone();
+            self.fast_cache.store(Arc::new(entries.clone()));
+            return Ok(val);
         }
 
-        let extracted = secret_ref.resolve(self.config.enforce_mode_0600)?;
+        let extracted = match secret_ref.resolve(self.config.enforce_mode_0600) {
+            Ok(v) => v,
+            Err(err) => {
+                self.evict_cache_key(cache_key);
+                return Err(err);
+            }
+        };
 
-        if let Ok(mut cache) = self.cache.write() {
-            cache.insert(
-                cache_key.to_string(),
-                CachedSecret {
+        if let Ok(mut entries) = self.cache_writer.lock() {
+            if let Some(hit) = entries.iter_mut().find(|e| e.key == cache_key) {
+                hit.mtime = mtime;
+                hit.expires_at = expires_at;
+                hit.value = extracted.clone();
+            } else {
+                entries.push(CachedSecret {
+                    key: cache_key.to_string(),
                     mtime,
+                    expires_at,
                     value: extracted.clone(),
-                },
-            );
+                });
+            }
+            self.fast_cache.store(Arc::new(entries.clone()));
         }
 
         Ok(extracted)
@@ -111,6 +177,20 @@ impl VaultRefSlot for DefaultVaultRef {
         self.guard
             .check_capability(Capability::ReadSecretsRef)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        // Lock-free, SipHash-free hot path for cached `file:` references within cooldown.
+        if !self.stat_cooldown.is_zero() {
+            let key = secret_ref.as_str();
+            let snap = self.fast_cache.load();
+            for entry in snap.iter() {
+                if entry.key == key {
+                    if Instant::now() < entry.expires_at {
+                        return Ok(entry.value.clone());
+                    }
+                    break;
+                }
+            }
+        }
 
         match secret_ref.parse_kind()? {
             SecretRefKind::Env(_) => secret_ref.resolve(self.config.enforce_mode_0600),
@@ -187,7 +267,8 @@ mod tests {
         let vault = DefaultVaultRef::new(
             test_manifest(vec![Capability::ReadConfig, Capability::ReadSecretsRef]),
             cfg,
-        );
+        )
+        .with_stat_cooldown(Duration::ZERO);
 
         let raw_ref = SecretRef::new(format!("file:{}", raw_path.display()));
         assert_eq!(vault.resolve_secret(&raw_ref).unwrap(), "alpha_value_001");
@@ -257,5 +338,36 @@ mod tests {
             .resolve_secret(&SecretRef::new(format!("file:{}", raw_path.display())))
             .unwrap_err();
         assert!(err.to_string().contains("ReadSecretsRef"));
+    }
+
+    #[test]
+    fn stat_cooldown_serves_cached_value_and_revalidates_rotation_and_0600_after_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret_path = dir.path().join("rotatable.key");
+        write_file_0600(&secret_path, b"secret-v1\n").unwrap();
+
+        let vault = DefaultVaultRef::new(
+            test_manifest(vec![Capability::ReadConfig, Capability::ReadSecretsRef]),
+            VaultConfig::default(),
+        )
+        .with_stat_cooldown(Duration::from_millis(30));
+
+        let sref = SecretRef::new(format!("file:{}", secret_path.display()));
+        assert_eq!(vault.resolve_secret(&sref).unwrap(), "secret-v1");
+
+        // Rotate secret and wait past cooldown + filesystem mtime granularity
+        std::thread::sleep(Duration::from_millis(45));
+        write_file_0600(&secret_path, b"secret-v2\n").unwrap();
+        assert_eq!(vault.resolve_secret(&sref).unwrap(), "secret-v2");
+
+        // Permission downgrade to 0644 is detected & evicted after cooldown
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&secret_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::thread::sleep(Duration::from_millis(45));
+            let err = vault.resolve_secret(&sref).unwrap_err();
+            assert!(err.to_string().contains("0600"));
+        }
     }
 }

@@ -28,24 +28,23 @@ cardo-modules = { path = "crates/cardo-modules" }
 anyhow = "1"
 arc-swap = "1"
 async-trait = "0.1"
-axum = "0.8"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 base64 = "0.22"
 bytes = "1"
-chrono = { version = "0.4", features = ["serde"] }
-clap = { version = "4", features = ["derive", "env"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context", "env"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
 http = "1"
 jsonwebtoken = "9"
-mime_guess = "2"
 qbsdiff = "1.4"
 rand = "0.8"
-regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream", "socks"] }
+regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "socks"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
-rust-embed = "8"
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -57,7 +56,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt", "net", "sync", "time", "process", "signal", "fs", "macros", "io-util"] }
 tokio-stream = "0.1"
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["smallvec", "fmt", "env-filter"] }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
@@ -66,3 +65,4 @@ opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
+panic = "abort"

@@ -82,6 +82,11 @@ impl DefaultIdentity {
 
         if let Some(rec) = opaque_hit {
             if rec.expires_at_ms <= now_ms {
+                if let Ok(mut store) = self.oauth_store.write()
+                    && store.prune_expired(now_ms)
+                {
+                    let _ = store.save(now_ms);
+                }
                 return Err(AuthError::InvalidToken {
                     reason: "oauth access token expired".to_string(),
                     www_authenticate: Some(invalid_challenge),
@@ -652,7 +657,18 @@ impl DefaultIdentity {
                 ));
             }
             let content_type = header_value_ci(headers, "content-type").unwrap_or("");
-            let form = parse_request_params(content_type, body)?;
+            let form = match parse_request_params(content_type, body) {
+                Ok(p) => p,
+                Err(_) => {
+                    return Ok(html_response(
+                        400,
+                        render_error_page(
+                            "Invalid Authorization Request",
+                            "Malformed request body.",
+                        ),
+                    ));
+                }
+            };
             let mut params = AuthorizeParams::from_map(&form);
             let client = match self.validate_authorize_params(&mut params) {
                 AuthorizeValidation::Valid(c) => c,

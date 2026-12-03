@@ -34,6 +34,7 @@ pub(super) async fn oauth_delegate_handler(
         .await
     {
         Ok(Some(oauth_resp)) => {
+            rt.modules.registry().identity.record_success();
             let status = StatusCode::from_u16(oauth_resp.status)
                 .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
             let mut resp = Response::new(Body::from(oauth_resp.body));
@@ -51,13 +52,23 @@ pub(super) async fn oauth_delegate_handler(
             }
             resp
         }
-        Ok(None) => fail_closed_not_found().await.into_response(),
-        Err(err) => api_err(
-            &rt,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "oauth_error",
-            ErrorClass::Internal,
-            err.to_string(),
-        ),
+        Ok(None) => {
+            rt.modules.registry().identity.record_success();
+            fail_closed_not_found().await.into_response()
+        }
+        Err(err) => {
+            let _ = rt
+                .modules
+                .registry()
+                .identity
+                .record_failure_and_maybe_trip();
+            api_err(
+                &rt,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "oauth_error",
+                ErrorClass::Internal,
+                err.to_string(),
+            )
+        }
     }
 }

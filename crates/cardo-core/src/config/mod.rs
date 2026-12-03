@@ -54,19 +54,24 @@ pub fn build_upstream_auth_header(
     }
 }
 
-pub fn normalize_route_path(raw: &str) -> String {
+/// Returns the normalized route path slice without allocating.
+pub fn normalize_route_path_str(raw: &str) -> &str {
     let trimmed = raw.trim();
     if trimmed.len() > 1 {
-        trimmed.trim_end_matches('/').to_string()
+        trimmed.trim_end_matches('/')
     } else {
-        trimmed.to_string()
+        trimmed
     }
+}
+
+pub fn normalize_route_path(raw: &str) -> String {
+    normalize_route_path_str(raw).to_string()
 }
 
 /// Segment-boundary prefix matcher shared by Ingress, Identity ACL, AiPipe, and Kernel.
 pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
-    let norm_path = normalize_route_path(path);
-    let norm_prefix = normalize_route_path(prefix);
+    let norm_path = normalize_route_path_str(path);
+    let norm_prefix = normalize_route_path_str(prefix);
     if norm_prefix.is_empty() {
         return false;
     }
@@ -74,7 +79,7 @@ pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
         return norm_path.starts_with('/');
     }
     norm_path == norm_prefix
-        || (norm_path.starts_with(&norm_prefix)
+        || (norm_path.starts_with(norm_prefix)
             && norm_path.as_bytes().get(norm_prefix.len()) == Some(&b'/'))
 }
 

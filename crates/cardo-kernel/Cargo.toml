@@ -26,12 +26,11 @@ cardo-modules.workspace = true
 chrono.workspace = true
 clap.workspace = true
 ed25519-dalek.workspace = true
+flate2.workspace = true
 hex.workspace = true
 http.workspace = true
-mime_guess.workspace = true
 reqwest.workspace = true
 rusqlite.workspace = true
-rust-embed = { workspace = true, features = ["interpolate-folder-path"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_yaml.workspace = true
@@ -40,6 +39,11 @@ tokio-stream.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+
+[build-dependencies]
+flate2.workspace = true
+hex.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 async-trait.workspace = true

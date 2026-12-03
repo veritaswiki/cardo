@@ -2,11 +2,13 @@
 //! bad-header stripping, header injection, and UTF-8-safe bounded response truncation.
 
 use super::{DEFAULT_MAX_RESPONSE_BYTES, DefaultAiPipe};
-use cardo_core::config::{McpProfileConfig, normalize_route_path, path_matches_prefix};
+use cardo_core::config::{McpProfileConfig, normalize_route_path_str, path_matches_prefix};
 use cardo_core::model::ErrorClass;
 use cardo_core::module::{Capability, McpInspectDecision, McpResponseRewrite, SandboxGuard};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::io;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Token verbs indicating mutating/destructive MCP tool operations blocked when
 /// `profile.read_only == true` (unless explicitly whitelisted in `allow_tools`).
@@ -15,6 +17,281 @@ const WRITE_MUTATE_VERBS: &[&str] = &[
     "sync", "forget", "revise", "resolve", "purge", "drop", "save", "store", "insert", "mutate",
     "clear", "reset", "destroy", "upsert", "post",
 ];
+
+enum CompiledGlob {
+    WildcardAll,
+    Prefix(String),
+    Suffix(String),
+}
+
+enum ExactToolLookup {
+    Small(Vec<String>),
+    Large(HashSet<String>),
+}
+
+impl ExactToolLookup {
+    #[inline]
+    fn contains(&self, candidate: &str) -> bool {
+        match self {
+            Self::Small(items) => items.iter().any(|s| s == candidate),
+            Self::Large(set) => set.contains(candidate),
+        }
+    }
+}
+
+struct CompiledToolSet {
+    exact: ExactToolLookup,
+    globs: Vec<CompiledGlob>,
+    is_empty: bool,
+}
+
+impl CompiledToolSet {
+    fn compile(patterns: &[String]) -> Self {
+        let mut exact_vec = Vec::with_capacity(patterns.len());
+        let mut globs = Vec::new();
+        for raw in patterns {
+            let pat = raw.trim();
+            if pat == "*" {
+                globs.push(CompiledGlob::WildcardAll);
+            } else if let Some(prefix) = pat.strip_suffix('*') {
+                globs.push(CompiledGlob::Prefix(prefix.to_string()));
+            } else if let Some(suffix) = pat.strip_prefix('*') {
+                globs.push(CompiledGlob::Suffix(suffix.to_string()));
+            } else {
+                exact_vec.push(pat.to_string());
+            }
+        }
+        let exact = if exact_vec.len() <= 16 {
+            ExactToolLookup::Small(exact_vec)
+        } else {
+            ExactToolLookup::Large(exact_vec.into_iter().collect())
+        };
+        Self {
+            exact,
+            globs,
+            is_empty: patterns.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn matches(&self, candidate: &str) -> bool {
+        if self.exact.contains(candidate) {
+            return true;
+        }
+        for g in &self.globs {
+            match g {
+                CompiledGlob::WildcardAll => return true,
+                CompiledGlob::Prefix(p) if candidate.starts_with(p.as_str()) => return true,
+                CompiledGlob::Suffix(s) if candidate.ends_with(s.as_str()) => return true,
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
+pub(super) struct CompiledProfile {
+    pub(super) profile_idx: usize,
+    pub(super) norm_path: String,
+    strip_headers_lower: Vec<String>,
+    allow_tools: CompiledToolSet,
+    deny_tools: CompiledToolSet,
+    write_prefixes_lower: Vec<String>,
+    pub(super) has_observed: AtomicBool,
+    pub(super) observed_orig: AtomicUsize,
+    pub(super) observed_filtered: AtomicUsize,
+}
+
+impl CompiledProfile {
+    pub(super) fn compile(
+        profile_idx: usize,
+        profile: &McpProfileConfig,
+        norm_path: String,
+    ) -> Self {
+        let strip_headers_lower: Vec<String> = profile
+            .strip_headers
+            .iter()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect();
+        let write_prefixes_lower: Vec<String> = profile
+            .write_tool_prefixes
+            .iter()
+            .filter(|p| !p.is_empty())
+            .map(|p| p.to_ascii_lowercase())
+            .collect();
+        Self {
+            profile_idx,
+            norm_path,
+            strip_headers_lower,
+            allow_tools: CompiledToolSet::compile(&profile.allow_tools),
+            deny_tools: CompiledToolSet::compile(&profile.deny_tools),
+            write_prefixes_lower,
+            has_observed: AtomicBool::new(false),
+            observed_orig: AtomicUsize::new(0),
+            observed_filtered: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    fn should_strip_header(&self, hdr_name: &str) -> bool {
+        self.strip_headers_lower
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(hdr_name))
+    }
+
+    #[inline]
+    fn looks_like_write_tool(&self, tool_name: &str) -> bool {
+        let lower = tool_name.trim().to_ascii_lowercase();
+        if self
+            .write_prefixes_lower
+            .iter()
+            .any(|prefix| lower.starts_with(prefix.as_str()))
+        {
+            return true;
+        }
+        let tokens = split_identifier_tokens(tool_name);
+        tokens
+            .iter()
+            .any(|tok| WRITE_MUTATE_VERBS.contains(&tok.as_str()))
+    }
+
+    /// Zero-allocation boolean check for hot-path `tools/list` filtering.
+    #[inline]
+    fn is_tool_allowed(&self, read_only: bool, tool_name: &str) -> bool {
+        let trimmed = tool_name.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if !self.deny_tools.is_empty && self.deny_tools.matches(trimmed) {
+            return false;
+        }
+        if !self.allow_tools.is_empty {
+            return self.allow_tools.matches(trimmed);
+        }
+        if read_only && self.looks_like_write_tool(trimmed) {
+            return false;
+        }
+        true
+    }
+
+    fn evaluate_tool_policy(
+        &self,
+        profile: &McpProfileConfig,
+        tool_name: &str,
+    ) -> std::result::Result<(), String> {
+        let trimmed = tool_name.trim();
+        if trimmed.is_empty() {
+            return Err("missing MCP tool name".to_string());
+        }
+        if !self.deny_tools.is_empty && self.deny_tools.matches(trimmed) {
+            return Err(format!(
+                "tool '{trimmed}' is explicitly denied by deny_tools"
+            ));
+        }
+        if !self.allow_tools.is_empty {
+            if self.allow_tools.matches(trimmed) {
+                return Ok(());
+            }
+            return Err(format!(
+                "tool '{trimmed}' is not in profile '{}' allow_tools whitelist",
+                profile.id
+            ));
+        }
+        if profile.read_only && self.looks_like_write_tool(trimmed) {
+            return Err(format!(
+                "write/mutate tool '{trimmed}' blocked by read_only profile '{}'",
+                profile.id
+            ));
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn record_observed_counts(&self, orig: usize, filtered: usize) {
+        if !self.has_observed.load(Ordering::Relaxed)
+            || self.observed_orig.load(Ordering::Relaxed) != orig
+            || self.observed_filtered.load(Ordering::Relaxed) != filtered
+        {
+            self.observed_orig.store(orig, Ordering::Relaxed);
+            self.observed_filtered.store(filtered, Ordering::Relaxed);
+            self.has_observed.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Zero-allocation byte counter for exact `serde_json` serialized size calculation.
+struct CountingWriter(usize);
+
+impl io::Write for CountingWriter {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Fast guaranteed upper bound on `serde_json::to_vec(val).len()`.
+/// Returns `None` immediately once the upper bound exceeds `limit` so the caller
+/// can fall back to exact zero-alloc `CountingWriter` measurement.
+fn json_serialized_upper_bound(val: &Value, limit: usize) -> Option<usize> {
+    fn walk(val: &Value, limit: usize, acc: &mut usize) -> bool {
+        let add = match val {
+            Value::Null => 4,
+            Value::Bool(_) => 5,
+            Value::Number(_) => 32,
+            Value::String(s) => s.len().saturating_mul(6).saturating_add(2),
+            Value::Array(items) => {
+                *acc = acc.saturating_add(items.len().saturating_add(2));
+                if *acc > limit {
+                    return false;
+                }
+                for item in items {
+                    if !walk(item, limit, acc) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            Value::Object(map) => {
+                *acc = acc.saturating_add(map.len().saturating_mul(2).saturating_add(2));
+                if *acc > limit {
+                    return false;
+                }
+                for (k, v) in map {
+                    *acc = acc.saturating_add(k.len().saturating_mul(6).saturating_add(2));
+                    if *acc > limit || !walk(v, limit, acc) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        };
+        *acc = acc.saturating_add(add);
+        *acc <= limit
+    }
+
+    let mut total = 0usize;
+    if walk(val, limit, &mut total) {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+fn json_serialized_len(val: &Value) -> usize {
+    let mut counter = CountingWriter(0);
+    if serde_json::to_writer(&mut counter, val).is_ok() {
+        counter.0
+    } else {
+        0
+    }
+}
 
 fn glob_matches(pattern: &str, candidate: &str) -> bool {
     let pat = pattern.trim();
@@ -211,7 +488,10 @@ fn truncate_strings_in_value(val: &mut Value, max_per_string: usize) -> bool {
 }
 
 fn enforce_json_response_budget(body: &mut Value, limit: usize) -> bool {
-    let orig_bytes = serde_json::to_vec(body).map(|v| v.len()).unwrap_or(0);
+    if json_serialized_upper_bound(body, limit).is_some() {
+        return false;
+    }
+    let orig_bytes = json_serialized_len(body);
     if orig_bytes <= limit {
         return false;
     }
@@ -225,8 +505,8 @@ fn enforce_json_response_budget(body: &mut Value, limit: usize) -> bool {
                 truncate_strings_in_value(result, target_str_cap);
             }
         }
-        let current_bytes = serde_json::to_vec(body).map(|v| v.len()).unwrap_or(0);
-        if current_bytes <= limit {
+        if json_serialized_upper_bound(body, limit).is_some() || json_serialized_len(body) <= limit
+        {
             return true;
         }
         if target_str_cap <= 64 {
@@ -254,23 +534,25 @@ fn enforce_json_response_budget(body: &mut Value, limit: usize) -> bool {
 
 impl DefaultAiPipe {
     pub(super) fn match_profile_impl(&self, path: &str) -> Option<McpProfileConfig> {
-        let norm = normalize_route_path(path);
-        // Exact match first
-        if let Some(exact) = self
-            .config
-            .mcp_profiles
-            .iter()
-            .find(|p| normalize_route_path(&p.path) == norm)
-        {
-            return Some(exact.clone());
+        let norm = normalize_route_path_str(path);
+        // Fast exact match first (avoid SipHash for typical small profile sets)
+        if self.compiled_profiles.len() <= 16 {
+            for compiled in &self.compiled_profiles {
+                if compiled.norm_path == norm {
+                    return Some(self.config.mcp_profiles[compiled.profile_idx].clone());
+                }
+            }
+        } else if let Some(&idx) = self.profiles_by_exact_path.get(norm) {
+            return Some(self.config.mcp_profiles[idx].clone());
         }
-        // Longest segment-boundary prefix match
-        self.config
-            .mcp_profiles
-            .iter()
-            .filter(|p| path_matches_prefix(&norm, &p.path))
-            .max_by_key(|p| normalize_route_path(&p.path).len())
-            .cloned()
+        // Longest segment-boundary prefix match (`prefix_order` pre-sorted longest-first)
+        for &idx in &self.prefix_order {
+            let compiled = &self.compiled_profiles[idx];
+            if path_matches_prefix(norm, &compiled.norm_path) {
+                return Some(self.config.mcp_profiles[compiled.profile_idx].clone());
+            }
+        }
+        None
     }
 
     pub(super) fn inspect_mcp_request_impl(
@@ -296,7 +578,7 @@ impl DefaultAiPipe {
             };
         }
 
-        let Some(profile) = self.find_profile(profile_id) else {
+        let Some((profile, compiled)) = self.find_compiled_profile(profile_id) else {
             return McpInspectDecision::Block {
                 err_class: ErrorClass::PolicyBlocked,
                 http_status: 404,
@@ -313,39 +595,36 @@ impl DefaultAiPipe {
             };
         };
 
-        // 1. Header stripping (case-insensitive)
+        // 1. Header stripping (case-insensitive via pre-lowercased HashSet)
         let mut stripped_headers = Vec::new();
         for hdr_name in headers.keys() {
-            if profile
-                .strip_headers
-                .iter()
-                .any(|s| s.eq_ignore_ascii_case(hdr_name))
-            {
+            if compiled.should_strip_header(hdr_name) {
                 stripped_headers.push(hdr_name.clone());
             }
         }
         let injected_headers = profile.inject_headers.clone();
 
-        // 2. Inspect JSON-RPC request(s) for `tools/call` policy enforcement
+        // 2. Inspect JSON-RPC request(s) for `tools/call` policy enforcement (zero-alloc slice)
         let mut detected_tool_name: Option<String> = None;
         if let Some(payload) = body {
-            let items: Vec<&Value> = match payload {
-                Value::Array(arr) => arr.iter().collect(),
-                obj @ Value::Object(_) => vec![obj],
-                _ => Vec::new(),
+            let items: &[Value] = match payload {
+                Value::Array(arr) => arr.as_slice(),
+                obj @ Value::Object(_) => std::slice::from_ref(obj),
+                _ => &[],
             };
 
             for item in items {
                 let method = item.get("method").and_then(Value::as_str).unwrap_or("");
                 if method == "tools/call" {
-                    let req_id = item.get("id").cloned().unwrap_or(Value::Null);
                     let tool_name = item
-                        .pointer("/params/name")
+                        .get("params")
+                        .and_then(|p| p.get("name"))
                         .and_then(Value::as_str)
                         .unwrap_or("");
                     detected_tool_name = Some(tool_name.to_string());
 
-                    if let Err(reason) = evaluate_tool_policy(profile, tool_name) {
+                    if let Err(reason) = compiled.evaluate_tool_policy(profile, tool_name) {
+                        let req_id = item.get("id").cloned().unwrap_or(Value::Null);
                         return McpInspectDecision::Block {
                             err_class: ErrorClass::PolicyBlocked,
                             http_status: 403,
@@ -370,8 +649,10 @@ impl DefaultAiPipe {
             }
         }
 
+        // `DefaultAiPipe` never mutates request JSON; returning `None` lets the proxy
+        // forward original request bytes zero-copy without deep-cloning & re-encoding JSON.
         McpInspectDecision::Allow {
-            forwarded_body: body.cloned(),
+            forwarded_body: None,
             stripped_headers,
             injected_headers,
             tool_name: detected_tool_name,
@@ -383,7 +664,7 @@ impl DefaultAiPipe {
         profile_id: &str,
         mut body: Value,
     ) -> McpResponseRewrite {
-        let Some(profile) = self.find_profile(profile_id) else {
+        let Some((profile, compiled)) = self.find_compiled_profile(profile_id) else {
             return McpResponseRewrite {
                 body,
                 truncated: false,
@@ -395,25 +676,24 @@ impl DefaultAiPipe {
         let mut original_tools_count = None;
         let mut filtered_tools_count = None;
 
-        // 1. Filter `result.tools` on `tools/list` responses
+        // 1. Filter `result.tools` on `tools/list` responses (zero-alloc boolean policy check)
         if let Some(tools) = body
             .get_mut("result")
             .and_then(|r| r.get_mut("tools"))
             .and_then(Value::as_array_mut)
         {
             let orig = tools.len();
+            let read_only = profile.read_only;
             tools.retain(|tool| {
                 tool.get("name")
                     .and_then(Value::as_str)
-                    .is_some_and(|name| evaluate_tool_policy(profile, name).is_ok())
+                    .is_some_and(|name| compiled.is_tool_allowed(read_only, name))
             });
             let filtered = tools.len();
             original_tools_count = Some(orig);
             filtered_tools_count = Some(filtered);
 
-            if let Ok(mut cache) = self.tool_counts.write() {
-                cache.insert(profile.id.clone(), (orig, filtered));
-            }
+            compiled.record_observed_counts(orig, filtered);
         }
 
         // 2. Enforce `max_response_bytes`
@@ -436,8 +716,8 @@ impl DefaultAiPipe {
         raw: &str,
     ) -> (String, bool) {
         let limit = self
-            .find_profile(profile_id)
-            .and_then(|p| p.max_response_bytes)
+            .find_compiled_profile(profile_id)
+            .and_then(|(p, _)| p.max_response_bytes)
             .unwrap_or(DEFAULT_MAX_RESPONSE_BYTES);
         if limit == 0 {
             return (raw.to_string(), false);

@@ -110,12 +110,28 @@ pub fn emit_gateway_pulse(state: &KernelState, params: PulseParams<'_>) {
     });
 }
 
+/// Returns a standardized `503 Service Unavailable` response with `Retry-After: 1`
+/// when the bounded Yang-plane inflight stream semaphore is saturated.
+pub fn overloaded_503_response(rt: &RuntimeState) -> Response {
+    let mut resp = api_err(
+        rt,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "overloaded",
+        ErrorClass::RateLimited,
+        "server inflight stream limit reached; retry shortly",
+    );
+    resp.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    resp
+}
+
 /// Converts an Axum `HeaderMap` into a lowercase `BTreeMap<String, String>`.
+/// `http::HeaderName::as_str()` is already guaranteed lowercase ASCII.
 pub fn headers_to_btreemap(headers: &HeaderMap) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for (k, v) in headers {
         if let Ok(s) = v.to_str() {
-            map.insert(k.as_str().to_ascii_lowercase(), s.to_string());
+            map.insert(k.as_str().to_owned(), s.to_owned());
         }
     }
     map

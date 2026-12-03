@@ -15,15 +15,16 @@ use cardo_core::model::{
     NetworkSnapshot, NodeSource, Severity, StreamEvent, StreamKind, UpdateStatusView,
 };
 use cardo_core::module::{RollbackReceipt, RuntimeContext, SlotHealth};
-use cardo_core::redact::{redact_json_value, redact_text};
+use cardo_core::redact::{redact_json_value, redact_text, redact_text_cow};
 use cardo_modules::{CardoModules, build_default_modules};
 use chrono::Utc;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex as TokioMutex, mpsc, watch};
+use tokio::sync::{Mutex as TokioMutex, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tracing::{info, warn};
 
 pub type ModuleBuilder = Arc<dyn Fn(&CardoConfig, PathBuf) -> Result<CardoModules> + Send + Sync>;
@@ -55,6 +56,7 @@ impl std::error::Error for RollbackError {}
 pub struct RuntimeState {
     pub config: CardoConfig,
     pub modules: CardoModules,
+    pub inflight_limiter: Arc<Semaphore>,
     pub loaded_at: chrono::DateTime<Utc>,
     pub config_sha256: String,
 }
@@ -62,9 +64,11 @@ pub struct RuntimeState {
 impl RuntimeState {
     pub fn new(config: CardoConfig, modules: CardoModules) -> Result<Self> {
         let config_sha256 = config.canonical_sha256()?;
+        let max_inflight = config.server.max_inflight_streams.max(1);
         Ok(Self {
             config,
             modules,
+            inflight_limiter: Arc::new(Semaphore::new(max_inflight)),
             loaded_at: Utc::now(),
             config_sha256,
         })
@@ -72,11 +76,13 @@ impl RuntimeState {
 }
 
 /// RAII guard tracking an active Yang-plane request or SSE stream.
-/// Decrements `active_streams` and updates monotonic `last_activity_offset_ms` on drop.
+/// Decrements `active_streams`, releases any bounded inflight semaphore permit,
+/// and updates monotonic `last_activity_offset_ms` on drop.
 pub struct ActiveStreamGuard {
     active_streams: Arc<AtomicUsize>,
     boot_instant: Instant,
     last_activity_offset_ms: Arc<AtomicU64>,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 impl ActiveStreamGuard {
@@ -85,18 +91,31 @@ impl ActiveStreamGuard {
         boot_instant: Instant,
         last_activity_offset_ms: Arc<AtomicU64>,
     ) -> Self {
+        Self::acquire_with_permit(active_streams, boot_instant, last_activity_offset_ms, None)
+    }
+
+    fn acquire_with_permit(
+        active_streams: Arc<AtomicUsize>,
+        boot_instant: Instant,
+        last_activity_offset_ms: Arc<AtomicU64>,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> Self {
         active_streams.fetch_add(1, Ordering::AcqRel);
         last_activity_offset_ms.store(boot_instant.elapsed().as_millis() as u64, Ordering::Release);
         Self {
             active_streams,
             boot_instant,
             last_activity_offset_ms,
+            _permit: permit,
         }
     }
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
+        // Release the concurrency permit BEFORE decrementing `active_streams` so observing
+        // `active_stream_count() == 0` strictly guarantees permit availability.
+        self._permit.take();
         self.last_activity_offset_ms.store(
             self.boot_instant.elapsed().as_millis() as u64,
             Ordering::Release,
@@ -270,6 +289,19 @@ impl KernelState {
         )
     }
 
+    /// Acquires a bounded Yang-plane inflight stream permit from the live
+    /// `RuntimeState::inflight_limiter` semaphore. Returns `None` immediately
+    /// without blocking when `server.max_inflight_streams` is saturated.
+    pub fn try_acquire_stream_guard(&self, rt: &RuntimeState) -> Option<ActiveStreamGuard> {
+        let permit = Arc::clone(&rt.inflight_limiter).try_acquire_owned().ok()?;
+        Some(ActiveStreamGuard::acquire_with_permit(
+            Arc::clone(&self.active_streams),
+            self.boot_instant,
+            Arc::clone(&self.last_activity_offset_ms),
+            Some(permit),
+        ))
+    }
+
     pub fn active_stream_count(&self) -> usize {
         self.active_streams.load(Ordering::Acquire)
     }
@@ -294,75 +326,188 @@ impl KernelState {
     /// Non-blocking Yang -> Yin pulse emission. On full bounded channel, increments
     /// `dropped_events` and NEVER blocks the Yang data plane.
     pub fn emit_pulse(&self, mut event: StreamEvent) {
-        event.redacted_summary = redact_text(&event.redacted_summary);
+        if let Cow::Owned(clean) = redact_text_cow(&event.redacted_summary) {
+            event.redacted_summary = clean;
+        }
         if self.pulse_tx.try_send(event).is_err() {
             self.dropped_events.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Spawns the Yin-plane bounded pulse consumer task that persists pulses to
-    /// the canonical SQLite `KernelStore` via `spawn_blocking` and flushes all
-    /// remaining buffered pulses cleanly on shutdown.
+    /// Spawns the Yin-plane bounded pulse consumer task that micro-batches up to
+    /// 256 queued pulses into a single `BEGIN IMMEDIATE ... COMMIT` SQLite
+    /// transaction via `insert_pulses_batch` and flushes all remaining buffered
+    /// pulses cleanly on shutdown.
     pub fn spawn_pulse_consumer(
         self: &Arc<Self>,
         mut pulse_rx: mpsc::Receiver<StreamEvent>,
     ) -> tokio::task::JoinHandle<()> {
+        const PULSE_BATCH_MAX: usize = 256;
+        const PULSE_STAGING_CAP: usize = 2048;
+
         let runtime = Arc::clone(&self.runtime);
         let store = Arc::clone(&self.store);
         let mut pulse_shutdown_rx = self.pulse_shutdown_tx.subscribe();
 
         tokio::spawn(async move {
-            async fn persist_one(
+            fn spawn_persist_batch(
                 runtime: &Arc<ArcSwap<RuntimeState>>,
                 store: &Arc<KernelStore>,
-                mut ev: StreamEvent,
-            ) {
-                let (node_id, redacted) = {
+                mut batch: Vec<StreamEvent>,
+            ) -> tokio::task::JoinHandle<()> {
+                let (node_id, vault_for_extra) = {
                     let rt = runtime.load();
-                    (
-                        rt.config.mesh.node_id.clone(),
-                        rt.modules.vault_ref().redact_text(&ev.redacted_summary),
-                    )
+                    let extra_vault = if rt.config.vault.extra_redact_patterns.is_empty() {
+                        None
+                    } else {
+                        Some(rt.modules.vault_ref())
+                    };
+                    (rt.config.mesh.node_id.clone(), extra_vault)
                 };
-                ev.redacted_summary = redacted;
                 let store_bg = Arc::clone(store);
-                let res = tokio::task::spawn_blocking(move || {
-                    store_bg.insert_stream_event(&ev, Some(&node_id))
+                tokio::task::spawn_blocking(move || {
+                    if let Some(vault) = vault_for_extra {
+                        for ev in &mut batch {
+                            ev.redacted_summary = vault.redact_text(&ev.redacted_summary);
+                        }
+                    }
+                    if let Err(err) = store_bg.insert_pulses_batch_for_node(&batch, Some(&node_id))
+                    {
+                        warn!(
+                            error = %redact_text(&err.to_string()),
+                            "sqlite insert_pulses_batch failed"
+                        );
+                    }
                 })
-                .await;
-                match res {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(err)) => {
-                        warn!(error = %redact_text(&err.to_string()), "sqlite insert_stream_event failed");
-                    }
-                    Err(err) => {
-                        warn!(error = %redact_text(&err.to_string()), "sqlite pulse worker panicked");
-                    }
+            }
+
+            async fn await_persist(handle: tokio::task::JoinHandle<()>) {
+                if let Err(err) = handle.await {
+                    warn!(
+                        error = %redact_text(&err.to_string()),
+                        "sqlite pulse batch worker panicked"
+                    );
                 }
             }
+
+            let mut pending: Vec<StreamEvent> = Vec::with_capacity(PULSE_BATCH_MAX);
+            let mut in_flight: Option<tokio::task::JoinHandle<()>> = None;
+            let mut channel_closed = false;
 
             if !*pulse_shutdown_rx.borrow_and_update() {
                 loop {
-                    tokio::select! {
-                        biased;
-                        maybe_ev = pulse_rx.recv() => {
-                            let Some(ev) = maybe_ev else {
-                                break;
-                            };
-                            persist_one(&runtime, &store, ev).await;
+                    // Dispatch next SQLite batch whenever the writer is idle and pulses are staged.
+                    if in_flight.is_none() {
+                        if !pending.is_empty() {
+                            let take_n = pending.len().min(PULSE_BATCH_MAX);
+                            let batch: Vec<StreamEvent> = pending.drain(..take_n).collect();
+                            in_flight = Some(spawn_persist_batch(&runtime, &store, batch));
+                        } else if pending.capacity() > PULSE_BATCH_MAX * 2 {
+                            pending.shrink_to(PULSE_BATCH_MAX);
                         }
-                        changed = pulse_shutdown_rx.changed() => {
-                            if changed.is_err() || *pulse_shutdown_rx.borrow() {
-                                break;
+                    }
+
+                    if channel_closed {
+                        if let Some(handle) = in_flight.take() {
+                            await_persist(handle).await;
+                            continue;
+                        }
+                        break;
+                    }
+
+                    match in_flight.as_mut() {
+                        Some(handle) if pending.len() < PULSE_STAGING_CAP => {
+                            // Pipeline: keep draining `pulse_rx` into bounded `pending` while
+                            // the blocking SQLite transaction commits, preventing Yang drops.
+                            tokio::select! {
+                                biased;
+                                res = handle => {
+                                    in_flight = None;
+                                    if let Err(err) = res {
+                                        warn!(
+                                            error = %redact_text(&err.to_string()),
+                                            "sqlite pulse batch worker panicked"
+                                        );
+                                    }
+                                }
+                                maybe_ev = pulse_rx.recv() => {
+                                    match maybe_ev {
+                                        Some(ev) => {
+                                            pending.push(ev);
+                                            while pending.len() < PULSE_STAGING_CAP {
+                                                match pulse_rx.try_recv() {
+                                                    Ok(next) => pending.push(next),
+                                                    Err(_) => break,
+                                                }
+                                            }
+                                        }
+                                        None => channel_closed = true,
+                                    }
+                                }
+                                changed = pulse_shutdown_rx.changed() => {
+                                    if changed.is_err() || *pulse_shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
                             }
                         }
+                        Some(_) => {
+                            // Staging buffer hit hard memory cap: wait for current batch to commit
+                            // so bounded backpressure engages cleanly.
+                            if let Some(handle) = in_flight.take() {
+                                await_persist(handle).await;
+                            }
+                        }
+                        None => {
+                            tokio::select! {
+                                biased;
+                                maybe_ev = pulse_rx.recv() => {
+                                    match maybe_ev {
+                                        Some(ev) => {
+                                            pending.push(ev);
+                                            while pending.len() < PULSE_BATCH_MAX {
+                                                match pulse_rx.try_recv() {
+                                                    Ok(next) => pending.push(next),
+                                                    Err(_) => break,
+                                                }
+                                            }
+                                        }
+                                        None => break,
+                                    }
+                                }
+                                changed = pulse_shutdown_rx.changed() => {
+                                    if changed.is_err() || *pulse_shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if *pulse_shutdown_rx.borrow() {
+                        break;
                     }
                 }
             }
 
-            // Always drain all remaining buffered pulses into SQLite before exiting.
-            while let Ok(ev) = pulse_rx.try_recv() {
-                persist_one(&runtime, &store, ev).await;
+            if let Some(handle) = in_flight.take() {
+                await_persist(handle).await;
+            }
+
+            // Always drain all remaining buffered pulses in batches into SQLite before exiting.
+            loop {
+                while pending.len() < PULSE_BATCH_MAX {
+                    match pulse_rx.try_recv() {
+                        Ok(ev) => pending.push(ev),
+                        Err(_) => break,
+                    }
+                }
+                if pending.is_empty() {
+                    break;
+                }
+                let take_n = pending.len().min(PULSE_BATCH_MAX);
+                let batch: Vec<StreamEvent> = pending.drain(..take_n).collect();
+                await_persist(spawn_persist_batch(&runtime, &store, batch)).await;
             }
         })
     }
@@ -372,8 +517,22 @@ impl KernelState {
         let rt = self.runtime.load();
 
         let ingress_routes = match rt.modules.ingress().reconcile_status().await {
-            Ok(routes) if !routes.is_empty() => routes,
-            _ => rt.modules.ingress().list_routes(),
+            Ok(routes) => {
+                rt.modules.registry().ingress.record_success();
+                if routes.is_empty() {
+                    rt.modules.ingress().list_routes()
+                } else {
+                    routes
+                }
+            }
+            Err(_) => {
+                let _ = rt
+                    .modules
+                    .registry()
+                    .ingress
+                    .record_failure_and_maybe_trip();
+                rt.modules.ingress().list_routes()
+            }
         };
 
         let net_snap = match rt
@@ -382,8 +541,12 @@ impl KernelState {
             .network_snapshot(ingress_routes.clone())
             .await
         {
-            Ok(snap) => snap,
+            Ok(snap) => {
+                rt.modules.registry().mesh.record_success();
+                snap
+            }
             Err(err) => {
+                let _ = rt.modules.registry().mesh.record_failure_and_maybe_trip();
                 warn!(error = %redact_text(&err.to_string()), "mesh network_snapshot failed");
                 NetworkSnapshot {
                     generated_at: Utc::now(),
@@ -430,8 +593,12 @@ impl KernelState {
             )
             .await
         {
-            Ok(snap) => snap,
+            Ok(snap) => {
+                rt.modules.registry().portal.record_success();
+                snap
+            }
             Err(err) => {
+                let _ = rt.modules.registry().portal.record_failure_and_maybe_trip();
                 warn!(error = %redact_text(&err.to_string()), "portal build_hub_snapshot failed");
                 HubSnapshot {
                     version: cardo_core::CARDO_VERSION.to_string(),
@@ -528,7 +695,16 @@ impl KernelState {
         let max_limit = rt.config.ledger.max_query_limit.max(1);
         let effective_limit = query.limit.clamp(1, max_limit);
 
-        let slot_res = rt.modules.ledger().query_logs(query).await.ok();
+        let slot_res = match rt.modules.ledger().query_logs(query).await {
+            Ok(res) => {
+                rt.modules.registry().ledger.record_success();
+                Some(res)
+            }
+            Err(_) => {
+                let _ = rt.modules.registry().ledger.record_failure_and_maybe_trip();
+                None
+            }
+        };
         let query_owned = query.clone();
         let store_res = self
             .with_store(move |s| s.query_logs(&query_owned, max_limit))
@@ -642,7 +818,16 @@ impl KernelState {
                 ..LogQuery::default()
             }))
             .await;
-        let mut bundle = rt.modules.ledger().export_diagnostics(&ctx).await?;
+        let mut bundle = match rt.modules.ledger().export_diagnostics(&ctx).await {
+            Ok(b) => {
+                rt.modules.registry().ledger.record_success();
+                b
+            }
+            Err(err) => {
+                let _ = rt.modules.registry().ledger.record_failure_and_maybe_trip();
+                return Err(err);
+            }
+        };
 
         if bundle.nodes.is_empty()
             && let Some(ref net) = ctx.network_snapshot

@@ -1954,3 +1954,280 @@ async fn self_update_applies_signed_delta_respects_idle_gate_and_rolls_back() {
     );
     assert_eq!(std::fs::read(&installed).unwrap(), v1_bytes);
 }
+
+#[tokio::test]
+async fn embedded_ui_serves_precompressed_gzip_etag_304_and_plain_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = CardoConfig::default();
+    cfg.server.data_dir = tmp.path().join("data");
+    cfg.mesh.tailscale_enabled = false;
+
+    let (addr, _state, shutdown_tx) = spawn_test_server(cfg, None, None).await.unwrap();
+    let base = format!("http://{addr}");
+    // reqwest without `gzip` feature sends no Accept-Encoding by default and returns raw wire bytes
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Plain client (no Accept-Encoding) receives uncompressed valid UTF-8 HTML + ETag + Vary
+    let plain_resp = client.get(format!("{base}/")).send().await.unwrap();
+    assert_eq!(plain_resp.status(), StatusCode::OK);
+    assert!(plain_resp.headers().get(header::CONTENT_ENCODING).is_none());
+    assert!(
+        plain_resp.headers()[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .contains("text/html")
+    );
+    let plain_etag = plain_resp.headers()[header::ETAG]
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(!plain_etag.is_empty());
+    let plain_html = plain_resp.text().await.unwrap();
+    assert!(plain_html.contains("<!doctype html") || plain_html.contains("<!DOCTYPE html"));
+
+    // Plain conditional If-None-Match -> 304 Not Modified
+    let plain_304 = client
+        .get(format!("{base}/"))
+        .header(header::IF_NONE_MATCH, &plain_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(plain_304.status(), StatusCode::NOT_MODIFIED);
+    assert!(plain_304.bytes().await.unwrap().is_empty());
+
+    // 2. Gzip client (`Accept-Encoding: gzip`) receives gzip wire bytes + Content-Encoding: gzip + ETag + 304
+    let gz_resp = client
+        .get(format!("{base}/"))
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gz_resp.status(), StatusCode::OK);
+    assert_eq!(gz_resp.headers()[header::CONTENT_ENCODING], "gzip");
+    assert_eq!(gz_resp.headers()[header::VARY], "Accept-Encoding");
+    assert_eq!(gz_resp.headers()[header::CACHE_CONTROL], "no-cache");
+    let gz_etag = gz_resp.headers()[header::ETAG]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let gz_bytes = gz_resp.bytes().await.unwrap();
+    // Verify gzip magic header (0x1f 0x8b) and exact round-trip inflation == plain_html
+    assert!(gz_bytes.len() >= 2 && gz_bytes[0] == 0x1f && gz_bytes[1] == 0x8b);
+    let mut inflated = String::new();
+    std::io::Read::read_to_string(
+        &mut flate2::read::GzDecoder::new(gz_bytes.as_ref()),
+        &mut inflated,
+    )
+    .unwrap();
+    assert_eq!(inflated, plain_html);
+
+    // Gzip conditional If-None-Match -> 304 Not Modified
+    let gz_304 = client
+        .get(format!("{base}/"))
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .header(header::IF_NONE_MATCH, &gz_etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gz_304.status(), StatusCode::NOT_MODIFIED);
+    assert!(gz_304.bytes().await.unwrap().is_empty());
+
+    // 3. Explicit `gzip;q=0` receives plain UTF-8
+    let q0_resp = client
+        .get(format!("{base}/network"))
+        .header(header::ACCEPT_ENCODING, "gzip;q=0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(q0_resp.status(), StatusCode::OK);
+    assert!(q0_resp.headers().get(header::CONTENT_ENCODING).is_none());
+    assert_eq!(q0_resp.text().await.unwrap(), plain_html);
+
+    // 4. If `web/dist` has an immutable `/assets/index-*.js` entry, verify gzip + immutable cache + 304
+    if let Some(start) = plain_html.find("/assets/index-")
+        && let Some(end) = plain_html[start..].find('"')
+    {
+        let asset_path = &plain_html[start..start + end];
+        let asset_gz = client
+            .get(format!("{base}{asset_path}"))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(asset_gz.status(), StatusCode::OK);
+        assert_eq!(asset_gz.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(
+            asset_gz.headers()[header::CACHE_CONTROL],
+            "public, max-age=31536000, immutable"
+        );
+        let asset_etag = asset_gz.headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_string();
+        let asset_304 = client
+            .get(format!("{base}{asset_path}"))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .header(header::IF_NONE_MATCH, &asset_etag)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(asset_304.status(), StatusCode::NOT_MODIFIED);
+    }
+
+    let _ = shutdown_tx.send(());
+}
+
+struct AlwaysFailingPortal {
+    manifest: ModuleManifest,
+}
+
+#[async_trait]
+impl PortalSlot for AlwaysFailingPortal {
+    fn manifest(&self) -> &ModuleManifest {
+        &self.manifest
+    }
+
+    fn health(&self) -> SlotHealth {
+        SlotHealth::Healthy
+    }
+
+    fn resolve_groups(&self, _tailnet_available: bool) -> Vec<PortalGroupView> {
+        Vec::new()
+    }
+
+    async fn build_hub_snapshot(
+        &self,
+        _active_streams: usize,
+        _dropped_events: u64,
+        _alerts: Vec<AlertBannerItem>,
+        _modules: Vec<ModuleStatusView>,
+        _update: UpdateStatusView,
+        _tailnet_available: bool,
+    ) -> Result<HubSnapshot> {
+        anyhow::bail!("simulated portal failure for circuit breaker test")
+    }
+}
+
+#[tokio::test]
+async fn yang_inflight_limiter_returns_503_with_retry_after_and_dualslot_circuit_breaker_rolls_back()
+ {
+    let tmp = tempfile::tempdir().unwrap();
+    let (upstream_addr, upstream_st) = spawn_mock_upstream().await;
+
+    let mut cfg = CardoConfig::default();
+    cfg.server.data_dir = tmp.path().join("data");
+    cfg.server.max_inflight_streams = 1;
+    cfg.mesh.tailscale_enabled = false;
+    cfg.ai_pipe.upstreams.push(AiUpstreamConfig {
+        id: "mock-mcp".to_string(),
+        kind: EndpointKind::McpUpstream,
+        url: format!("http://{upstream_addr}/mcp"),
+        auth_mode: UpstreamAuthMode::None,
+        auth_header: None,
+        auth_secret_ref: None,
+        disable_keepalive: true,
+        timeout_secs: 15,
+    });
+    cfg.ai_pipe.mcp_profiles.push(McpProfileConfig {
+        id: "limit-mcp".to_string(),
+        path: "/mcp/limit".to_string(),
+        upstream_id: "mock-mcp".to_string(),
+        auth_scheme: AuthSchemeRequirement::None,
+        read_only: true,
+        allow_tools: vec!["memory_search".to_string()],
+        deny_tools: Vec::new(),
+        write_tool_prefixes: Vec::new(),
+        strip_headers: Vec::new(),
+        inject_headers: BTreeMap::new(),
+        max_response_bytes: Some(262_144),
+        rate_limit_rpm: None,
+        resource_name: None,
+        scopes: Vec::new(),
+    });
+
+    let (addr, state, shutdown_tx) = spawn_test_server(cfg, None, None).await.unwrap();
+    let base = format!("http://{addr}");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Occupy the sole inflight slot with an open SSE stream
+    let sse_resp = client
+        .post(format!("{base}/mcp/limit"))
+        .header(header::ACCEPT, "text/event-stream")
+        .json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    upstream_st.sse_started.notified().await;
+    assert_eq!(state.active_stream_count(), 1);
+
+    // 2. Second concurrent Yang request MUST fail fast with 503 + Retry-After: 1
+    let overloaded = client
+        .post(format!("{base}/mcp/limit"))
+        .json(&serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(overloaded.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(overloaded.headers()[header::RETRY_AFTER], "1");
+
+    // 3. Release SSE stream -> permit frees immediately -> next request succeeds 200 OK
+    upstream_st.sse_release.notify_one();
+    let _ = sse_resp.text().await.unwrap();
+    for _ in 0..30 {
+        if state.active_stream_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(state.active_stream_count(), 0);
+
+    let recovered = client
+        .post(format!("{base}/mcp/limit"))
+        .json(&serde_json::json!({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(recovered.status(), StatusCode::OK);
+
+    // 4. DualSlot circuit breaker wired in KernelState::collect_snapshots_once auto-rolls back
+    let rt = state.runtime.load();
+    let original_id = rt.modules.registry().portal.active_manifest().id;
+    let failing_manifest = ModuleManifest {
+        id: "cardo.test.failing-portal".to_string(),
+        version: "0.9.9".to_string(),
+        slot: SlotKind::Portal,
+        sha256: sha256_hex(b"failing-portal"),
+        ed25519_sig: String::new(),
+        capabilities: vec![Capability::ReadConfig, Capability::NetworkProbe],
+        description: "failing portal for circuit breaker test".to_string(),
+        builtin: false,
+    };
+    rt.modules
+        .registry()
+        .portal
+        .stage(
+            Arc::new(AlwaysFailingPortal {
+                manifest: failing_manifest.clone(),
+            }),
+            failing_manifest,
+        )
+        .unwrap();
+    let _displaced = rt.modules.registry().portal.commit_staged().unwrap();
+    assert_eq!(
+        rt.modules.registry().portal.active_manifest().id,
+        "cardo.test.failing-portal"
+    );
+
+    // Trigger 3 consecutive failures (DEFAULT_CIRCUIT_BREAKER_THRESHOLD = 3)
+    for _ in 0..3 {
+        let _ = state.collect_snapshots_once().await;
+    }
+    assert_eq!(
+        rt.modules.registry().portal.active_manifest().id,
+        original_id,
+        "DualSlot circuit breaker must automatically roll back failing portal slot"
+    );
+
+    let _ = shutdown_tx.send(());
+}

@@ -1,5 +1,8 @@
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use sha2::{Digest, Sha256};
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 const FALLBACK_INDEX_HTML: &str = r#"<!doctype html>
@@ -48,22 +51,66 @@ const FALLBACK_INDEX_HTML: &str = r#"<!doctype html>
 </html>
 "#;
 
-fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
-    fs::create_dir_all(dst)?;
-    for entry in fs::read_dir(src)? {
+fn content_type_for_path(rel_path: &str) -> &'static str {
+    let ext = Path::new(rel_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("json") => "application/json; charset=utf-8",
+        Some("png") => "image/png",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("wasm") => "application/wasm",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("xml") => "application/xml; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+fn is_compressible(rel_path: &str) -> bool {
+    let ext = Path::new(rel_path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    matches!(
+        ext.as_deref(),
+        Some("html" | "js" | "mjs" | "css" | "svg" | "json" | "txt" | "xml" | "map")
+    )
+}
+
+fn collect_files_recursive(
+    root: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let file_type = entry.file_type()?;
-        let src_path = entry.path();
-        let dst_path = dst.join(entry.file_name());
+        let path = entry.path();
+        println!("cargo:rerun-if-changed={}", path.display());
         if file_type.is_dir() {
-            println!("cargo:rerun-if-changed={}", src_path.display());
-            copy_dir_recursive(&src_path, &dst_path)?;
+            collect_files_recursive(root, &path, out)?;
         } else if file_type.is_file() {
-            println!("cargo:rerun-if-changed={}", src_path.display());
-            fs::copy(&src_path, &dst_path)?;
+            let rel = path
+                .strip_prefix(root)
+                .map_err(|e| io::Error::other(e.to_string()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, path));
         }
     }
     Ok(())
+}
+
+fn gzip_level_9(raw: &[u8]) -> io::Result<Vec<u8>> {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+    encoder.write_all(raw)?;
+    encoder.finish()
 }
 
 fn main() {
@@ -83,11 +130,97 @@ fn main() {
     let web_dist = manifest_dir.join("../../web/dist");
     println!("cargo:rerun-if-changed={}", web_dist.display());
 
+    let mut raw_entries: Vec<(String, Vec<u8>)> = Vec::new();
     if web_dist.is_dir() && web_dist.join("index.html").is_file() {
-        copy_dir_recursive(&web_dist, &target_dist)
-            .expect("failed mirroring ../../web/dist into $OUT_DIR/web-dist");
+        let mut files = Vec::new();
+        collect_files_recursive(&web_dist, &web_dist, &mut files)
+            .expect("failed scanning ../../web/dist");
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (rel, full_path) in files {
+            let bytes = fs::read(&full_path)
+                .unwrap_or_else(|e| panic!("failed reading {}: {e}", full_path.display()));
+            raw_entries.push((rel, bytes));
+        }
     } else {
-        fs::write(target_dist.join("index.html"), FALLBACK_INDEX_HTML)
-            .expect("failed writing fallback index.html");
+        raw_entries.push((
+            "index.html".to_string(),
+            FALLBACK_INDEX_HTML.as_bytes().to_vec(),
+        ));
     }
+
+    let mut generated = String::new();
+    generated.push_str(
+        "#[derive(Debug, Clone, Copy)]\n\
+         struct EmbeddedAsset {\n\
+             path: &'static str,\n\
+             content_type: &'static str,\n\
+             etag_raw: &'static str,\n\
+             etag_gzip: Option<&'static str>,\n\
+             immutable: bool,\n\
+             is_gzip: bool,\n\
+             raw_len: usize,\n\
+             data: &'static [u8],\n\
+         }\n\n\
+         const EMBEDDED_ASSETS: &[EmbeddedAsset] = &[\n",
+    );
+
+    for (rel, raw_bytes) in raw_entries {
+        let digest_hex = hex::encode(Sha256::digest(&raw_bytes));
+        let tag_short = &digest_hex[..16];
+        let etag_raw = format!("\"{tag_short}\"");
+        let etag_gzip = format!("\"{tag_short}-gz\"");
+        let content_type = content_type_for_path(&rel);
+        let immutable = rel.starts_with("assets/");
+        let raw_len = raw_bytes.len();
+
+        let (is_gzip, stored_rel, stored_bytes) = if is_compressible(&rel) {
+            let gz = gzip_level_9(&raw_bytes).expect("failed gzip-9 compressing embedded UI asset");
+            if gz.len() < raw_bytes.len() {
+                (true, format!("{rel}.gz"), gz)
+            } else {
+                (false, rel.clone(), raw_bytes)
+            }
+        } else {
+            (false, rel.clone(), raw_bytes)
+        };
+
+        let dst_path = target_dist.join(&stored_rel);
+        if let Some(parent) = dst_path.parent() {
+            fs::create_dir_all(parent).expect("failed creating asset parent directory");
+        }
+        fs::write(&dst_path, &stored_bytes).expect("failed writing embedded UI asset to OUT_DIR");
+
+        let include_rel = format!("/web-dist/{stored_rel}");
+        let etag_gzip_expr = if is_gzip {
+            format!("Some({etag_gzip:?})")
+        } else {
+            "None".to_string()
+        };
+
+        generated.push_str(&format!(
+            "    EmbeddedAsset {{\n\
+                 path: {rel:?},\n\
+                 content_type: {content_type:?},\n\
+                 etag_raw: {etag_raw:?},\n\
+                 etag_gzip: {etag_gzip_expr},\n\
+                 immutable: {immutable},\n\
+                 is_gzip: {is_gzip},\n\
+                 raw_len: {raw_len},\n\
+                 data: include_bytes!(concat!(env!(\"OUT_DIR\"), {include_rel:?})),\n\
+             }},\n"
+        ));
+    }
+
+    generated.push_str(
+        "];\n\n\
+         fn find_embedded_asset(path: &str) -> Option<&'static EmbeddedAsset> {\n\
+             EMBEDDED_ASSETS\n\
+                 .binary_search_by_key(&path, |a| a.path)\n\
+                 .ok()\n\
+                 .map(|idx| &EMBEDDED_ASSETS[idx])\n\
+         }\n",
+    );
+
+    fs::write(out_dir.join("embedded_ui.rs"), generated)
+        .expect("failed writing $OUT_DIR/embedded_ui.rs");
 }

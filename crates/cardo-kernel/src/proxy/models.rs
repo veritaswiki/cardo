@@ -1,13 +1,13 @@
 //! Logical Model Northbound routes (`/v1/models`, `/v1/chat/completions`, `/v1/responses`).
 
 use super::{
-    BodyReadError, MAX_NON_STREAM_RESPONSE_BYTES, SseMode, SseStreamSpec,
+    BodyReadError, MAX_NON_STREAM_RESPONSE_BYTES, SseMode, SseStreamSpec, contains_ascii_ci,
     copy_safe_response_headers, read_non_stream_body_with_timeout, select_upstream_client,
     stream_sse_response,
 };
 use crate::http_util::{
     PulseParams, api_err, auth_error_response, build_resource_uri, emit_gateway_pulse,
-    headers_to_btreemap, read_body_bounded, scrub_text,
+    headers_to_btreemap, overloaded_503_response, read_body_bounded, scrub_text,
 };
 use crate::state::{KernelState, RuntimeState};
 use axum::Json;
@@ -76,7 +76,26 @@ pub async fn handle_v1_model_proxy(
         Err(resp) => return resp,
     };
 
-    let stream_guard = state.acquire_stream_guard();
+    let Some(stream_guard) = state.try_acquire_stream_guard(&rt) else {
+        let summary = format!("POST /v1/{subpath} overloaded (max_inflight_streams reached)");
+        emit_gateway_pulse(
+            &state,
+            PulseParams {
+                req_id: Some(req_id),
+                source: "ai_pipe:models".to_string(),
+                endpoint_id: None,
+                kind: StreamKind::GatewayPulse,
+                severity: Severity::Warn,
+                status: Some(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
+                err_class: ErrorClass::RateLimited,
+                ttft_ms: None,
+                total_ms: Some(started.elapsed().as_millis() as u64),
+                bytes: None,
+                summary: &summary,
+            },
+        );
+        return overloaded_503_response(&rt);
+    };
     let raw_body = match read_body_bounded(&rt, &parts.headers, body).await {
         Ok(b) => b,
         Err(resp) => return resp,
@@ -265,15 +284,14 @@ pub async fn handle_v1_model_proxy(
             let ttft_ms = started.elapsed().as_millis() as u64;
             let status = StatusCode::from_u16(upstream_resp.status().as_u16())
                 .unwrap_or(StatusCode::BAD_GATEWAY);
-            let content_type = upstream_resp
+            let is_sse = upstream_resp
                 .headers()
                 .get(header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_ascii_lowercase();
+                .is_some_and(|ct| contains_ascii_ci(ct, "text/event-stream"));
             let out_headers = copy_safe_response_headers(upstream_resp.headers());
 
-            if content_type.contains("text/event-stream") {
+            if is_sse {
                 return stream_sse_response(SseStreamSpec {
                     state,
                     stream_guard,

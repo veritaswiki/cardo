@@ -20,7 +20,6 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use bytes::Bytes;
 use cardo_core::model::{ErrorClass, Severity, StreamKind};
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -68,12 +67,34 @@ pub(super) fn select_upstream_client(
     }
 }
 
+/// Allocation-free ASCII case-insensitive substring match for MIME content-type checks.
+#[inline]
+pub(super) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
+/// Allocation-free ASCII case-insensitive prefix match for MIME content-type checks.
+#[inline]
+pub(super) fn starts_with_ascii_ci(haystack: &str, prefix_lower: &str) -> bool {
+    haystack
+        .as_bytes()
+        .get(..prefix_lower.len())
+        .is_some_and(|w| w.eq_ignore_ascii_case(prefix_lower.as_bytes()))
+}
+
 pub(super) fn copy_safe_response_headers(src: &HeaderMap) -> HeaderMap {
-    let drop: HashSet<&str> = DROP_RESPONSE_HEADERS.iter().copied().collect();
-    let mut out = HeaderMap::new();
+    let mut out = HeaderMap::with_capacity(src.len());
     for (name, val) in src {
-        let lower = name.as_str().to_ascii_lowercase();
-        if drop.contains(lower.as_str()) {
+        // `http::HeaderName::as_str()` is guaranteed lowercase ASCII.
+        if DROP_RESPONSE_HEADERS.contains(&name.as_str()) {
             continue;
         }
         out.append(name.clone(), val.clone());
@@ -90,7 +111,11 @@ async fn read_reqwest_body_bounded(
     mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> anyhow::Result<Vec<u8>> {
-    let mut out = Vec::new();
+    let hint = resp
+        .content_length()
+        .map(|n| (n as usize).min(max_bytes).min(1024 * 1024))
+        .unwrap_or(0);
+    let mut out = Vec::with_capacity(hint);
     while let Some(chunk) = resp.chunk().await? {
         if out.len().saturating_add(chunk.len()) > max_bytes {
             anyhow::bail!("upstream response exceeded max limit");

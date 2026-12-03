@@ -99,6 +99,10 @@ pub(super) struct OAuthStateStore {
     pub(super) state: PersistedOAuthState,
 }
 
+pub(super) const MAX_ACCESS_TOKENS: usize = 4096;
+pub(super) const MAX_REFRESH_TOKENS: usize = 4096;
+pub(super) const MAX_ROTATED_REFRESH_HASHES: usize = 4096;
+
 impl OAuthStateStore {
     pub(super) fn new(file_path: PathBuf) -> Self {
         let mut store = Self {
@@ -126,27 +130,85 @@ impl OAuthStateStore {
         {
             self.state = parsed;
             self.loaded_mtime = mtime;
+            self.prune_expired(chrono::Utc::now().timestamp_millis());
         }
     }
 
-    pub(super) fn prune_expired(&mut self, now_ms: i64) {
+    /// Removes all expired access & refresh tokens, drops rotated refresh hashes
+    /// belonging to dead token families, and enforces hard upper bounds so
+    /// `oauth-state.json` and in-memory maps never grow unboundedly.
+    pub(super) fn prune_expired(&mut self, now_ms: i64) -> bool {
+        let before = (
+            self.state.access_tokens.len(),
+            self.state.refresh_tokens.len(),
+            self.state.rotated_refresh_hashes.len(),
+        );
+
         self.state
             .access_tokens
             .retain(|_, rec| rec.expires_at_ms > now_ms);
         self.state
             .refresh_tokens
             .retain(|_, rec| rec.expires_at_ms > now_ms);
-        if self.state.rotated_refresh_hashes.len() > 2048 {
-            let active_families: BTreeSet<String> = self
+
+        // Retain rotated hashes only for families that still have a live refresh or access token.
+        if !self.state.rotated_refresh_hashes.is_empty() {
+            let active_families: BTreeSet<&str> = self
                 .state
                 .refresh_tokens
                 .values()
-                .map(|r| r.family_id.clone())
+                .map(|r| r.family_id.as_str())
+                .chain(
+                    self.state
+                        .access_tokens
+                        .values()
+                        .map(|a| a.family_id.as_str()),
+                )
                 .collect();
             self.state
                 .rotated_refresh_hashes
-                .retain(|_, fam| active_families.contains(fam));
+                .retain(|_, fam| active_families.contains(fam.as_str()));
         }
+
+        while self.state.access_tokens.len() > MAX_ACCESS_TOKENS {
+            let Some(oldest) = self
+                .state
+                .access_tokens
+                .iter()
+                .min_by_key(|(_, rec)| rec.expires_at_ms)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.state.access_tokens.remove(&oldest);
+        }
+
+        while self.state.refresh_tokens.len() > MAX_REFRESH_TOKENS {
+            let Some(oldest) = self
+                .state
+                .refresh_tokens
+                .iter()
+                .min_by_key(|(_, rec)| rec.expires_at_ms)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.state.refresh_tokens.remove(&oldest);
+        }
+
+        while self.state.rotated_refresh_hashes.len() > MAX_ROTATED_REFRESH_HASHES {
+            let Some(first_key) = self.state.rotated_refresh_hashes.keys().next().cloned() else {
+                break;
+            };
+            self.state.rotated_refresh_hashes.remove(&first_key);
+        }
+
+        let after = (
+            self.state.access_tokens.len(),
+            self.state.refresh_tokens.len(),
+            self.state.rotated_refresh_hashes.len(),
+        );
+        before != after
     }
 
     pub(super) fn save(&mut self, now_ms: i64) -> Result<()> {

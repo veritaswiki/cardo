@@ -1,12 +1,60 @@
 //! Logical model alias routing: reasoning effort caps, 60-second sliding-window
 //! RPM rate limiting, daily UTC USD spend budgets, and live `VaultRefSlot` auth injection.
 
-use super::{DefaultAiPipe, RPM_WINDOW_SECS};
+use super::{DefaultAiPipe, MAX_TRACKED_KEYS, RPM_WINDOW_SECS};
 use cardo_core::config::{UpstreamAuthMode, build_upstream_auth_header};
 use cardo_core::model::ErrorClass;
 use cardo_core::module::{Capability, ModelRouteDecision, ModelRouteRequest, SandboxGuard};
-use chrono::Utc;
+use chrono::{NaiveDate, Utc};
+use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant};
+
+fn prune_and_cap_rpm_map(
+    rpm_map: &mut HashMap<String, VecDeque<Instant>>,
+    incoming_key: &str,
+    now: Instant,
+    window: Duration,
+) {
+    if rpm_map.len() < MAX_TRACKED_KEYS || rpm_map.contains_key(incoming_key) {
+        return;
+    }
+    rpm_map.retain(|_, queue| {
+        while queue
+            .front()
+            .is_some_and(|t| now.duration_since(*t) >= window)
+        {
+            queue.pop_front();
+        }
+        !queue.is_empty()
+    });
+    while rpm_map.len() >= MAX_TRACKED_KEYS {
+        let Some(oldest_key) = rpm_map
+            .iter()
+            .min_by_key(|(_, q)| q.back().copied())
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        rpm_map.remove(&oldest_key);
+    }
+}
+
+fn prune_and_cap_spend_map(
+    spend_map: &mut HashMap<String, (NaiveDate, f64)>,
+    incoming_key: &str,
+    today: NaiveDate,
+) {
+    if spend_map.len() < MAX_TRACKED_KEYS || spend_map.contains_key(incoming_key) {
+        return;
+    }
+    spend_map.retain(|_, (date, _)| *date == today);
+    while spend_map.len() >= MAX_TRACKED_KEYS {
+        let Some(evict_key) = spend_map.keys().next().cloned() else {
+            break;
+        };
+        spend_map.remove(&evict_key);
+    }
+}
 
 impl DefaultAiPipe {
     pub(super) fn route_model_impl(&self, req: &ModelRouteRequest) -> ModelRouteDecision {
@@ -71,12 +119,7 @@ impl DefaultAiPipe {
         }
 
         // Resolve upstream target & optional secret BEFORE mutating rate/budget counters.
-        let Some(upstream) = self
-            .config
-            .upstreams
-            .iter()
-            .find(|u| u.id == alias.upstream_id)
-        else {
+        let Some(upstream) = self.find_upstream(&alias.upstream_id) else {
             return ModelRouteDecision::Deny {
                 err_class: ErrorClass::ConfigInvalid,
                 http_status: 500,
@@ -123,6 +166,7 @@ impl DefaultAiPipe {
         if let Some(limit) = alias.rpm_limit
             && let Ok(mut rpm_map) = self.rpm_windows.lock()
         {
+            prune_and_cap_rpm_map(&mut rpm_map, &alias.alias, now, window);
             let queue = rpm_map.entry(alias.alias.clone()).or_default();
             while queue
                 .front()
@@ -151,6 +195,7 @@ impl DefaultAiPipe {
         if let Some(budget) = alias.daily_budget_usd
             && let Ok(mut spend_map) = self.daily_spend.lock()
         {
+            prune_and_cap_spend_map(&mut spend_map, &alias.alias, today);
             let entry = spend_map.entry(alias.alias.clone()).or_insert((today, 0.0));
             if entry.0 != today {
                 *entry = (today, 0.0);
@@ -174,6 +219,7 @@ impl DefaultAiPipe {
         if alias.rpm_limit.is_some()
             && let Ok(mut rpm_map) = self.rpm_windows.lock()
         {
+            prune_and_cap_rpm_map(&mut rpm_map, &alias.alias, now, window);
             let queue = rpm_map.entry(alias.alias.clone()).or_default();
             queue.push_back(now);
         }

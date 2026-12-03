@@ -2,12 +2,12 @@
 
 use super::{
     BodyReadError, DROP_REQUEST_HEADERS, MAX_NON_STREAM_RESPONSE_BYTES, SseMode, SseStreamSpec,
-    copy_safe_response_headers, read_non_stream_body_with_timeout, select_upstream_client,
-    stream_sse_response,
+    contains_ascii_ci, copy_safe_response_headers, read_non_stream_body_with_timeout,
+    select_upstream_client, starts_with_ascii_ci, stream_sse_response,
 };
 use crate::http_util::{
     PulseParams, api_err, auth_error_response, build_resource_uri, emit_gateway_pulse,
-    headers_to_btreemap, read_body_bounded, scrub_text,
+    headers_to_btreemap, overloaded_503_response, read_body_bounded, scrub_text,
 };
 use crate::state::{KernelState, RuntimeState, resolve_secret_value};
 use axum::Json;
@@ -24,7 +24,7 @@ use cardo_core::config::{
 use cardo_core::model::{ErrorClass, Severity, StreamKind};
 use cardo_core::module::{AuthRequest, McpInspectDecision};
 use cardo_core::redact::redact_json_value;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -88,8 +88,27 @@ pub async fn handle_mcp_proxy(
         }
     }
 
-    // 2. Track active_streams across the entire request / SSE lifetime.
-    let stream_guard = state.acquire_stream_guard();
+    // 2. Bounded Yang-plane inflight limiter + active_streams RAII tracking.
+    let Some(stream_guard) = state.try_acquire_stream_guard(&rt) else {
+        let summary = format!("{method} {norm_path} overloaded (max_inflight_streams reached)");
+        emit_gateway_pulse(
+            &state,
+            PulseParams {
+                req_id: Some(req_id),
+                source: pulse_source,
+                endpoint_id: Some(profile.upstream_id.clone()),
+                kind: StreamKind::GatewayPulse,
+                severity: Severity::Warn,
+                status: Some(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
+                err_class: ErrorClass::RateLimited,
+                ttft_ms: None,
+                total_ms: Some(started.elapsed().as_millis() as u64),
+                bytes: None,
+                summary: &summary,
+            },
+        );
+        return overloaded_503_response(&rt);
+    };
 
     // 3. Collect dynamically bounded request body.
     let (parts, body) = req.into_parts();
@@ -325,8 +344,10 @@ pub async fn handle_mcp_proxy(
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
+        .unwrap_or("");
+    let is_sse = contains_ascii_ci(content_type, "text/event-stream");
+    let is_json = !is_sse && contains_ascii_ci(content_type, "application/json");
+    let is_text = !is_sse && !is_json && starts_with_ascii_ci(content_type, "text/");
     let out_headers = copy_safe_response_headers(upstream_resp.headers());
     let tool_suffix = tool_name
         .as_deref()
@@ -334,7 +355,7 @@ pub async fn handle_mcp_proxy(
         .unwrap_or_default();
 
     // 6A. Stream SSE responses while rewriting JSON-RPC `data:` frames and holding ActiveStreamGuard!
-    if content_type.contains("text/event-stream") {
+    if is_sse {
         return stream_sse_response(SseStreamSpec {
             state,
             stream_guard,
@@ -420,23 +441,20 @@ pub async fn handle_mcp_proxy(
         }
     };
 
-    let (final_bytes, truncated) = if content_type.contains("application/json")
-        && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw_resp_bytes)
-    {
-        let rewrite = rt.modules.ai_pipe().rewrite_mcp_response(&profile.id, val);
-        let encoded = serde_json::to_vec(&rewrite.body).unwrap_or(raw_resp_bytes);
-        (encoded, rewrite.truncated)
-    } else if content_type.starts_with("text/")
-        && let Ok(text) = std::str::from_utf8(&raw_resp_bytes)
-    {
-        let (clean, trunc) = rt
-            .modules
-            .ai_pipe()
-            .truncate_text_response(&profile.id, text);
-        (clean.into_bytes(), trunc)
-    } else {
-        (raw_resp_bytes, false)
-    };
+    let (final_bytes, truncated) =
+        if is_json && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw_resp_bytes) {
+            let rewrite = rt.modules.ai_pipe().rewrite_mcp_response(&profile.id, val);
+            let encoded = serde_json::to_vec(&rewrite.body).unwrap_or(raw_resp_bytes);
+            (encoded, rewrite.truncated)
+        } else if is_text && let Ok(text) = std::str::from_utf8(&raw_resp_bytes) {
+            let (clean, trunc) = rt
+                .modules
+                .ai_pipe()
+                .truncate_text_response(&profile.id, text);
+            (clean.into_bytes(), trunc)
+        } else {
+            (raw_resp_bytes, false)
+        };
 
     let total_bytes = final_bytes.len() as u64;
     let err_class = if truncated {
@@ -486,21 +504,24 @@ fn build_upstream_headers(
     slot_stripped: &[String],
     slot_injected: &BTreeMap<String, String>,
 ) -> anyhow::Result<HeaderMap> {
-    let mut strip_set: HashSet<String> = DROP_REQUEST_HEADERS
-        .iter()
-        .map(|s| (*s).to_string())
-        .collect();
-    for h in &profile.strip_headers {
-        strip_set.insert(h.trim().to_ascii_lowercase());
-    }
-    for h in slot_stripped {
-        strip_set.insert(h.trim().to_ascii_lowercase());
-    }
-
-    let mut out = HeaderMap::new();
+    let mut out = HeaderMap::with_capacity(
+        incoming
+            .len()
+            .saturating_add(profile.inject_headers.len())
+            .saturating_add(slot_injected.len())
+            .saturating_add(1),
+    );
     for (name, val) in incoming {
-        let lower = name.as_str().to_ascii_lowercase();
-        if strip_set.contains(&lower) {
+        let name_str = name.as_str();
+        if DROP_REQUEST_HEADERS.contains(&name_str)
+            || profile
+                .strip_headers
+                .iter()
+                .any(|h| h.trim().eq_ignore_ascii_case(name_str))
+            || slot_stripped
+                .iter()
+                .any(|h| h.trim().eq_ignore_ascii_case(name_str))
+        {
             continue;
         }
         out.append(name.clone(), val.clone());

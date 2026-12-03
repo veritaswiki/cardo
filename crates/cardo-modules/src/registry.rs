@@ -210,8 +210,11 @@ impl<T: ?Sized> DualSlot<T> {
     }
 
     /// Resets the consecutive failure counter on a healthy slot operation.
+    #[inline]
     pub fn record_success(&self) {
-        self.consecutive_failures.store(0, Ordering::Release);
+        if self.consecutive_failures.load(Ordering::Relaxed) != 0 {
+            self.consecutive_failures.store(0, Ordering::Release);
+        }
     }
 
     /// Records a runtime failure for the active slot. Once consecutive failures

@@ -9,7 +9,9 @@ mod model_router;
 pub use mcp_policy::evaluate_tool_policy;
 
 use crate::snippets::{AiPipeSnippetContext, generate_client_snippets};
-use cardo_core::config::{AiPipeConfig, McpProfileConfig, ModelAliasConfig};
+use cardo_core::config::{
+    AiPipeConfig, AiUpstreamConfig, McpProfileConfig, ModelAliasConfig, normalize_route_path,
+};
 use cardo_core::model::{
     AiConnectSnapshot, AiPipeProfileView, ControlPlanSummary, HealthStatus, ModelContractView,
 };
@@ -18,13 +20,16 @@ use cardo_core::module::{
     ModelRouteDecision, ModelRouteRequest, ModuleManifest, SandboxGuard, SlotHealth, VaultRefSlot,
 };
 use chrono::{NaiveDate, Utc};
+use mcp_policy::CompiledProfile;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 pub(super) const DEFAULT_MAX_RESPONSE_BYTES: usize = 262_144;
 pub(super) const RPM_WINDOW_SECS: u64 = 60;
+pub(super) const MAX_TRACKED_KEYS: usize = 4096;
 
 /// Builtin 坎 (`AiPipeSlot`) implementation (narrowed strictly to `AiPipeConfig` +
 /// `AiPipeSnippetContext`, never ingesting full `CardoConfig`).
@@ -32,13 +37,17 @@ pub struct DefaultAiPipe {
     manifest: ModuleManifest,
     pub(super) guard: CapabilityGuard,
     pub(super) config: AiPipeConfig,
+    compiled_profiles: Vec<CompiledProfile>,
+    profiles_by_id: HashMap<String, usize>,
+    profiles_by_exact_path: HashMap<String, usize>,
+    prefix_order: Vec<usize>,
+    aliases_by_name: HashMap<String, usize>,
+    upstreams_by_id: HashMap<String, usize>,
     snippet_ctx: AiPipeSnippetContext,
     pub(super) vault: Arc<dyn VaultRefSlot>,
-    /// Live observed `(upstream_tool_count, filtered_tool_count)` per profile ID.
-    pub(super) tool_counts: RwLock<HashMap<String, (usize, usize)>>,
-    /// Per-alias sliding 60-second request timestamps for RPM limiting.
+    /// Per-alias sliding 60-second request timestamps for RPM limiting (capped at `MAX_TRACKED_KEYS`).
     pub(super) rpm_windows: Mutex<HashMap<String, VecDeque<Instant>>>,
-    /// Per-alias UTC daily USD budget ledger: `alias -> (utc_date, spent_usd)`.
+    /// Per-alias UTC daily USD budget ledger: `alias -> (utc_date, spent_usd)` (capped at `MAX_TRACKED_KEYS`).
     pub(super) daily_spend: Mutex<HashMap<String, (NaiveDate, f64)>>,
 }
 
@@ -50,24 +59,87 @@ impl DefaultAiPipe {
         vault: Arc<dyn VaultRefSlot>,
     ) -> Self {
         let guard = CapabilityGuard::from_manifest(&manifest);
+
+        let mut compiled_profiles = Vec::with_capacity(config.mcp_profiles.len());
+        let mut profiles_by_id = HashMap::with_capacity(config.mcp_profiles.len());
+        let mut profiles_by_exact_path = HashMap::with_capacity(config.mcp_profiles.len());
+        for (idx, profile) in config.mcp_profiles.iter().enumerate() {
+            let norm_path = normalize_route_path(&profile.path);
+            profiles_by_id.entry(profile.id.clone()).or_insert(idx);
+            profiles_by_exact_path
+                .entry(norm_path.clone())
+                .or_insert(idx);
+            compiled_profiles.push(CompiledProfile::compile(idx, profile, norm_path));
+        }
+
+        let mut prefix_order: Vec<usize> = (0..compiled_profiles.len()).collect();
+        prefix_order.sort_by(|&a, &b| {
+            compiled_profiles[b]
+                .norm_path
+                .len()
+                .cmp(&compiled_profiles[a].norm_path.len())
+        });
+
+        let mut aliases_by_name = HashMap::with_capacity(config.model_aliases.len());
+        for (idx, alias) in config.model_aliases.iter().enumerate() {
+            aliases_by_name.entry(alias.alias.clone()).or_insert(idx);
+        }
+
+        let mut upstreams_by_id = HashMap::with_capacity(config.upstreams.len());
+        for (idx, upstream) in config.upstreams.iter().enumerate() {
+            upstreams_by_id.entry(upstream.id.clone()).or_insert(idx);
+        }
+
         Self {
             manifest,
             guard,
             config,
+            compiled_profiles,
+            profiles_by_id,
+            profiles_by_exact_path,
+            prefix_order,
+            aliases_by_name,
+            upstreams_by_id,
             snippet_ctx,
             vault,
-            tool_counts: RwLock::new(HashMap::new()),
             rpm_windows: Mutex::new(HashMap::new()),
             daily_spend: Mutex::new(HashMap::new()),
         }
     }
 
-    pub(super) fn find_profile(&self, profile_id: &str) -> Option<&McpProfileConfig> {
-        self.config.mcp_profiles.iter().find(|p| p.id == profile_id)
+    #[inline]
+    fn find_compiled_profile(
+        &self,
+        profile_id: &str,
+    ) -> Option<(&McpProfileConfig, &CompiledProfile)> {
+        if self.compiled_profiles.len() <= 16 {
+            for (idx, profile) in self.config.mcp_profiles.iter().enumerate() {
+                if profile.id == profile_id {
+                    return Some((profile, &self.compiled_profiles[idx]));
+                }
+            }
+            return None;
+        }
+        let &idx = self.profiles_by_id.get(profile_id)?;
+        Some((&self.config.mcp_profiles[idx], &self.compiled_profiles[idx]))
     }
 
+    #[inline]
     pub(super) fn find_alias(&self, alias: &str) -> Option<&ModelAliasConfig> {
-        self.config.model_aliases.iter().find(|m| m.alias == alias)
+        if self.config.model_aliases.len() <= 16 {
+            return self.config.model_aliases.iter().find(|a| a.alias == alias);
+        }
+        let &idx = self.aliases_by_name.get(alias)?;
+        self.config.model_aliases.get(idx)
+    }
+
+    #[inline]
+    pub(super) fn find_upstream(&self, upstream_id: &str) -> Option<&AiUpstreamConfig> {
+        if self.config.upstreams.len() <= 16 {
+            return self.config.upstreams.iter().find(|u| u.id == upstream_id);
+        }
+        let &idx = self.upstreams_by_id.get(upstream_id)?;
+        self.config.upstreams.get(idx)
     }
 }
 
@@ -119,17 +191,21 @@ impl AiPipeSlot for DefaultAiPipe {
         recent_plans: Vec<ControlPlanSummary>,
         can_rollback: bool,
     ) -> AiConnectSnapshot {
-        let counts = self.tool_counts.read().ok();
         let mcp_profiles = self
             .config
             .mcp_profiles
             .iter()
-            .map(|p| {
-                let observed = counts.as_ref().and_then(|c| c.get(&p.id).copied());
-                let (upstream_tool_count, exposed_tool_count) = match observed {
-                    Some((orig, filt)) => (Some(orig), filt),
-                    None => (None, p.allow_tools.len()),
-                };
+            .zip(self.compiled_profiles.iter())
+            .map(|(p, compiled)| {
+                let (upstream_tool_count, exposed_tool_count) =
+                    if compiled.has_observed.load(Ordering::Acquire) {
+                        (
+                            Some(compiled.observed_orig.load(Ordering::Relaxed)),
+                            compiled.observed_filtered.load(Ordering::Relaxed),
+                        )
+                    } else {
+                        (None, p.allow_tools.len())
+                    };
                 AiPipeProfileView {
                     id: p.id.clone(),
                     path: p.path.clone(),
@@ -555,5 +631,52 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn model_router_caps_and_prunes_rpm_and_spend_tracking_maps() {
+        let (pipe, _dir) = example_ai_pipe();
+        let stale_instant = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(RPM_WINDOW_SECS + 5))
+            .unwrap_or_else(Instant::now);
+        let yesterday = Utc::now().date_naive() - chrono::Duration::days(1);
+
+        {
+            let mut rpm = pipe.rpm_windows.lock().unwrap();
+            for i in 0..MAX_TRACKED_KEYS {
+                let mut q = VecDeque::new();
+                q.push_back(stale_instant);
+                rpm.insert(format!("stale-alias-{i}"), q);
+            }
+            assert_eq!(rpm.len(), MAX_TRACKED_KEYS);
+        }
+        {
+            let mut spend = pipe.daily_spend.lock().unwrap();
+            for i in 0..MAX_TRACKED_KEYS {
+                spend.insert(format!("stale-alias-{i}"), (yesterday, 1.0));
+            }
+            assert_eq!(spend.len(), MAX_TRACKED_KEYS);
+        }
+
+        let res = pipe.route_model(&ModelRouteRequest {
+            alias: "cardo/fast-lite".to_string(),
+            effort: Some("low".to_string()),
+            principal: "agent-1".to_string(),
+            estimated_cost_usd: Some(0.1),
+        });
+        assert!(matches!(res, ModelRouteDecision::Allow { .. }));
+
+        let rpm_len = pipe.rpm_windows.lock().unwrap().len();
+        let spend_len = pipe.daily_spend.lock().unwrap().len();
+        assert!(
+            rpm_len <= MAX_TRACKED_KEYS,
+            "rpm_windows exceeded MAX_TRACKED_KEYS: {rpm_len}"
+        );
+        assert!(
+            spend_len <= MAX_TRACKED_KEYS,
+            "daily_spend exceeded MAX_TRACKED_KEYS: {spend_len}"
+        );
+        // Stale yesterday spend entries must have been pruned
+        assert_eq!(spend_len, 1);
     }
 }

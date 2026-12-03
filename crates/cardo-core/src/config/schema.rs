@@ -172,6 +172,12 @@ pub struct ServerConfig {
     pub max_request_body_bytes: usize,
     pub drain_timeout_secs: u64,
     pub pulse_channel_capacity: usize,
+    #[serde(default = "default_max_inflight_streams")]
+    pub max_inflight_streams: usize,
+}
+
+fn default_max_inflight_streams() -> usize {
+    1024
 }
 
 impl Default for ServerConfig {
@@ -182,7 +188,8 @@ impl Default for ServerConfig {
             data_dir: PathBuf::from("./data"),
             max_request_body_bytes: 4 * 1024 * 1024,
             drain_timeout_secs: 15,
-            pulse_channel_capacity: 1024,
+            pulse_channel_capacity: 4096,
+            max_inflight_streams: default_max_inflight_streams(),
         }
     }
 }

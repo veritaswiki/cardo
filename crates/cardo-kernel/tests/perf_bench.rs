@@ -353,53 +353,72 @@ fn run_all_benchmarks() -> Result<()> {
     let ai_pipe_ops_sec = AI_PIPE_ITERS as f64 / ai_pipe_elapsed.as_secs_f64();
 
     // -------------------------------------------------------------------------
-    // 4. SQLite pulse ingest: 5,000 StreamEvents via KernelStore::insert_stream_event
-    //    (Baseline 4b498e1 commits per-event matching spawn_pulse_consumer; Wave P1-A
-    //    compares identical 5,000-event commit work once batched ingest is added.)
+    // 4. SQLite pulse ingest: 5,000 StreamEvents via KernelStore::insert_pulses_batch
+    //    (chunks of 256 matching spawn_pulse_consumer) + single-row reference.
     // -------------------------------------------------------------------------
     let ingest_tmp = tempfile::tempdir().context("failed creating ingest bench tempdir")?;
     let ingest_store = KernelStore::open(&ingest_tmp.path().join("data"), None, 7)?;
     let base_ts = Utc::now();
-    let pulses: Vec<StreamEvent> = (0..SQLITE_PULSE_COUNT)
+    let pulses: Vec<(StreamEvent, Option<String>)> = (0..SQLITE_PULSE_COUNT)
         .map(|i| {
             let is_err = i % 10 == 0;
-            StreamEvent {
-                ts: base_ts + ChronoDuration::milliseconds(i as i64),
-                req_id: format!("req-bench-{i:06}"),
-                source: if i % 3 == 0 {
-                    "ai_pipe:models".to_string()
-                } else {
-                    "ai_pipe:nmem-readonly".to_string()
+            (
+                StreamEvent {
+                    ts: base_ts + ChronoDuration::milliseconds(i as i64),
+                    req_id: format!("req-bench-{i:06}"),
+                    source: if i % 3 == 0 {
+                        "ai_pipe:models".to_string()
+                    } else {
+                        "ai_pipe:nmem-readonly".to_string()
+                    },
+                    endpoint_id: Some("mock-nmem".to_string()),
+                    kind: StreamKind::GatewayPulse,
+                    severity: if is_err { Severity::Warn } else { Severity::Ok },
+                    status: Some(if is_err { 403 } else { 200 }),
+                    err_class: if is_err {
+                        ErrorClass::PolicyBlocked
+                    } else {
+                        ErrorClass::None
+                    },
+                    ttft_ms: Some(2),
+                    total_ms: Some(5),
+                    bytes: Some(512),
+                    redacted_summary: if is_err {
+                        "POST /mcp/nmem-readonly blocked: tool memory_delete denied".to_string()
+                    } else {
+                        "POST /mcp/nmem-readonly tool=memory_search -> 200".to_string()
+                    },
                 },
-                endpoint_id: Some("mock-nmem".to_string()),
-                kind: StreamKind::GatewayPulse,
-                severity: if is_err { Severity::Warn } else { Severity::Ok },
-                status: Some(if is_err { 403 } else { 200 }),
-                err_class: if is_err {
-                    ErrorClass::PolicyBlocked
-                } else {
-                    ErrorClass::None
-                },
-                ttft_ms: Some(2),
-                total_ms: Some(5),
-                bytes: Some(512),
-                redacted_summary: if is_err {
-                    "POST /mcp/nmem-readonly blocked: tool memory_delete denied".to_string()
-                } else {
-                    "POST /mcp/nmem-readonly tool=memory_search -> 200".to_string()
-                },
-            }
+                Some("hub-bench".to_string()),
+            )
         })
         .collect();
 
+    const PULSE_BATCH_SIZE: usize = 256;
     let ingest_start = Instant::now();
-    for ev in &pulses {
-        let row_id = ingest_store.insert_stream_event(ev, Some("hub-bench"))?;
-        black_box(row_id);
+    let mut batched_inserted = 0usize;
+    for chunk in pulses.chunks(PULSE_BATCH_SIZE) {
+        batched_inserted += ingest_store.insert_pulses_batch(chunk)?;
     }
+    black_box(batched_inserted);
+    assert_eq!(batched_inserted, SQLITE_PULSE_COUNT);
     let ingest_elapsed = ingest_start.elapsed();
     let sqlite_pulse_ingest_ms = ingest_elapsed.as_secs_f64() * 1_000.0;
     let sqlite_pulse_ingest_events_sec = SQLITE_PULSE_COUNT as f64 / ingest_elapsed.as_secs_f64();
+
+    // Single-row reference on a separate store (500 events extrapolated / exact rate)
+    let single_tmp = tempfile::tempdir().context("failed creating single-row bench tempdir")?;
+    let single_store = KernelStore::open(&single_tmp.path().join("data"), None, 7)?;
+    const SINGLE_ROW_REF_COUNT: usize = 500;
+    let single_start = Instant::now();
+    for (ev, node_id) in pulses.iter().take(SINGLE_ROW_REF_COUNT) {
+        let row_id = single_store.insert_stream_event(ev, node_id.as_deref())?;
+        black_box(row_id);
+    }
+    let single_elapsed = single_start.elapsed();
+    let sqlite_pulse_single_events_sec = SINGLE_ROW_REF_COUNT as f64 / single_elapsed.as_secs_f64();
+    let sqlite_pulse_single_5k_est_ms =
+        (SQLITE_PULSE_COUNT as f64 / sqlite_pulse_single_events_sec) * 1_000.0;
 
     // -------------------------------------------------------------------------
     // 5. SQLite LogQuery across 50,000 pre-seeded rows (`only_errors: true`, `source: "ai_pipe"`, `limit: 200`)
@@ -539,7 +558,9 @@ fn run_all_benchmarks() -> Result<()> {
         "ai_pipe_ops_sec": round2(ai_pipe_ops_sec),
         "sqlite_pulse_ingest_events_sec": round2(sqlite_pulse_ingest_events_sec),
         "sqlite_pulse_ingest_ms": round2(sqlite_pulse_ingest_ms),
-        "sqlite_pulse_ingest_mode": "per_event",
+        "sqlite_pulse_ingest_mode": "batched_256",
+        "sqlite_pulse_single_events_sec": round2(sqlite_pulse_single_events_sec),
+        "sqlite_pulse_single_5k_est_ms": round2(sqlite_pulse_single_5k_est_ms),
         "sqlite_log_query_50k_ms": round2(sqlite_log_query_50k_ms),
         "sqlite_log_query_50k_matched": last_matched,
         "sqlite_log_query_50k_returned": last_returned,
