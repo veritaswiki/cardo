@@ -1,0 +1,323 @@
+//! 震 (`IngressSlot`) — Declarative dual-track ingress route table,
+//! longest-prefix matching, and optional upstream health probe reconciliation.
+
+use anyhow::Result;
+use async_trait::async_trait;
+use cardo_core::config::{IngressConfig, normalize_route_path};
+use cardo_core::model::{HealthStatus, IngressRouteView};
+use cardo_core::module::{
+    Capability, CapabilityGuard, IngressSlot, ModuleManifest, SandboxGuard, SlotHealth,
+};
+use futures_util::future::join_all;
+use std::sync::RwLock;
+use std::time::{Duration, Instant};
+
+const PROBE_TIMEOUT_SECS: u64 = 2;
+
+/// Summary of primary and dual-track ingress domains.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DualTrackSummary {
+    pub primary_domain: String,
+    pub dual_track_domains: Vec<String>,
+    pub primary_route_count: usize,
+    pub dual_track_route_count: usize,
+}
+
+/// Builtin 震 (`IngressSlot`) implementation.
+pub struct DefaultIngress {
+    manifest: ModuleManifest,
+    guard: CapabilityGuard,
+    config: IngressConfig,
+    routes: RwLock<Vec<IngressRouteView>>,
+    http_client: Option<reqwest::Client>,
+}
+
+impl DefaultIngress {
+    pub fn new(manifest: ModuleManifest, config: IngressConfig) -> Self {
+        let guard = CapabilityGuard::from_manifest(&manifest);
+        let initial_routes: Vec<IngressRouteView> = config
+            .routes
+            .iter()
+            .map(|r| IngressRouteView {
+                id: r.id.clone(),
+                public_host: r.host.trim().to_ascii_lowercase(),
+                path_prefix: normalize_route_path(&r.path_prefix),
+                exposure: r.exposure,
+                auth_mode: r.auth_mode.clone(),
+                target: r.target_url.clone(),
+                health: HealthStatus::Unknown,
+                latency_ms: None,
+                track: r.track.clone(),
+            })
+            .collect();
+
+        // Bypass environment proxies so local loopback upstreams are probed directly.
+        let http_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(PROBE_TIMEOUT_SECS))
+            .user_agent(format!("cardo-ingress/{}", cardo_core::CARDO_VERSION))
+            .build()
+            .ok();
+
+        Self {
+            manifest,
+            guard,
+            config,
+            routes: RwLock::new(initial_routes),
+            http_client,
+        }
+    }
+
+    /// Returns a summary of primary and dual-track domain coverage.
+    pub fn dual_track_summary(&self) -> DualTrackSummary {
+        let routes = self.list_routes();
+        let primary_route_count = routes.iter().filter(|r| r.track == "primary").count();
+        let dual_track_route_count = routes.len().saturating_sub(primary_route_count);
+        DualTrackSummary {
+            primary_domain: self.config.primary_domain.clone(),
+            dual_track_domains: self.config.dual_track_domains.clone(),
+            primary_route_count,
+            dual_track_route_count,
+        }
+    }
+}
+
+fn strip_host_port(raw_host: &str) -> String {
+    let trimmed = raw_host.trim().to_ascii_lowercase();
+    if trimmed.starts_with('[') {
+        if let Some(end) = trimmed.find(']') {
+            return trimmed[..=end].to_string();
+        }
+        return trimmed;
+    }
+    trimmed
+        .split_once(':')
+        .map(|(h, _)| h.to_string())
+        .unwrap_or(trimmed)
+}
+
+fn path_matches_prefix(normalized_path: &str, normalized_prefix: &str) -> bool {
+    if normalized_prefix == "/" {
+        return normalized_path.starts_with('/');
+    }
+    if normalized_path == normalized_prefix {
+        return true;
+    }
+    normalized_path.starts_with(normalized_prefix)
+        && normalized_path.as_bytes().get(normalized_prefix.len()) == Some(&b'/')
+}
+
+async fn probe_route_health(
+    client: &reqwest::Client,
+    mut route: IngressRouteView,
+) -> IngressRouteView {
+    let start = Instant::now();
+    match client.get(&route.target).send().await {
+        Ok(resp) => {
+            let status = resp.status().as_u16();
+            route.latency_ms = Some(start.elapsed().as_millis() as u64);
+            // 2xx/3xx and expected auth/method guards (401/403/405/404 on bare GET) confirm
+            // the local service is listening and responsive; 5xx signals degradation.
+            route.health = if status < 500 {
+                HealthStatus::Healthy
+            } else {
+                HealthStatus::Degraded
+            };
+        }
+        Err(_) => {
+            route.latency_ms = Some(start.elapsed().as_millis() as u64);
+            route.health = HealthStatus::Unhealthy;
+        }
+    }
+    route
+}
+
+#[async_trait]
+impl IngressSlot for DefaultIngress {
+    fn manifest(&self) -> &ModuleManifest {
+        &self.manifest
+    }
+
+    fn health(&self) -> SlotHealth {
+        if self.guard.check_capability(Capability::ReadConfig).is_err() {
+            return SlotHealth::Degraded {
+                reason: "missing ReadConfig capability".to_string(),
+            };
+        }
+        SlotHealth::Healthy
+    }
+
+    fn list_routes(&self) -> Vec<IngressRouteView> {
+        let mut list = self.routes.read().map(|g| g.clone()).unwrap_or_default();
+        list.sort_by(|a, b| {
+            let a_pri = a.track != "primary";
+            let b_pri = b.track != "primary";
+            a_pri
+                .cmp(&b_pri)
+                .then_with(|| a.public_host.cmp(&b.public_host))
+                .then_with(|| b.path_prefix.len().cmp(&a.path_prefix.len()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        list
+    }
+
+    fn resolve_route(&self, host: Option<&str>, path: &str) -> Option<IngressRouteView> {
+        let norm_path = normalize_route_path(path);
+        let target_host = host.map(strip_host_port).filter(|h| !h.is_empty());
+
+        let routes = self.routes.read().ok()?;
+        routes
+            .iter()
+            .filter(|r| match &target_host {
+                Some(h) => r.public_host.eq_ignore_ascii_case(h),
+                None => true,
+            })
+            .filter(|r| path_matches_prefix(&norm_path, &r.path_prefix))
+            .max_by(|a, b| {
+                a.path_prefix
+                    .len()
+                    .cmp(&b.path_prefix.len())
+                    .then_with(|| (a.track == "primary").cmp(&(b.track == "primary")))
+                    .then_with(|| b.id.cmp(&a.id))
+            })
+            .cloned()
+    }
+
+    async fn reconcile_status(&self) -> Result<Vec<IngressRouteView>> {
+        self.guard
+            .check_capability(Capability::NetworkProbe)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let snapshot = self.list_routes();
+        let Some(client) = self.http_client.as_ref() else {
+            return Ok(snapshot);
+        };
+
+        let futs = snapshot.into_iter().map(|r| probe_route_health(client, r));
+        let updated = join_all(futs).await;
+
+        if let Ok(mut guard) = self.routes.write() {
+            *guard = updated.clone();
+        }
+        Ok(updated)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cardo_core::config::IngressRouteConfig;
+    use cardo_core::crypto::sha256_hex;
+    use cardo_core::model::ExposureKind;
+    use cardo_core::module::SlotKind;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    fn test_manifest() -> ModuleManifest {
+        ModuleManifest {
+            id: "cardo.test.ingress".to_string(),
+            version: "0.1.0".to_string(),
+            slot: SlotKind::Ingress,
+            sha256: sha256_hex(b"ingress"),
+            ed25519_sig: String::new(),
+            capabilities: vec![Capability::ReadConfig, Capability::NetworkProbe],
+            description: "test ingress".to_string(),
+            builtin: true,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn dual_track_longest_prefix_matching_and_health_reconcile() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let cfg = IngressConfig {
+            primary_domain: "cardo.example".to_string(),
+            dual_track_domains: vec!["legacy.cardo.example".to_string()],
+            cloudflare_account_id_ref: None,
+            cloudflare_api_token_ref: None,
+            routes: vec![
+                IngressRouteConfig {
+                    id: "root".to_string(),
+                    host: "mem.cardo.example".to_string(),
+                    path_prefix: "/".to_string(),
+                    exposure: ExposureKind::CloudflarePublic,
+                    auth_mode: "admin_session".to_string(),
+                    target_url: format!("http://{addr}/"),
+                    endpoint_id: None,
+                    track: "primary".to_string(),
+                },
+                IngressRouteConfig {
+                    id: "mcp".to_string(),
+                    host: "mem.cardo.example".to_string(),
+                    path_prefix: "/mcp".to_string(),
+                    exposure: ExposureKind::CloudflarePublic,
+                    auth_mode: "amp_jwt".to_string(),
+                    target_url: "http://127.0.0.1:1".to_string(),
+                    endpoint_id: None,
+                    track: "primary".to_string(),
+                },
+                IngressRouteConfig {
+                    id: "mcp-nmem".to_string(),
+                    host: "mem.cardo.example".to_string(),
+                    path_prefix: "/mcp/nmem/ro".to_string(),
+                    exposure: ExposureKind::CloudflarePublic,
+                    auth_mode: "amp_jwt".to_string(),
+                    target_url: "http://127.0.0.1:1".to_string(),
+                    endpoint_id: None,
+                    track: "primary".to_string(),
+                },
+                IngressRouteConfig {
+                    id: "legacy-mcp".to_string(),
+                    host: "legacy.cardo.example".to_string(),
+                    path_prefix: "/mcp".to_string(),
+                    exposure: ExposureKind::CloudflarePublic,
+                    auth_mode: "amp_jwt".to_string(),
+                    target_url: "http://127.0.0.1:1".to_string(),
+                    endpoint_id: None,
+                    track: "dual_track".to_string(),
+                },
+            ],
+        };
+
+        let ingress = DefaultIngress::new(test_manifest(), cfg);
+        let summary = ingress.dual_track_summary();
+        assert_eq!(summary.primary_route_count, 3);
+        assert_eq!(summary.dual_track_route_count, 1);
+
+        // Longest prefix match with port stripping
+        let r1 = ingress
+            .resolve_route(Some("MEM.CARDO.EXAMPLE:443"), "/mcp/nmem/ro/stream")
+            .unwrap();
+        assert_eq!(r1.id, "mcp-nmem");
+
+        // Segment boundary guard: /mcp2 must fall back to root (/), NOT /mcp
+        let r2 = ingress
+            .resolve_route(Some("mem.cardo.example"), "/mcp2")
+            .unwrap();
+        assert_eq!(r2.id, "root");
+
+        // Dual-track host resolves cleanly
+        let r3 = ingress
+            .resolve_route(Some("legacy.cardo.example"), "/mcp/ov")
+            .unwrap();
+        assert_eq!(r3.id, "legacy-mcp");
+        assert_eq!(r3.track, "dual_track");
+
+        // Live health reconciliation marks listening loopback healthy and dead port unhealthy
+        let reconciled = ingress.reconcile_status().await.unwrap();
+        let root_view = reconciled.iter().find(|r| r.id == "root").unwrap();
+        assert_eq!(root_view.health, HealthStatus::Healthy);
+        let dead_view = reconciled.iter().find(|r| r.id == "mcp").unwrap();
+        assert_eq!(dead_view.health, HealthStatus::Unhealthy);
+
+        let _ = srv.await;
+    }
+}
