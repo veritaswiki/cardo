@@ -9,202 +9,152 @@ import type {
 } from "../types/cardo.ts";
 
 export function formatBytes(bytes: number | null | undefined): string {
-  if (bytes === null || bytes === undefined || !Number.isFinite(bytes)) {
-    return "—";
-  }
+  if (bytes == null || !Number.isFinite(bytes)) return "—";
   if (bytes < 1024) return `${Math.round(bytes)} B`;
   const kib = bytes / 1024;
-  if (kib < 1024) return `${kib >= 100 ? kib.toFixed(0) : kib.toFixed(1)} KiB`;
+  if (kib < 1024) return `${kib.toFixed(kib >= 100 ? 0 : 1)} KiB`;
   const mib = kib / 1024;
-  if (mib < 1024) return `${mib >= 100 ? mib.toFixed(0) : mib.toFixed(1)} MiB`;
-  const gib = mib / 1024;
-  return `${gib.toFixed(2)} GiB`;
+  if (mib < 1024) return `${mib.toFixed(mib >= 100 ? 0 : 1)} MiB`;
+  return `${(mib / 1024).toFixed(2)} GiB`;
 }
 
 export function formatLatencyMs(ms: number | null | undefined): string {
-  if (ms === null || ms === undefined || !Number.isFinite(ms)) return "—";
+  if (ms == null || !Number.isFinite(ms)) return "—";
   if (ms < 10) return `${ms.toFixed(1)} ms`;
   if (ms < 1000) return `${Math.round(ms)} ms`;
   return `${(ms / 1000).toFixed(2)} s`;
 }
 
 export function formatPct(val: number | null | undefined): string {
-  if (val === null || val === undefined || !Number.isFinite(val)) return "—";
-  return `${val.toFixed(1)}%`;
+  return val == null || !Number.isFinite(val) ? "—" : `${val.toFixed(1)}%`;
 }
 
 export function formatUptime(secs: number | null | undefined): string {
-  if (secs === null || secs === undefined || !Number.isFinite(secs)) return "—";
+  if (secs == null || !Number.isFinite(secs)) return "—";
   const s = Math.max(0, Math.floor(secs));
-  const days = Math.floor(s / 86400);
-  const hours = Math.floor((s % 86400) / 3600);
-  const mins = Math.floor((s % 3600) / 60);
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h ${mins}m`;
-  return `${mins}m`;
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
 
 export function formatContextWindow(tokens: number): string {
   if (!Number.isFinite(tokens) || tokens <= 0) return "—";
   if (tokens >= 1_000_000) {
     const m = tokens / 1_000_000;
-    return `${Number.isInteger(m) ? m.toFixed(0) : m.toFixed(1)}M`;
+    return `${m.toFixed(Number.isInteger(m) ? 0 : 1)}M`;
   }
   if (tokens >= 1_000) {
     const k = tokens / 1_000;
-    return `${Number.isInteger(k) ? k.toFixed(0) : k.toFixed(1)}k`;
+    return `${k.toFixed(Number.isInteger(k) ? 0 : 1)}k`;
   }
   return String(tokens);
 }
 
 export function formatShortSha(sha: string | null | undefined): string {
-  if (!sha) return "—";
-  return sha.slice(0, 10);
+  return sha ? sha.slice(0, 10) : "—";
 }
+
+const pad2 = (n: number) => String(n).padStart(2, "0");
 
 export function formatTimestampShort(iso: string): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  const hh = String(date.getHours()).padStart(2, "0");
-  const mm = String(date.getMinutes()).padStart(2, "0");
-  const ss = String(date.getSeconds()).padStart(2, "0");
-  const ms = String(date.getMilliseconds()).padStart(3, "0");
-  return `${hh}:${mm}:${ss}.${ms}`;
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}.${String(d.getMilliseconds()).padStart(3, "0")}`;
 }
 
-export function formatRelativeTime(
-  iso: string,
-  nowMs: number = Date.now(),
-): string {
-  const date = new Date(iso);
-  if (Number.isNaN(date.getTime())) return iso;
-  const diffSec = Math.round((nowMs - date.getTime()) / 1000);
-  if (diffSec < 0) return "just now";
-  if (diffSec < 60) return `${diffSec}s ago`;
-  const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}m ago`;
-  const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr}h ago`;
-  return `${Math.floor(diffHr / 24)}d ago`;
+export function formatRelativeTime(iso: string, nowMs = Date.now()): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const sec = Math.round((nowMs - d.getTime()) / 1000);
+  if (sec < 0) return "just now";
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  return hr < 24 ? `${hr}h ago` : `${Math.floor(hr / 24)}d ago`;
 }
 
-export function accessBadgeLabel(badge: PortalAccessBadge): string {
-  switch (badge) {
-    case "local_loopback":
-      return "Local";
-    case "tailnet_direct":
-      return "Tailnet";
-    case "cloudflare_public":
-      return "Cloudflare";
-    case "offline":
-      return "Offline";
-  }
-}
+const ACCESS_LABELS: Record<PortalAccessBadge, string> = {
+  local_loopback: "Local",
+  tailnet_direct: "Tailnet",
+  cloudflare_public: "Cloudflare",
+  offline: "Offline",
+};
+export const accessBadgeLabel = (b: PortalAccessBadge): string => ACCESS_LABELS[b];
 
-export function exposureLabel(exposure: ExposureKind): string {
-  switch (exposure) {
-    case "cloudflare_public":
-      return "Cloudflare";
-    case "tailscale_funnel":
-      return "TS Funnel";
-    case "tailnet_only":
-      return "Tailnet";
-    case "loopback":
-      return "Loopback";
-    case "lan":
-      return "LAN";
-  }
-}
+const EXPOSURE_LABELS: Record<ExposureKind, string> = {
+  cloudflare_public: "Cloudflare",
+  tailscale_funnel: "TS Funnel",
+  tailnet_only: "Tailnet",
+  loopback: "Loopback",
+  lan: "LAN",
+};
+export const exposureLabel = (e: ExposureKind): string => EXPOSURE_LABELS[e];
 
-export function streamKindLabel(kind: StreamKind): string {
-  switch (kind) {
-    case "gateway_pulse":
-      return "pulse";
-    case "probe_log":
-      return "probe";
-    case "systemd_log":
-      return "systemd";
-    case "file_log":
-      return "file";
-    case "audit_event":
-      return "audit";
-  }
-}
+const STREAM_KIND_LABELS: Record<StreamKind, string> = {
+  gateway_pulse: "pulse",
+  probe_log: "probe",
+  systemd_log: "systemd",
+  file_log: "file",
+  audit_event: "audit",
+};
+export const streamKindLabel = (k: StreamKind): string => STREAM_KIND_LABELS[k];
 
-export function slotLabel(slot: SlotKind): string {
-  switch (slot) {
-    case "identity":
-      return "Identity";
-    case "vault_ref":
-      return "VaultRef";
-    case "ingress":
-      return "Ingress";
-    case "mesh":
-      return "Mesh";
-    case "ai_pipe":
-      return "AiPipe";
-    case "portal":
-      return "Portal";
-    case "ledger":
-      return "Ledger";
-    case "control_mcp":
-      return "ControlMcp";
-  }
-}
+const SLOT_LABELS: Record<SlotKind, string> = {
+  identity: "Identity",
+  vault_ref: "VaultRef",
+  ingress: "Ingress",
+  mesh: "Mesh",
+  ai_pipe: "AiPipe",
+  portal: "Portal",
+  ledger: "Ledger",
+  control_mcp: "ControlMcp",
+};
+export const slotLabel = (s: SlotKind): string => SLOT_LABELS[s];
 
-export function severityTone(severity: Severity): "ok" | "warn" | "crit" | "muted" {
-  switch (severity) {
-    case "ok":
-      return "ok";
-    case "warn":
-      return "warn";
-    case "critical":
-      return "crit";
-    case "unknown":
-      return "muted";
-  }
-}
+const SEVERITY_TONES: Record<Severity, "ok" | "warn" | "crit" | "muted"> = {
+  ok: "ok",
+  warn: "warn",
+  critical: "crit",
+  unknown: "muted",
+};
+export const severityTone = (s: Severity): "ok" | "warn" | "crit" | "muted" =>
+  SEVERITY_TONES[s];
 
-export function healthTone(health: HealthStatus): "ok" | "warn" | "crit" | "muted" {
-  switch (health) {
-    case "healthy":
-      return "ok";
-    case "degraded":
-      return "warn";
-    case "unhealthy":
-      return "crit";
-    case "unknown":
-      return "muted";
-  }
-}
+const HEALTH_TONES: Record<HealthStatus, "ok" | "warn" | "crit" | "muted"> = {
+  healthy: "ok",
+  degraded: "warn",
+  unhealthy: "crit",
+  unknown: "muted",
+};
+export const healthTone = (h: HealthStatus): "ok" | "warn" | "crit" | "muted" =>
+  HEALTH_TONES[h];
 
-export function errorClassTone(
-  errClass: ErrorClass,
-): "ok" | "warn" | "crit" | "accent" | "muted" {
-  switch (errClass) {
-    case "none":
-      return "muted";
-    case "policy_blocked":
-    case "auth_denied":
-    case "config_invalid":
-    case "internal":
-      return "crit";
-    case "bad_header":
-    case "upstream_timeout":
-    case "upstream_error":
-    case "rate_limited":
-    case "budget_exceeded":
-      return "warn";
-    case "truncated":
-      return "accent";
-  }
-}
+const ERROR_CLASS_TONES: Record<
+  ErrorClass,
+  "ok" | "warn" | "crit" | "accent" | "muted"
+> = {
+  none: "muted",
+  policy_blocked: "crit",
+  auth_denied: "crit",
+  config_invalid: "crit",
+  internal: "crit",
+  bad_header: "warn",
+  upstream_timeout: "warn",
+  upstream_error: "warn",
+  rate_limited: "warn",
+  budget_exceeded: "warn",
+  truncated: "accent",
+};
+export const errorClassTone = (
+  c: ErrorClass,
+): "ok" | "warn" | "crit" | "accent" | "muted" => ERROR_CLASS_TONES[c];
 
 export function formatDiffValue(val: unknown): string {
   if (val === null) return "null";
   if (val === undefined) return "undefined";
-  if (typeof val === "string") return val;
-  if (typeof val === "number" || typeof val === "boolean") return String(val);
+  if (typeof val !== "object") return String(val);
   try {
     return JSON.stringify(val);
   } catch {

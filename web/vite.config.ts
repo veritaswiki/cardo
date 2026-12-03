@@ -1,8 +1,13 @@
 import { defineConfig } from "vite";
-import react from "@vitejs/plugin-react";
 
 export default defineConfig({
-  plugins: [react()],
+  esbuild: {
+    jsx: "transform",
+    jsxFactory: "_h",
+    jsxFragment: "_F",
+    jsxInject: 'import { h as _h, Fragment as _F } from "preact";',
+    legalComments: "none",
+  },
   server: {
     host: "127.0.0.1",
     port: 5173,
@@ -16,5 +21,8 @@ export default defineConfig({
     emptyOutDir: true,
     sourcemap: false,
     target: "es2022",
+    minify: "esbuild",
+    cssMinify: true,
+    modulePreload: { polyfill: false },
   },
 });

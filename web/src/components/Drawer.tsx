@@ -1,20 +1,18 @@
-import {
-  useEffect,
-  useId,
-  useRef,
-  type ReactNode,
-} from "react";
+import type { ComponentChildren } from "preact";
+import { useEffect, useId, useRef } from "preact/hooks";
 import { CloseIcon } from "./Icons.tsx";
 
 export interface DrawerProps {
   title: string;
-  subtitle?: ReactNode;
-  titlePrefix?: ReactNode;
-  titleSuffix?: ReactNode;
+  subtitle?: ComponentChildren;
+  titlePrefix?: ComponentChildren;
+  titleSuffix?: ComponentChildren;
   width?: "default" | "wide";
   closeLabel?: string;
+  entity?: string;
+  entityId?: string;
   onClose: () => void;
-  children: ReactNode;
+  children: ComponentChildren;
 }
 
 const FOCUSABLE_SELECTOR =
@@ -27,23 +25,24 @@ export function Drawer({
   titleSuffix,
   width = "default",
   closeLabel,
+  entity,
+  entityId,
   onClose,
   children,
 }: DrawerProps) {
   const titleId = useId();
   const panelRef = useRef<HTMLElement | null>(null);
-  const scrimPointerDownRef = useRef<boolean>(false);
+  const scrimDownRef = useRef<boolean>(false);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
   useEffect(() => {
-    const previouslyFocused =
+    const prevFocus =
       document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
-
     panelRef.current?.focus({ preventScroll: true });
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -53,7 +52,6 @@ export function Drawer({
         onCloseRef.current();
         return;
       }
-
       if (e.key !== "Tab" || !panelRef.current) return;
       const focusables = Array.from(
         panelRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
@@ -63,19 +61,16 @@ export function Drawer({
         panelRef.current.focus({ preventScroll: true });
         return;
       }
-
       const first = focusables[0];
       const last = focusables[focusables.length - 1];
       const active = document.activeElement;
-      const insidePanel =
-        active instanceof Node && panelRef.current.contains(active);
-
+      const inside = active instanceof Node && panelRef.current.contains(active);
       if (e.shiftKey) {
-        if (!insidePanel || active === first || active === panelRef.current) {
+        if (!inside || active === first || active === panelRef.current) {
           e.preventDefault();
           last?.focus();
         }
-      } else if (!insidePanel || active === last) {
+      } else if (!inside || active === last) {
         e.preventDefault();
         first?.focus();
       }
@@ -85,58 +80,57 @@ export function Drawer({
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       document.body.style.overflow = prevOverflow;
-      if (previouslyFocused && previouslyFocused.isConnected) {
-        previouslyFocused.focus({ preventScroll: true });
+      if (prevFocus && prevFocus.isConnected) {
+        prevFocus.focus({ preventScroll: true });
       }
     };
   }, []);
 
-  const hasDecoratedTitle = Boolean(titlePrefix || titleSuffix);
-  const panelClass =
-    width === "wide" ? "drawer-panel drawer-panel-wide" : "drawer-panel";
+  const hasDecorated = Boolean(titlePrefix || titleSuffix);
+  const heading = (
+    <h3 id={titleId} class="drawer-title">
+      {title}
+    </h3>
+  );
 
   return (
     <div
-      className="drawer-scrim"
+      class="drawer-scrim"
       role="presentation"
       onPointerDown={(e) => {
-        scrimPointerDownRef.current = e.target === e.currentTarget;
+        scrimDownRef.current = e.target === e.currentTarget;
       }}
       onClick={(e) => {
-        if (scrimPointerDownRef.current && e.target === e.currentTarget) {
-          onClose();
-        }
-        scrimPointerDownRef.current = false;
+        if (scrimDownRef.current && e.target === e.currentTarget) onClose();
+        scrimDownRef.current = false;
       }}
     >
       <aside
         ref={panelRef}
-        className={panelClass}
+        class={width === "wide" ? "drawer-panel drawer-panel-wide" : "drawer-panel"}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
+        data-cardo-entity={entity}
+        data-cardo-id={entityId}
         tabIndex={-1}
       >
-        <div className="drawer-head">
-          <div className="cell-stack">
-            {hasDecoratedTitle ? (
-              <div className="cell-inline">
+        <div class="drawer-head">
+          <div class="cell-stack">
+            {hasDecorated ? (
+              <div class="cell-inline">
                 {titlePrefix}
-                <h3 id={titleId} className="drawer-title">
-                  {title}
-                </h3>
+                {heading}
                 {titleSuffix}
               </div>
             ) : (
-              <h3 id={titleId} className="drawer-title">
-                {title}
-              </h3>
+              heading
             )}
-            {subtitle ? <span className="drawer-subtitle">{subtitle}</span> : null}
+            {subtitle ? <span class="drawer-subtitle">{subtitle}</span> : null}
           </div>
           <button
             type="button"
-            className="icon-btn"
+            class="icon-btn"
             onClick={onClose}
             aria-label={closeLabel ?? `Close ${title}`}
           >
@@ -144,7 +138,7 @@ export function Drawer({
           </button>
         </div>
 
-        <div className="drawer-body">{children}</div>
+        <div class="drawer-body">{children}</div>
       </aside>
     </div>
   );

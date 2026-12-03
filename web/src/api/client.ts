@@ -216,6 +216,14 @@ async function requestEnvelope<T>(
   return unwrapEnvelope<T>(parsed, res.status);
 }
 
+export const CACHE_KEYS = {
+  hub: "cardo:hub",
+  network: "cardo:network",
+  aiConnect: "cardo:ai-connect",
+  logsPrefix: "cardo:logs:",
+  logsDefault: "cardo:logs:all|0|",
+} as const;
+
 export function fetchHealthz(
   signal?: AbortSignal,
   fetchFn?: FetchLike,

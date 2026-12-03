@@ -4,8 +4,9 @@
  * 或上游模型变更触发 404 雪崩；同时提供 30 秒脱敏接入片段与可 Dry-Run / 回滚的 Cardo MCP 控制面。
  */
 
-import { useState } from "react";
+import { useState } from "preact/hooks";
 import {
+  CACHE_KEYS,
   CardoApiError,
   fetchAiConnect,
   postControlApply,
@@ -25,6 +26,8 @@ import {
   EmptyState,
   InlineBanner,
   InlineErrorBanner,
+  MicroBar,
+  SectionHeader,
   StatusDot,
 } from "../components/Primitives.tsx";
 import {
@@ -36,12 +39,13 @@ import {
   healthTone,
 } from "../lib/format.ts";
 import { useCopyFeedback } from "../lib/useCopyFeedback.ts";
-import { useResource } from "../lib/useResource.ts";
+import { invalidateResourceCache, useResource } from "../lib/useResource.ts";
 import type {
   AiConnectSnapshot,
   ApplyReceipt,
   PlanReceipt,
   RollbackReceipt,
+  Severity,
 } from "../types/cardo.ts";
 
 export interface AiConnectViewProps {
@@ -55,29 +59,43 @@ server:
   port: 18080
 `;
 
+const MCP_COLS = [
+  "Profile & Path",
+  "Upstream / Auth",
+  "Tool Pruning",
+  "Guardrails",
+  "Stripped & Injected Headers",
+];
+const MODEL_COLS = [
+  "Logical Alias",
+  "Upstream Target",
+  "Context / Max Out",
+  "Effort Policy",
+  "Rate & Budget",
+  "Phase Note",
+];
+const PLAN_COLS = ["Plan", "Status", "Diff", "SHA / Time"];
+
 function isApplyReceipt(value: unknown): value is ApplyReceipt {
   if (typeof value !== "object" || value === null) return false;
-  const candidate = value as Record<string, unknown>;
+  const c = value as Record<string, unknown>;
   return (
-    typeof candidate.plan_id === "string" &&
-    typeof candidate.applied_at === "string" &&
-    typeof candidate.old_sha256 === "string" &&
-    typeof candidate.new_sha256 === "string" &&
-    typeof candidate.rolled_back_on_error === "boolean"
+    typeof c.plan_id === "string" &&
+    typeof c.applied_at === "string" &&
+    typeof c.old_sha256 === "string" &&
+    typeof c.new_sha256 === "string" &&
+    typeof c.rolled_back_on_error === "boolean"
   );
 }
 
 function planStatusTone(status: string): "ok" | "accent" | "warn" | "muted" {
-  switch (status) {
-    case "applied":
-      return "ok";
-    case "pending":
-      return "accent";
-    case "expired":
-      return "warn";
-    default:
-      return "muted";
-  }
+  if (status === "applied") return "ok";
+  if (status === "pending") return "accent";
+  return status === "expired" ? "warn" : "muted";
+}
+
+function planSeverity(status: string): Severity {
+  return status === "applied" ? "ok" : status === "expired" ? "warn" : "unknown";
 }
 
 function PlanDiffDrawer({
@@ -120,13 +138,14 @@ function PlanDiffDrawer({
     try {
       const res = await postControlApply(planReceipt.plan_id);
       setApplyReceipt(res.data);
+      invalidateResourceCache();
       onApplied(res.data);
     } catch (err) {
       if (err instanceof CardoApiError && isApplyReceipt(err.data)) {
-        const receipt = err.data;
-        setApplyReceipt(receipt);
+        setApplyReceipt(err.data);
         setDrawerError(err.message);
-        onApplied(receipt);
+        invalidateResourceCache();
+        onApplied(err.data);
       } else {
         setDrawerError(err instanceof Error ? err.message : "Apply plan failed");
       }
@@ -135,11 +154,28 @@ function PlanDiffDrawer({
     }
   }
 
-  const totalDiffItems = planReceipt
-    ? planReceipt.diff.added.length +
-      planReceipt.diff.removed.length +
-      planReceipt.diff.changed.length
-    : 0;
+  const diffRows = planReceipt
+    ? [
+        ...planReceipt.diff.added.map((e, i) => ({
+          k: `a-${i}`,
+          cls: "diff-add",
+          sign: "+",
+          text: `${e.path} = ${formatDiffValue(e.value)}`,
+        })),
+        ...planReceipt.diff.changed.map((c, i) => ({
+          k: `c-${i}`,
+          cls: "diff-chg",
+          sign: "~",
+          text: `${c.path}: ${formatDiffValue(c.before)} → ${formatDiffValue(c.after)}`,
+        })),
+        ...planReceipt.diff.removed.map((e, i) => ({
+          k: `r-${i}`,
+          cls: "diff-rem",
+          sign: "-",
+          text: `${e.path} = ${formatDiffValue(e.value)}`,
+        })),
+      ]
+    : [];
 
   return (
     <Drawer
@@ -147,6 +183,8 @@ function PlanDiffDrawer({
       subtitle="POST /api/control/plan → review diff → POST /api/control/apply"
       width="wide"
       closeLabel="Close plan drawer"
+      entity="plan"
+      entityId={planReceipt?.plan_id}
       onClose={onClose}
     >
       {drawerError ? <InlineErrorBanner message={drawerError} /> : null}
@@ -156,7 +194,7 @@ function PlanDiffDrawer({
           tone={applyReceipt.rolled_back_on_error ? "warn" : "ok"}
           role="status"
         >
-          <span className="mono num">
+          <span class="mono num">
             {applyReceipt.rolled_back_on_error
               ? `Self-check failed; auto-rolled back ${applyReceipt.plan_id} (${formatShortSha(applyReceipt.old_sha256)})`
               : `Applied ${applyReceipt.plan_id} (${formatShortSha(applyReceipt.old_sha256)} → ${formatShortSha(applyReceipt.new_sha256)})`}
@@ -164,22 +202,22 @@ function PlanDiffDrawer({
         </InlineBanner>
       ) : null}
 
-      <section className="section-block">
-        <label htmlFor="cardo-plan-yaml" className="section-eyebrow">
+      <section class="section-block">
+        <label htmlFor="cardo-plan-yaml" class="section-eyebrow">
           Proposed YAML (zero plaintext secrets; use env: / file: references)
         </label>
         <textarea
           id="cardo-plan-yaml"
-          className="yaml-textarea"
+          class="yaml-textarea"
           value={yamlText}
-          onChange={(e) => setYamlText(e.target.value)}
+          onInput={(e) => setYamlText(e.currentTarget.value)}
           placeholder={SAMPLE_PLAN_PLACEHOLDER}
-          spellCheck={false}
+          spellcheck={false}
         />
-        <div className="section-actions">
+        <div class="section-actions">
           <button
             type="button"
-            className="btn btn-primary"
+            class="btn btn-primary"
             onClick={() => void handlePlan()}
             disabled={planning || applying}
           >
@@ -189,7 +227,7 @@ function PlanDiffDrawer({
           {planReceipt ? (
             <button
               type="button"
-              className="btn mono num"
+              class="btn mono num"
               onClick={() => void handleApply()}
               disabled={!planReceipt.diff.valid || applying || Boolean(applyReceipt)}
             >
@@ -200,25 +238,27 @@ function PlanDiffDrawer({
       </section>
 
       {planReceipt ? (
-        <section className="section-block">
-          <header className="section-header">
-            <div className="section-title-group">
-              <h4 className="section-eyebrow">Dry-Run Diff</h4>
+        <section class="section-block">
+          <SectionHeader
+            title="Dry-Run Diff"
+            badge={
               <Badge tone={planReceipt.diff.valid ? "ok" : "crit"}>
                 {planReceipt.diff.valid ? "Valid" : "Blocked"}
               </Badge>
-            </div>
-            <span className="cell-sub mono num">
-              {formatShortSha(planReceipt.diff.old_sha256)} →{" "}
-              {formatShortSha(planReceipt.proposed_sha256)}
-            </span>
-          </header>
+            }
+            actions={
+              <span class="cell-sub mono num">
+                {formatShortSha(planReceipt.diff.old_sha256)} →{" "}
+                {formatShortSha(planReceipt.proposed_sha256)}
+              </span>
+            }
+          />
 
           {planReceipt.diff.errors.length > 0 ? (
             <InlineBanner tone="crit" role="alert">
-              <div className="cell-stack">
+              <div class="cell-stack">
                 {planReceipt.diff.errors.map((e, idx) => (
-                  <span key={idx} className="mono">
+                  <span key={idx} class="mono">
                     {e}
                   </span>
                 ))}
@@ -228,9 +268,9 @@ function PlanDiffDrawer({
 
           {planReceipt.diff.warnings.length > 0 ? (
             <InlineBanner tone="warn" role="status">
-              <div className="cell-stack">
+              <div class="cell-stack">
                 {planReceipt.diff.warnings.map((w, idx) => (
-                  <span key={idx} className="mono">
+                  <span key={idx} class="mono">
                     Warning: {w}
                   </span>
                 ))}
@@ -238,33 +278,14 @@ function PlanDiffDrawer({
             </InlineBanner>
           ) : null}
 
-          {totalDiffItems === 0 ? (
+          {diffRows.length === 0 ? (
             <EmptyState text="No structural diff between active configuration and proposed YAML." />
           ) : (
-            <div className="diff-list">
-              {planReceipt.diff.added.map((entry, idx) => (
-                <div key={`add-${idx}`} className="diff-row diff-add">
-                  <span>+</span>
-                  <span>
-                    {entry.path} = {formatDiffValue(entry.value)}
-                  </span>
-                </div>
-              ))}
-              {planReceipt.diff.changed.map((chg, idx) => (
-                <div key={`chg-${idx}`} className="diff-row diff-chg">
-                  <span>~</span>
-                  <span>
-                    {chg.path}: {formatDiffValue(chg.before)} →{" "}
-                    {formatDiffValue(chg.after)}
-                  </span>
-                </div>
-              ))}
-              {planReceipt.diff.removed.map((entry, idx) => (
-                <div key={`rem-${idx}`} className="diff-row diff-rem">
-                  <span>-</span>
-                  <span>
-                    {entry.path} = {formatDiffValue(entry.value)}
-                  </span>
+            <div class="diff-list">
+              {diffRows.map((row) => (
+                <div key={row.k} class={`diff-row ${row.cls}`}>
+                  <span class="diff-sign">{row.sign}</span>
+                  <span>{row.text}</span>
                 </div>
               ))}
             </div>
@@ -296,6 +317,7 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
   } = useResource<AiConnectSnapshot>(
     (signal) => fetchAiConnect(signal).then((res) => res.data),
     {
+      cacheKey: CACHE_KEYS.aiConnect,
       refreshSeq,
       errorFallback: "Failed to load AI Connect snapshot",
     },
@@ -312,6 +334,7 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
         tone: "ok",
         text: `Rolled back to ${formatShortSha(receipt.restored_sha256)} (${receipt.restored_from})`,
       });
+      invalidateResourceCache();
       reload();
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Rollback failed");
@@ -321,14 +344,20 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
   }
 
   if (error && !snapshot) {
-    return <InlineErrorBanner message={error} onRetry={reload} />;
+    return (
+      <div class="view-stack" data-cardo-view="ai-connect">
+        <InlineErrorBanner message={error} onRetry={reload} />
+      </div>
+    );
   }
 
   if (!snapshot) {
     return (
-      <EmptyState
-        text={loading ? "Loading AI Connect policies..." : "No AI Connect snapshot available."}
-      />
+      <div class="view-stack" data-cardo-view="ai-connect">
+        <EmptyState
+          text={loading ? "Loading AI Connect policies..." : "No AI Connect snapshot available."}
+        />
+      </div>
     );
   }
 
@@ -338,83 +367,78 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
     null;
 
   return (
-    <div className="view-stack">
+    <div class="view-stack" data-cardo-view="ai-connect">
       {error ? <InlineErrorBanner message={error} onRetry={reload} /> : null}
-
       {actionError ? (
         <InlineBanner tone="crit" onDismiss={() => setActionError(null)}>
           <span>{actionError}</span>
         </InlineBanner>
       ) : null}
-
       {copyError ? (
         <InlineBanner tone="crit" onDismiss={clearCopyError}>
           <span>{copyError}</span>
         </InlineBanner>
       ) : null}
-
       {controlNotice ? (
         <InlineBanner
           tone={controlNotice.tone}
           onDismiss={() => setControlNotice(null)}
         >
-          <span className="mono">{controlNotice.text}</span>
+          <span class="mono">{controlNotice.text}</span>
         </InlineBanner>
       ) : null}
 
-      {/* 1. Virtual MCP Policy Table */}
-      <section className="section-block">
-        <header className="section-header">
-          <div className="section-title-group">
-            <h2 className="section-eyebrow">Virtual MCP Policy Gate</h2>
-            <span className="section-count">{snapshot.mcp_profiles.length}</span>
-          </div>
-        </header>
+      <section class="section-block">
+        <SectionHeader
+          title="Virtual MCP Policy Gate"
+          count={snapshot.mcp_profiles.length}
+        />
 
         {snapshot.mcp_profiles.length === 0 ? (
           <EmptyState text="No virtual MCP profiles configured." />
         ) : (
-          <div className="table-surface">
-            <table className="data-table">
+          <div class="table-surface">
+            <table class="data-table">
               <thead>
                 <tr>
-                  <th>Profile &amp; Path</th>
-                  <th>Upstream / Auth</th>
-                  <th>Tool Pruning</th>
-                  <th>Guardrails</th>
-                  <th>Stripped &amp; Injected Headers</th>
+                  {MCP_COLS.map((c) => (
+                    <th key={c}>{c}</th>
+                  ))}
                 </tr>
               </thead>
               <tbody>
                 {snapshot.mcp_profiles.map((prof) => {
-                  const upstreamCount = prof.upstream_tool_count;
+                  const up = prof.upstream_tool_count;
                   const reductionPct =
-                    upstreamCount !== null && upstreamCount > prof.exposed_tool_count
-                      ? Math.round(
-                          ((upstreamCount - prof.exposed_tool_count) /
-                            upstreamCount) *
-                            100,
-                        )
+                    up !== null && up > prof.exposed_tool_count
+                      ? Math.round(((up - prof.exposed_tool_count) / up) * 100)
                       : null;
+                  const exposedRatio =
+                    up !== null && up > 0 ? prof.exposed_tool_count / up : null;
                   const injectedKeys = Object.keys(prof.inject_headers);
 
                   return (
-                    <tr key={prof.id}>
+                    <tr
+                      key={prof.id}
+                      data-cardo-entity="profile"
+                      data-cardo-id={prof.id}
+                      data-cardo-health={prof.health}
+                    >
                       <td>
-                        <div className="cell-stack">
-                          <div className="cell-inline">
+                        <div class="cell-stack">
+                          <span class="entity-head">
                             <StatusDot
                               tone={healthTone(prof.health)}
                               label={`Health: ${prof.health}`}
                             />
-                            <span className="cell-primary">{prof.id}</span>
-                          </div>
-                          <span className="cell-sub mono">{prof.path}</span>
+                            <span class="cell-primary nowrap">{prof.id}</span>
+                          </span>
+                          <span class="cell-sub mono">{prof.path}</span>
                         </div>
                       </td>
                       <td>
-                        <div className="cell-stack">
-                          <span className="mono">{prof.upstream_id}</span>
+                        <div class="cell-stack">
+                          <span class="mono">{prof.upstream_id}</span>
                           <div>
                             <Badge tone="muted" mono>
                               {prof.auth_scheme}
@@ -423,11 +447,10 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                         </div>
                       </td>
                       <td>
-                        <div className="cell-stack">
-                          <div className="cell-inline mono num">
-                            <span className="cell-primary">
-                              {upstreamCount !== null ? upstreamCount : "—"} →{" "}
-                              {prof.exposed_tool_count}
+                        <div class="cell-stack">
+                          <div class="cell-inline mono num">
+                            <span class="cell-primary">
+                              {up !== null ? up : "—"} → {prof.exposed_tool_count}
                             </span>
                             {reductionPct !== null ? (
                               <Badge tone="ok" mono>
@@ -435,13 +458,22 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                               </Badge>
                             ) : null}
                           </div>
-                          <span className="cell-sub mono num">
+                          {exposedRatio !== null ? (
+                            <div class="prune-meter">
+                              <MicroBar
+                                ratio={exposedRatio}
+                                tone="ok"
+                                label={`Exposed tool ratio ${Math.round(exposedRatio * 100)}%`}
+                              />
+                            </div>
+                          ) : null}
+                          <span class="cell-sub mono num">
                             allow {prof.allow_tools.length} · deny {prof.deny_tools.length}
                           </span>
                         </div>
                       </td>
                       <td>
-                        <div className="cell-inline">
+                        <div class="cell-inline">
                           {prof.read_only ? (
                             <Badge tone="ok">
                               <LockIcon size={11} />
@@ -456,20 +488,20 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                         </div>
                       </td>
                       <td>
-                        <div className="tag-list">
-                          {prof.strip_headers.map((hdr) => {
-                            const isKnownBadHeader =
-                              hdr.toLowerCase() === "x-nmem-space-protocol";
-                            return (
-                              <Badge
-                                key={hdr}
-                                tone={isKnownBadHeader ? "warn" : "muted"}
-                                mono
-                              >
-                                strip:{hdr}
-                              </Badge>
-                            );
-                          })}
+                        <div class="tag-list">
+                          {prof.strip_headers.map((hdr) => (
+                            <Badge
+                              key={hdr}
+                              tone={
+                                hdr.toLowerCase() === "x-nmem-space-protocol"
+                                  ? "warn"
+                                  : "muted"
+                              }
+                              mono
+                            >
+                              strip:{hdr}
+                            </Badge>
+                          ))}
                           {injectedKeys.map((k) => (
                             <Badge key={`inj-${k}`} tone="accent" mono>
                               +{k}
@@ -477,7 +509,7 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                           ))}
                           {prof.strip_headers.length === 0 &&
                           injectedKeys.length === 0 ? (
-                            <span className="cell-sub">—</span>
+                            <span class="cell-sub">—</span>
                           ) : null}
                         </div>
                       </td>
@@ -490,86 +522,99 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
         )}
       </section>
 
-      {/* 2. Logical Model Contract Table */}
-      <section className="section-block">
-        <header className="section-header">
-          <div className="section-title-group">
-            <h2 className="section-eyebrow">Logical Model Northbound Contracts</h2>
-            <span className="section-count">{snapshot.model_contracts.length}</span>
-          </div>
-        </header>
+      <section class="section-block">
+        <SectionHeader
+          title="Logical Model Northbound Contracts"
+          count={snapshot.model_contracts.length}
+        />
 
         {snapshot.model_contracts.length === 0 ? (
           <EmptyState text="No logical model aliases declared." />
         ) : (
-          <div className="table-surface">
-            <table className="data-table">
+          <div class="table-surface">
+            <table class="data-table">
               <thead>
                 <tr>
-                  <th>Logical Alias</th>
-                  <th>Upstream Target</th>
-                  <th>Context / Max Out</th>
-                  <th>Effort Policy</th>
-                  <th>Rate &amp; Budget</th>
-                  <th>Phase Note</th>
+                  {MODEL_COLS.map((c) => (
+                    <th key={c}>{c}</th>
+                  ))}
                 </tr>
               </thead>
               <tbody>
                 {snapshot.model_contracts.map((mc) => (
-                  <tr key={mc.alias}>
+                  <tr
+                    key={mc.alias}
+                    data-cardo-entity="model"
+                    data-cardo-id={mc.alias}
+                    data-cardo-health={mc.enabled ? "healthy" : "unknown"}
+                  >
                     <td>
-                      <div className="cell-inline">
-                        <StatusDot
-                          tone={mc.enabled ? "ok" : "muted"}
-                          label={mc.enabled ? "Contract enabled" : "Contract disabled"}
-                        />
-                        <span className="mono cell-primary">{mc.alias}</span>
-                        {!mc.enabled ? <Badge tone="muted">Disabled</Badge> : null}
+                      <div class="cell-stack">
+                        <span class="entity-head">
+                          <StatusDot
+                            tone={mc.enabled ? "ok" : "muted"}
+                            label={mc.enabled ? "Contract enabled" : "Contract disabled"}
+                          />
+                          <span class="mono cell-primary nowrap">{mc.alias}</span>
+                        </span>
+                        {!mc.enabled ? (
+                          <div>
+                            <Badge tone="muted">Disabled</Badge>
+                          </div>
+                        ) : null}
                       </div>
                     </td>
-                    <td className="mono">
+                    <td class="mono">
                       <span>{mc.upstream_id}</span>
-                      <span className="flow-arrow" aria-hidden="true">
+                      <span class="flow-arrow" aria-hidden="true">
                         →
                       </span>
-                      <span className="cell-primary">{mc.upstream_model}</span>
+                      <span class="cell-primary">{mc.upstream_model}</span>
                     </td>
-                    <td className="mono num">
-                      <span className="cell-primary">
+                    <td class="mono num">
+                      <span class="cell-primary">
                         {formatContextWindow(mc.context_window)}
                       </span>
                       {mc.max_output_tokens !== null ? (
-                        <span className="cell-sub">
+                        <span class="cell-sub">
                           {" "}
                           / out {formatContextWindow(mc.max_output_tokens)}
                         </span>
                       ) : null}
                     </td>
                     <td>
-                      <div className="tag-list">
-                        {mc.allowed_efforts.map((eff) => (
-                          <Badge key={`ok-${eff}`} tone="ok" mono>
-                            {eff}
-                          </Badge>
-                        ))}
-                        {mc.denied_efforts.map((eff) => (
-                          <Badge
-                            key={`no-${eff}`}
-                            tone="crit"
-                            mono
-                            className="effort-denied"
-                          >
-                            {eff}
-                          </Badge>
-                        ))}
+                      <div class="effort-stack">
+                        {mc.allowed_efforts.length > 0 ? (
+                          <div class="tag-list">
+                            {mc.allowed_efforts.map((eff) => (
+                              <Badge key={`ok-${eff}`} tone="ok" mono>
+                                {eff}
+                              </Badge>
+                            ))}
+                          </div>
+                        ) : null}
+                        {mc.denied_efforts.length > 0 ? (
+                          <div class="tag-list">
+                            {mc.denied_efforts.map((eff) => (
+                              <Badge
+                                key={`no-${eff}`}
+                                tone="crit"
+                                mono
+                                className="effort-denied"
+                              >
+                                {eff}
+                              </Badge>
+                            ))}
+                          </div>
+                        ) : null}
                       </div>
                     </td>
-                    <td className="mono num">
-                      <div className="cell-inline">
+                    <td class="mono num">
+                      <div class="cell-inline">
                         <span>
                           {mc.rpm_limit !== null ? `${mc.rpm_limit} RPM` : "—"}
                         </span>
-                        <span className="cell-sub">·</span>
+                        <span class="cell-sub">·</span>
                         <span>
                           {mc.daily_budget_usd !== null
                             ? `$${mc.daily_budget_usd.toFixed(2)}/d`
@@ -577,7 +622,7 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                         </span>
                       </div>
                     </td>
-                    <td className="cell-sub">{mc.phase_note || "—"}</td>
+                    <td class="cell-sub">{mc.phase_note || "—"}</td>
                   </tr>
                 ))}
               </tbody>
@@ -586,25 +631,17 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
         )}
       </section>
 
-      {/* 3. 30-Second One-Click Setup & Cardo MCP Control Split Surface */}
-      <section className="section-block">
-        <header className="section-header">
-          <div className="section-title-group">
-            <h2 className="section-eyebrow">
-              30-Second Client Setup &amp; Cardo MCP Control
-            </h2>
-          </div>
-        </header>
+      <section class="section-block">
+        <SectionHeader title="30-Second Client Setup & Cardo MCP Control" />
 
-        <div className="split-surface">
-          {/* Left: Client snippets */}
-          <div className="split-pane">
-            <div className="pane-head">
-              <h3 className="pane-title">Sanitized Client Snippets</h3>
+        <div class="split-surface">
+          <div class="split-pane">
+            <div class="pane-head">
+              <h3 class="pane-title">Sanitized Client Snippets</h3>
               {activeSnippet ? (
                 <button
                   type="button"
-                  className="btn btn-sm"
+                  class="btn btn-sm"
                   onClick={() =>
                     void copy(activeSnippet.snippet, activeSnippet.client)
                   }
@@ -629,7 +666,7 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
             ) : (
               <>
                 <div
-                  className="client-tab-strip"
+                  class="client-tab-strip"
                   role="group"
                   aria-label="Client configuration snippets"
                 >
@@ -640,7 +677,7 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                         key={bundle.client}
                         type="button"
                         aria-pressed={isActive}
-                        className={`client-tab${isActive ? " client-tab-active" : ""}`}
+                        class={`client-tab${isActive ? " client-tab-active" : ""}`}
                         onClick={() => setActiveClient(bundle.client)}
                       >
                         {bundle.label}
@@ -651,19 +688,19 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
 
                 {activeSnippet ? (
                   <>
-                    <div className="cell-inline">
+                    <div class="cell-inline">
                       <Badge tone="accent" mono>
                         {activeSnippet.transport}
                       </Badge>
-                      <span className="cell-sub mono">
+                      <span class="cell-sub mono">
                         {activeSnippet.endpoint_url}
                       </span>
                     </div>
-                    <pre className="code-block">
+                    <pre class="code-block">
                       <code>{activeSnippet.snippet}</code>
                     </pre>
                     {activeSnippet.notes.length > 0 ? (
-                      <ul className="notes-list">
+                      <ul class="notes-list">
                         {activeSnippet.notes.map((note, idx) => (
                           <li key={idx}>{note}</li>
                         ))}
@@ -675,19 +712,18 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
             )}
           </div>
 
-          {/* Right: Cardo MCP Control Plane */}
-          <div className="split-pane">
-            <div className="pane-head">
-              <div className="cell-inline">
-                <h3 className="pane-title">Cardo MCP Control</h3>
+          <div class="split-pane">
+            <div class="pane-head">
+              <div class="cell-inline">
+                <h3 class="pane-title">Cardo MCP Control</h3>
                 <Badge tone="muted" mono>
                   {snapshot.control_mcp_path}
                 </Badge>
               </div>
-              <div className="section-actions">
+              <div class="section-actions">
                 <button
                   type="button"
-                  className="btn btn-sm btn-primary"
+                  class="btn btn-sm btn-primary"
                   onClick={() => setPlanOpen(true)}
                 >
                   <DiffIcon size={13} />
@@ -695,7 +731,7 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                 </button>
                 <button
                   type="button"
-                  className="btn btn-sm btn-danger"
+                  class="btn btn-sm btn-danger"
                   disabled={!snapshot.can_rollback || rollingBack}
                   onClick={() => setConfirmRollback(true)}
                   title={
@@ -713,10 +749,10 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
             {confirmRollback ? (
               <InlineBanner tone="warn" role="alert">
                 <span>Restore the previous 0600 config snapshot and hot-swap?</span>
-                <div className="section-actions">
+                <div class="section-actions">
                   <button
                     type="button"
-                    className="btn btn-sm btn-danger"
+                    class="btn btn-sm btn-danger"
                     disabled={rollingBack}
                     onClick={() => void handleRollback()}
                   >
@@ -724,7 +760,7 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                   </button>
                   <button
                     type="button"
-                    className="btn btn-sm btn-ghost"
+                    class="btn btn-sm btn-ghost"
                     disabled={rollingBack}
                     onClick={() => setConfirmRollback(false)}
                   >
@@ -737,25 +773,29 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
             {snapshot.recent_plans.length === 0 ? (
               <EmptyState text="No recent plan/apply transactions recorded." />
             ) : (
-              <div className="table-surface">
-                <table className="data-table">
+              <div class="table-surface">
+                <table class="data-table">
                   <thead>
                     <tr>
-                      <th>Plan</th>
-                      <th>Status</th>
-                      <th>Diff</th>
-                      <th>SHA / Time</th>
+                      {PLAN_COLS.map((c) => (
+                        <th key={c}>{c}</th>
+                      ))}
                     </tr>
                   </thead>
                   <tbody>
                     {snapshot.recent_plans.map((plan) => (
-                      <tr key={plan.plan_id}>
+                      <tr
+                        key={plan.plan_id}
+                        data-cardo-entity="plan"
+                        data-cardo-id={plan.plan_id}
+                        data-cardo-severity={planSeverity(plan.status)}
+                      >
                         <td>
-                          <div className="cell-stack">
-                            <span className="mono num cell-primary">
+                          <div class="cell-stack">
+                            <span class="mono num cell-primary">
                               {plan.plan_id}
                             </span>
-                            <span className="cell-sub">{plan.summary}</span>
+                            <span class="cell-sub">{plan.summary}</span>
                           </div>
                         </td>
                         <td>
@@ -763,14 +803,14 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                             {plan.status}
                           </Badge>
                         </td>
-                        <td className="mono num">
+                        <td class="mono num">
                           +{plan.added_count} ~{plan.changed_count} -
                           {plan.removed_count}
                         </td>
                         <td>
-                          <div className="cell-stack mono">
+                          <div class="cell-stack mono">
                             <span>{formatShortSha(plan.config_sha256)}</span>
-                            <span className="cell-sub">
+                            <span class="cell-sub">
                               {formatRelativeTime(plan.created_at)}
                             </span>
                           </div>

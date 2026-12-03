@@ -4,8 +4,9 @@
  * 本页提供极简三筛选统一脱敏流与网关脉冲归因标签，并支持一键导出脱敏诊断快照交给任意 Agent 排障。
  */
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
 import {
+  CACHE_KEYS,
   diagnosticSnapshotFilename,
   fetchDiagnostics,
   fetchLogs,
@@ -21,21 +22,18 @@ import {
   SearchIcon,
 } from "../components/Icons.tsx";
 import {
-  Badge,
   EmptyState,
   InlineBanner,
   InlineErrorBanner,
-  StatusDot,
+  Kbd,
+  KvItem,
+  SectionHeader,
 } from "../components/Primitives.tsx";
 import {
-  errorClassTone,
-  formatBytes,
-  formatLatencyMs,
-  formatShortSha,
-  formatTimestampShort,
-  severityTone,
-  streamKindLabel,
-} from "../lib/format.ts";
+  VirtualLogList,
+  filterLogEntriesOptimistic,
+} from "../components/VirtualLogList.tsx";
+import { formatShortSha } from "../lib/format.ts";
 import { useCopyFeedback } from "../lib/useCopyFeedback.ts";
 import { useResource } from "../lib/useResource.ts";
 import type {
@@ -47,6 +45,8 @@ import type {
 
 export interface LogsViewProps {
   refreshSeq: number;
+  autoExport?: boolean;
+  onAutoExportConsumed?: () => void;
 }
 
 const STREAM_KIND_OPTIONS: Array<{ value: StreamKind; label: string }> = [
@@ -56,13 +56,6 @@ const STREAM_KIND_OPTIONS: Array<{ value: StreamKind; label: string }> = [
   { value: "file_log", label: "File Log" },
   { value: "audit_event", label: "Audit Event" },
 ];
-
-function statusTone(status: number): "ok" | "warn" | "crit" | "muted" {
-  if (status >= 500) return "crit";
-  if (status >= 400) return "warn";
-  if (status >= 200 && status < 300) return "ok";
-  return "muted";
-}
 
 function DiagnosticDrawer({
   bundle,
@@ -92,10 +85,12 @@ function DiagnosticDrawer({
 
   return (
     <Drawer
-      title="脱敏诊断快照（Redacted Diagnostic Pack）"
+      title="Redacted Diagnostic Pack"
       subtitle={filename}
       width="wide"
       closeLabel="Close diagnostic export"
+      entity="diagnostics"
+      entityId={bundle.config_sha256}
       onClose={onClose}
     >
       {copyError ? (
@@ -104,55 +99,49 @@ function DiagnosticDrawer({
         </InlineBanner>
       ) : null}
 
-      <div className="kv-grid">
-        <div className="kv-cell">
-          <span className="kv-label">Cardo Version</span>
-          <span className="kv-value">v{bundle.cardo_version}</span>
-        </div>
-        <div className="kv-cell">
-          <span className="kv-label">Overall / Config SHA</span>
-          <span className="kv-value">
-            {bundle.overall} · {formatShortSha(bundle.config_sha256)}
-          </span>
-        </div>
-        <div className="kv-cell">
-          <span className="kv-label">Active Streams / Dropped</span>
-          <span className="kv-value">
-            {bundle.active_streams} / {bundle.dropped_events}
-          </span>
-        </div>
-        <div className="kv-cell">
-          <span className="kv-label">Payload Coverage</span>
-          <span className="kv-value">
-            {bundle.nodes.length} nodes · {bundle.recent_errors.length} errs ·{" "}
-            {bundle.recent_pulses.length} pulses
-          </span>
-        </div>
-      </div>
+      <dl class="kv-grid">
+        <KvItem label="Cardo Version" value={`v${bundle.cardo_version}`} />
+        <KvItem
+          label="Overall / Config SHA"
+          value={`${bundle.overall} · ${formatShortSha(bundle.config_sha256)}`}
+        />
+        <KvItem
+          label="Active Streams / Dropped"
+          value={`${bundle.active_streams} / ${bundle.dropped_events}`}
+        />
+        <KvItem
+          label="Payload Coverage"
+          value={`${bundle.nodes.length} nodes · ${bundle.recent_errors.length} errs · ${bundle.recent_pulses.length} pulses`}
+        />
+      </dl>
 
-      <div className="section-actions">
+      <div class="section-actions">
         <button
           type="button"
-          className="btn btn-primary"
+          class="btn btn-primary"
           onClick={() => void copy(formattedJson, "diagnostic-json")}
         >
           {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
           {copied ? "Copied JSON" : "Copy JSON for Agent"}
         </button>
-        <button type="button" className="btn" onClick={handleDownload}>
+        <button type="button" class="btn" onClick={handleDownload}>
           <DownloadIcon size={14} />
           Download .json
         </button>
       </div>
 
-      <pre className="code-block">
+      <pre class="code-block">
         <code>{formattedJson}</code>
       </pre>
     </Drawer>
   );
 }
 
-export function LogsView({ refreshSeq }: LogsViewProps) {
+export function LogsView({
+  refreshSeq,
+  autoExport = false,
+  onAutoExportConsumed,
+}: LogsViewProps) {
   const [sourceFilter, setSourceFilter] = useState<string>("all");
   const [onlyErrors, setOnlyErrors] = useState<boolean>(false);
   const [keywordInput, setKeywordInput] = useState<string>("");
@@ -167,13 +156,16 @@ export function LogsView({ refreshSeq }: LogsViewProps) {
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setDebouncedKeyword(keywordInput.trim());
-    }, 220);
+    }, 180);
     return () => window.clearTimeout(timer);
   }, [keywordInput]);
+
+  const logsCacheKey = `${CACHE_KEYS.logsPrefix}${sourceFilter}|${onlyErrors ? 1 : 0}|${debouncedKeyword}`;
 
   const {
     data: response,
     loading,
+    refreshing,
     error,
     reload,
   } = useResource<LogsResponse>(
@@ -191,6 +183,7 @@ export function LogsView({ refreshSeq }: LogsViewProps) {
       return fetchLogs(query, signal).then((res) => res.data);
     },
     {
+      cacheKey: logsCacheKey,
       refreshSeq,
       deps: [sourceFilter, onlyErrors, debouncedKeyword],
       pollIntervalMs: 5000,
@@ -199,7 +192,7 @@ export function LogsView({ refreshSeq }: LogsViewProps) {
     },
   );
 
-  async function handleExportDiagnostics() {
+  const handleExportDiagnostics = useCallback(async () => {
     setExporting(true);
     setExportError(null);
     try {
@@ -214,33 +207,49 @@ export function LogsView({ refreshSeq }: LogsViewProps) {
     } finally {
       setExporting(false);
     }
-  }
+  }, []);
+
+  useEffect(() => {
+    if (autoExport) {
+      onAutoExportConsumed?.();
+      void handleExportDiagnostics();
+    }
+  }, [autoExport, onAutoExportConsumed, handleExportDiagnostics]);
+
+  const isOptimisticPending =
+    keywordInput.trim() !== debouncedKeyword || refreshing;
+
+  const displayedEntries = useMemo(() => {
+    if (!response) return [];
+    if (!isOptimisticPending) return response.entries;
+    return filterLogEntriesOptimistic(response.entries, {
+      sourceFilter,
+      onlyErrors,
+      keyword: keywordInput,
+    });
+  }, [response, isOptimisticPending, sourceFilter, onlyErrors, keywordInput]);
 
   return (
-    <div className="view-stack">
-      {/* Top Section Header + Single Primary Action */}
-      <header className="section-header">
-        <div className="section-title-group">
-          <h2 className="section-eyebrow">Unified Redacted Log Stream</h2>
-          {response ? (
-            <span className="section-count">
-              {response.entries.length} / {response.total_matched} matched
-              {response.truncated ? " (truncated)" : ""}
-            </span>
-          ) : null}
-        </div>
-        <div className="section-actions">
+    <div class="view-stack" data-cardo-view="logs">
+      <SectionHeader
+        title="Unified Redacted Log Stream"
+        count={
+          response
+            ? `${displayedEntries.length} / ${response.total_matched} matched${response.truncated ? " (truncated)" : ""}`
+            : undefined
+        }
+        actions={
           <button
             type="button"
-            className="btn btn-primary"
+            class="btn btn-primary"
             disabled={exporting}
             onClick={() => void handleExportDiagnostics()}
           >
             <DownloadIcon size={14} />
-            {exporting ? "导出中..." : "导出脱敏诊断快照"}
+            {exporting ? "Exporting..." : "Export Diagnostic Pack"}
           </button>
-        </div>
-      </header>
+        }
+      />
 
       {error ? <InlineErrorBanner message={error} onRetry={reload} /> : null}
 
@@ -250,15 +259,13 @@ export function LogsView({ refreshSeq }: LogsViewProps) {
         </InlineBanner>
       ) : null}
 
-      {/* Minimal 3-Control Filter Bar */}
-      <section className="logs-toolbar" aria-label="Log stream filters">
-        <div className="logs-controls">
-          {/* Control 1: Source / Stream Kind */}
+      <section class="logs-toolbar" aria-label="Log stream filters">
+        <div class="logs-controls">
           <select
-            className="control-select"
+            class="control-select"
             aria-label="Filter by source or stream kind"
             value={sourceFilter}
-            onChange={(e) => setSourceFilter(e.target.value)}
+            onChange={(e) => setSourceFilter(e.currentTarget.value)}
           >
             <option value="all">All sources</option>
             <optgroup label="Stream Kind">
@@ -279,11 +286,10 @@ export function LogsView({ refreshSeq }: LogsViewProps) {
             ) : null}
           </select>
 
-          {/* Control 2: Severity Toggle */}
-          <div className="segment-group" role="group" aria-label="Severity filter">
+          <div class="segment-group" role="group" aria-label="Severity filter">
             <button
               type="button"
-              className={`segment-btn${!onlyErrors ? " segment-btn-active" : ""}`}
+              class={`segment-btn${!onlyErrors ? " segment-btn-active" : ""}`}
               aria-pressed={!onlyErrors}
               onClick={() => setOnlyErrors(false)}
             >
@@ -291,7 +297,7 @@ export function LogsView({ refreshSeq }: LogsViewProps) {
             </button>
             <button
               type="button"
-              className={`segment-btn${onlyErrors ? " segment-btn-active" : ""}`}
+              class={`segment-btn${onlyErrors ? " segment-btn-active" : ""}`}
               aria-pressed={onlyErrors}
               onClick={() => setOnlyErrors(true)}
             >
@@ -299,23 +305,28 @@ export function LogsView({ refreshSeq }: LogsViewProps) {
             </button>
           </div>
 
-          {/* Control 3: Keyword Search */}
-          <div className="search-wrap">
-            <SearchIcon className="search-wrap-icon" size={14} />
+          <div class="search-wrap">
+            <SearchIcon class="search-wrap-icon" size={14} />
             <input
-              type="search"
-              className="control-input"
+              type="text"
+              class="control-input"
+              data-cardo-search=""
               aria-label="Search logs by keyword"
               placeholder="Filter redacted message, req_id, service..."
               value={keywordInput}
-              onChange={(e) => setKeywordInput(e.target.value)}
+              onInput={(e) => setKeywordInput(e.currentTarget.value)}
             />
+            {!keywordInput ? (
+              <span class="search-kbd-hint" aria-hidden="true">
+                <Kbd>/</Kbd>
+              </span>
+            ) : null}
           </div>
         </div>
 
         <button
           type="button"
-          className="btn btn-sm"
+          class="btn btn-sm"
           onClick={() => setLive((prev) => !prev)}
           aria-pressed={live}
           title={live ? "Pause live 5s polling" : "Resume live 5s polling"}
@@ -325,115 +336,12 @@ export function LogsView({ refreshSeq }: LogsViewProps) {
         </button>
       </section>
 
-      {/* High-Density Monospace Unified Stream */}
       {!response && loading ? (
         <EmptyState text="Loading redacted log stream..." />
-      ) : !response || response.entries.length === 0 ? (
+      ) : displayedEntries.length === 0 ? (
         <EmptyState text="No redacted log entries match the active filters." />
       ) : (
-        <div className="table-surface">
-          <table className="data-table log-table">
-            <thead>
-              <tr>
-                <th>Time</th>
-                <th>Source / Node</th>
-                <th>Kind</th>
-                <th>Status / Class</th>
-                <th>Timing / Bytes</th>
-                <th>Redacted Message</th>
-              </tr>
-            </thead>
-            <tbody>
-              {response.entries.map((entry, idx) => {
-                const rowTone = severityTone(entry.severity);
-                const rowClass =
-                  rowTone === "crit"
-                    ? "log-row-crit"
-                    : rowTone === "warn"
-                      ? "log-row-warn"
-                      : "";
-                const sourceMeta = [entry.node_id, entry.service]
-                  .filter(Boolean)
-                  .join(" · ");
-
-                return (
-                  <tr
-                    key={entry.id ?? `${entry.ts}-${entry.req_id ?? idx}`}
-                    className={rowClass}
-                  >
-                    <td className="num" title={entry.ts}>
-                      {formatTimestampShort(entry.ts)}
-                    </td>
-                    <td>
-                      <div className="cell-stack">
-                        <div className="cell-inline">
-                          <StatusDot
-                            tone={rowTone}
-                            label={`Severity: ${entry.severity}`}
-                          />
-                          <span className="cell-primary">{entry.source}</span>
-                        </div>
-                        {sourceMeta ? (
-                          <span className="cell-sub">{sourceMeta}</span>
-                        ) : null}
-                      </div>
-                    </td>
-                    <td>
-                      <Badge tone="muted" mono>
-                        {streamKindLabel(entry.kind)}
-                      </Badge>
-                    </td>
-                    <td>
-                      <div className="cell-inline">
-                        {entry.status !== null ? (
-                          <Badge tone={statusTone(entry.status)} mono>
-                            {entry.status}
-                          </Badge>
-                        ) : null}
-                        {entry.err_class !== "none" ? (
-                          <Badge tone={errorClassTone(entry.err_class)} mono>
-                            {entry.err_class}
-                          </Badge>
-                        ) : entry.status === null ? (
-                          <span className="cell-sub">—</span>
-                        ) : null}
-                      </div>
-                    </td>
-                    <td className="num">
-                      {entry.ttft_ms !== null ||
-                      entry.total_ms !== null ||
-                      entry.bytes !== null ? (
-                        <div className="log-metrics">
-                          {entry.ttft_ms !== null ? (
-                            <span title="Time to first token / byte">
-                              ttft {formatLatencyMs(entry.ttft_ms)}
-                            </span>
-                          ) : null}
-                          {entry.total_ms !== null ? (
-                            <span title="Total duration">
-                              {formatLatencyMs(entry.total_ms)}
-                            </span>
-                          ) : null}
-                          {entry.bytes !== null ? (
-                            <span>{formatBytes(entry.bytes)}</span>
-                          ) : null}
-                        </div>
-                      ) : (
-                        <span className="cell-sub">—</span>
-                      )}
-                    </td>
-                    <td className="log-msg">
-                      <span>{entry.message}</span>
-                      {entry.req_id ? (
-                        <span className="cell-sub"> [{entry.req_id}]</span>
-                      ) : null}
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+        <VirtualLogList entries={displayedEntries} />
       )}
 
       {diagnosticBundle ? (

@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { ComponentChildren } from "preact";
 
 export type Tone = "ok" | "warn" | "crit" | "accent" | "muted";
 
@@ -11,7 +11,7 @@ export function StatusDot({
 }) {
   return (
     <span
-      className={`dot dot-${tone}`}
+      class={`dot dot-${tone}`}
       role={label ? "img" : undefined}
       aria-label={label}
       title={label}
@@ -28,17 +28,89 @@ export function Badge({
   tone?: Tone;
   mono?: boolean;
   className?: string;
-  children: ReactNode;
+  children: ComponentChildren;
 }) {
-  const classes = [
-    "badge",
-    `badge-${tone}`,
-    mono ? "badge-mono" : "",
-    className,
-  ]
-    .filter(Boolean)
-    .join(" ");
-  return <span className={classes}>{children}</span>;
+  return (
+    <span
+      class={`badge badge-${tone}${mono ? " badge-mono" : ""}${className ? ` ${className}` : ""}`}
+    >
+      {children}
+    </span>
+  );
+}
+
+export function Kbd({ children }: { children: ComponentChildren }) {
+  return <kbd class="kbd">{children}</kbd>;
+}
+
+/** 3px precision proportional instrumentation bar using GPU-composited scaleX. */
+export function MicroBar({
+  ratio,
+  tone = "ok",
+  label,
+}: {
+  ratio: number;
+  tone?: Tone;
+  label?: string;
+}) {
+  const clamped = Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : 0;
+  return (
+    <div
+      class="micro-bar-track"
+      role={label ? "meter" : undefined}
+      aria-label={label}
+      aria-valuemin={label ? 0 : undefined}
+      aria-valuemax={label ? 100 : undefined}
+      aria-valuenow={label ? Math.round(clamped * 100) : undefined}
+      aria-hidden={label ? undefined : true}
+    >
+      <div
+        class={`micro-bar-fill micro-bar-${tone}`}
+        style={{ transform: `scaleX(${clamped.toFixed(4)})` }}
+      />
+    </div>
+  );
+}
+
+export function SectionHeader({
+  title,
+  count,
+  badge,
+  actions,
+}: {
+  title: string;
+  count?: ComponentChildren;
+  badge?: ComponentChildren;
+  actions?: ComponentChildren;
+}) {
+  return (
+    <header class="section-header">
+      <div class="section-title-group">
+        <h2 class="section-eyebrow">{title}</h2>
+        {count !== undefined ? <span class="section-count">{count}</span> : null}
+        {badge}
+      </div>
+      {actions ? <div class="section-actions">{actions}</div> : null}
+    </header>
+  );
+}
+
+export function KvItem({
+  label,
+  value,
+  children,
+}: {
+  label: string;
+  value: ComponentChildren;
+  children?: ComponentChildren;
+}) {
+  return (
+    <div class="kv-cell">
+      <dt class="kv-label">{label}</dt>
+      <dd class="kv-value">{value}</dd>
+      {children}
+    </div>
+  );
 }
 
 export function InlineBanner({
@@ -52,21 +124,21 @@ export function InlineBanner({
   role?: "alert" | "status";
   onRetry?: () => void;
   onDismiss?: () => void;
-  children: ReactNode;
+  children: ComponentChildren;
 }) {
   return (
     <div
-      className={`inline-banner inline-banner-${tone}`}
+      class={`inline-banner inline-banner-${tone}`}
       role={role ?? (tone === "crit" ? "alert" : "status")}
     >
       {children}
       {onRetry ? (
-        <button type="button" className="btn btn-sm" onClick={onRetry}>
+        <button type="button" class="btn btn-sm" onClick={onRetry}>
           Retry
         </button>
       ) : null}
       {onDismiss ? (
-        <button type="button" className="btn btn-ghost btn-sm" onClick={onDismiss}>
+        <button type="button" class="btn btn-ghost btn-sm" onClick={onDismiss}>
           Dismiss
         </button>
       ) : null}
@@ -89,5 +161,5 @@ export function InlineErrorBanner({
 }
 
 export function EmptyState({ text }: { text: string }) {
-  return <div className="empty-state">{text}</div>;
+  return <div class="empty-state">{text}</div>;
 }

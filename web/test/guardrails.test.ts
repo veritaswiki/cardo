@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
@@ -324,13 +325,109 @@ describe("Cardo UI engineering guardrails", () => {
     ).toEqual([]);
   });
 
-  it("locks web/package.json runtime dependencies strictly to react and react-dom", () => {
+  it("locks web/package.json runtime dependencies strictly to preact and enforces bundle-size ceiling when dist exists", () => {
     const pkgPath = path.join(WEB_ROOT, "package.json");
     const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as {
       dependencies?: Record<string, string>;
     };
     const deps = Object.keys(pkg.dependencies ?? {}).sort();
-    expect(deps).toEqual(["react", "react-dom"]);
+    expect(deps).toEqual(["preact"]);
+    expect(deps).toHaveLength(1);
+
+    const distDir = path.join(WEB_ROOT, "dist");
+    const distAssetsDir = path.join(distDir, "assets");
+    if (fs.existsSync(distAssetsDir)) {
+      const jsFiles = walkFiles(distAssetsDir).filter((f) => f.endsWith(".js"));
+      expect(jsFiles.length).toBeGreaterThan(0);
+      let totalJsRaw = 0;
+      let totalJsGz = 0;
+      for (const file of jsFiles) {
+        const buf = fs.readFileSync(file);
+        totalJsRaw += buf.byteLength;
+        totalJsGz += gzipSync(buf, { level: 9 }).byteLength;
+      }
+      expect(
+        totalJsRaw,
+        `Built JS exceeded 80 kB raw ceiling (${totalJsRaw} B)`,
+      ).toBeLessThan(80_000);
+      expect(
+        totalJsGz,
+        `Built JS exceeded 28 kB gzip-9 ceiling (${totalJsGz} B)`,
+      ).toBeLessThan(28_000);
+
+      let totalDistRaw = 0;
+      let totalDistGz = 0;
+      for (const file of walkFiles(distDir)) {
+        const buf = fs.readFileSync(file);
+        totalDistRaw += buf.byteLength;
+        totalDistGz += gzipSync(buf, { level: 9 }).byteLength;
+      }
+      expect(
+        totalDistRaw,
+        `Total web/dist exceeded 115 kB raw ceiling (${totalDistRaw} B)`,
+      ).toBeLessThan(115_000);
+      expect(
+        totalDistGz,
+        `Total web/dist exceeded 34 kB gzip-9 ceiling (${totalDistGz} B)`,
+      ).toBeLessThan(34_000);
+    }
+  });
+
+  it("enforces AI-native semantic contract meta tag and deterministic data-cardo-* view/entity attributes", () => {
+    expect(indexHtml).toContain('<meta name="cardo-ui-contract" content="v1" />');
+
+    const appSource = fs.readFileSync(path.join(SRC_ROOT, "App.tsx"), "utf8");
+    expect(appSource).toContain("data-cardo-view={page}");
+    expect(appSource).toContain("data-cardo-overall={overall}");
+
+    const expectedViewSlugs: Record<string, string> = {
+      "HubView.tsx": 'data-cardo-view="hub"',
+      "NetworkView.tsx": 'data-cardo-view="network"',
+      "AiConnectView.tsx": 'data-cardo-view="ai-connect"',
+      "LogsView.tsx": 'data-cardo-view="logs"',
+    };
+
+    for (const file of viewFiles) {
+      const base = path.basename(file);
+      const content = fs.readFileSync(file, "utf8");
+      const expectedAttr = expectedViewSlugs[base];
+      expect(
+        expectedAttr && content.includes(expectedAttr),
+        `${base} must emit ${expectedAttr ?? "data-cardo-view"}`,
+      ).toBe(true);
+    }
+
+    const entityCorpus = [
+      ...viewFiles,
+      path.join(SRC_ROOT, "components", "VirtualLogList.tsx"),
+    ]
+      .map((f) => fs.readFileSync(f, "utf8"))
+      .join("\n");
+
+    const requiredEntities = [
+      "service",
+      "node",
+      "route",
+      "exposure",
+      "profile",
+      "model",
+      "plan",
+      "log",
+      "module",
+      "alert",
+    ];
+    for (const entity of requiredEntities) {
+      expect(
+        entityCorpus.includes(`data-cardo-entity="${entity}"`),
+        `Missing deterministic data-cardo-entity="${entity}" attribute`,
+      ).toBe(true);
+    }
+
+    const vlogSource = fs.readFileSync(
+      path.join(SRC_ROOT, "components", "VirtualLogList.tsx"),
+      "utf8",
+    );
+    expect(vlogSource).toContain("data-cardo-err-class={entry.err_class}");
   });
 
   it("forbids external CDN/http(s) URLs in index.html and stylesheets, and CDN hosts in TS/TSX", () => {

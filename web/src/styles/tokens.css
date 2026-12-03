@@ -1,6 +1,6 @@
-/* Cardo Precision Industrial Design Tokens
- * Zero external CDN links. Explicit property transitions only.
- * Dark-first obsidian/slate palette with cohesive light-mode override.
+/* Cardo Braun/Swiss Precision Instrumentation Tokens
+ * Zero external CDN links. Explicit GPU-composited transitions only.
+ * Obsidian Precision (Dark) & Swiss Ceramic (Light) themes.
  */
 
 :root {
@@ -8,75 +8,84 @@
   --font-sans: "Inter", "SF Pro Text", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
   --font-mono: "JetBrains Mono", "SF Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  --bg-canvas: #0b0d10;
-  --bg-surface: #11151b;
+  --bg-canvas: #090b0e;
+  --bg-surface: #101319;
   --bg-elevated: #161b23;
-  --bg-hover: #1c222c;
-  --bg-subtle: rgba(255, 255, 255, 0.025);
-  --bg-scrim: rgba(4, 6, 9, 0.68);
+  --bg-inset: #0c0f14;
+  --bg-hover: #1d2430;
+  --bg-subtle: rgba(255, 255, 255, 0.026);
+  --bg-scrim: rgba(4, 6, 10, 0.72);
 
-  --border-hairline: rgba(255, 255, 255, 0.08);
+  --border-hairline: rgba(255, 255, 255, 0.075);
   --border-strong: rgba(255, 255, 255, 0.15);
-  --border-focus: rgba(59, 130, 246, 0.55);
+  --border-specular: rgba(255, 255, 255, 0.06);
+  --border-focus: rgba(96, 165, 250, 0.65);
 
-  --ink-primary: #eceff4;
-  --ink-secondary: #9aa4b2;
-  --ink-muted: #667085;
+  --ink-primary: #f0f3f7;
+  --ink-secondary: #9ba6b5;
+  --ink-muted: #687488;
   --ink-on-accent: #ffffff;
 
   --accent: #3b82f6;
   --accent-hover: #2563eb;
   --accent-ink: #60a5fa;
   --accent-soft: rgba(59, 130, 246, 0.13);
-  --accent-border: rgba(59, 130, 246, 0.32);
+  --accent-border: rgba(59, 130, 246, 0.34);
 
   --sem-ok: #22c55e;
   --sem-ok-ink: #4ade80;
   --sem-ok-soft: rgba(34, 197, 94, 0.11);
   --sem-ok-border: rgba(34, 197, 94, 0.28);
+  --sem-ok-glow: rgba(34, 197, 94, 0.34);
 
   --sem-warn: #f59e0b;
   --sem-warn-ink: #fbbf24;
   --sem-warn-soft: rgba(245, 158, 11, 0.11);
   --sem-warn-border: rgba(245, 158, 11, 0.3);
+  --sem-warn-glow: rgba(245, 158, 11, 0.38);
 
   --sem-crit: #ef4444;
   --sem-crit-hover: rgba(239, 68, 68, 0.2);
   --sem-crit-ink: #f87171;
   --sem-crit-soft: rgba(239, 68, 68, 0.12);
   --sem-crit-border: rgba(239, 68, 68, 0.32);
+  --sem-crit-glow: rgba(239, 68, 68, 0.44);
 
-  --sem-muted: #667085;
-  --sem-muted-ink: #9aa4b2;
-  --sem-muted-soft: rgba(102, 112, 133, 0.14);
-  --sem-muted-border: rgba(102, 112, 133, 0.28);
+  --sem-muted: #687488;
+  --sem-muted-ink: #9ba6b5;
+  --sem-muted-soft: rgba(104, 116, 136, 0.14);
+  --sem-muted-border: rgba(104, 116, 136, 0.28);
 
   --radius-xs: 4px;
   --radius-sm: 6px;
   --radius-md: 8px;
 
-  --dur-fast: 140ms;
+  --dur-fast: 130ms;
 
   --shell-height: 48px;
   --container-max: 1360px;
 
-  --shadow-drawer: -12px 0 36px rgba(0, 0, 0, 0.45);
+  --shadow-surface: inset 0 1px 0 var(--border-specular);
+  --shadow-drawer: -16px 0 44px rgba(0, 0, 0, 0.52);
+  --shadow-palette: 0 24px 64px rgba(0, 0, 0, 0.62), inset 0 1px 0 var(--border-specular);
 }
 
 :root[data-theme="light"] {
   color-scheme: light;
-  --bg-canvas: #f5f6f8;
+  --bg-canvas: #f3f4f6;
   --bg-surface: #ffffff;
-  --bg-elevated: #eef1f5;
-  --bg-hover: #e7ebf0;
-  --bg-subtle: rgba(15, 23, 42, 0.025);
-  --bg-scrim: rgba(15, 23, 42, 0.32);
+  --bg-elevated: #eef0f4;
+  --bg-inset: #e5e8ef;
+  --bg-hover: #e3e7ee;
+  --bg-subtle: rgba(15, 23, 42, 0.028);
+  --bg-scrim: rgba(15, 23, 42, 0.34);
 
   --border-hairline: rgba(15, 23, 42, 0.09);
-  --border-strong: rgba(15, 23, 42, 0.17);
-  --border-focus: rgba(37, 99, 235, 0.48);
+  --border-strong: rgba(15, 23, 42, 0.18);
+  --border-specular: rgba(255, 255, 255, 0.85);
+  --border-focus: rgba(37, 99, 235, 0.55);
 
-  --ink-primary: #0f172a;
+  --ink-primary: #111827;
   --ink-secondary: #475569;
   --ink-muted: #64748b;
   --ink-on-accent: #ffffff;
@@ -85,28 +94,33 @@
   --accent-hover: #1d4ed8;
   --accent-ink: #1d4ed8;
   --accent-soft: rgba(37, 99, 235, 0.09);
-  --accent-border: rgba(37, 99, 235, 0.26);
+  --accent-border: rgba(37, 99, 235, 0.28);
 
   --sem-ok: #16a34a;
   --sem-ok-ink: #15803d;
   --sem-ok-soft: rgba(22, 163, 74, 0.09);
   --sem-ok-border: rgba(22, 163, 74, 0.26);
+  --sem-ok-glow: rgba(22, 163, 74, 0.24);
 
   --sem-warn: #d97706;
   --sem-warn-ink: #b45309;
   --sem-warn-soft: rgba(217, 119, 6, 0.1);
   --sem-warn-border: rgba(217, 119, 6, 0.28);
+  --sem-warn-glow: rgba(217, 119, 6, 0.26);
 
   --sem-crit: #dc2626;
   --sem-crit-hover: rgba(220, 38, 38, 0.18);
   --sem-crit-ink: #b91c1c;
   --sem-crit-soft: rgba(220, 38, 38, 0.09);
   --sem-crit-border: rgba(220, 38, 38, 0.28);
+  --sem-crit-glow: rgba(220, 38, 38, 0.3);
 
   --sem-muted: #64748b;
   --sem-muted-ink: #475569;
   --sem-muted-soft: rgba(100, 116, 139, 0.11);
   --sem-muted-border: rgba(100, 116, 139, 0.24);
 
-  --shadow-drawer: -12px 0 32px rgba(15, 23, 42, 0.12);
+  --shadow-surface: inset 0 1px 0 var(--border-specular), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-drawer: -14px 0 36px rgba(15, 23, 42, 0.14);
+  --shadow-palette: 0 20px 56px rgba(15, 23, 42, 0.18), inset 0 1px 0 var(--border-specular);
 }

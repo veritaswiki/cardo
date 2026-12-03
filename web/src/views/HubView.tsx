@@ -4,12 +4,13 @@
  * 全绿时收起为静默状态胶囊，仅在节点、磁盘、隧道或服务异常时浮出告警，支持一键直达最优访问入口。
  */
 
-import { useState } from "react";
+import { useState } from "preact/hooks";
 import { ArrowUpRightIcon } from "../components/Icons.tsx";
 import {
   Badge,
   EmptyState,
   InlineErrorBanner,
+  SectionHeader,
   StatusDot,
 } from "../components/Primitives.tsx";
 import {
@@ -54,18 +55,18 @@ function ServiceTile({ service }: { service: PortalServiceView }) {
 
   const content = (
     <>
-      <div className="service-tile-top">
-        <div className="service-tile-identity">
+      <div class="service-tile-top">
+        <div class="service-tile-identity">
           <StatusDot tone={tone} label={`Health: ${service.health}`} />
-          <span className="service-tile-name">{service.name}</span>
+          <span class="service-tile-name">{service.name}</span>
         </div>
         {!isOffline ? (
-          <ArrowUpRightIcon className="service-launch-icon" size={14} />
+          <ArrowUpRightIcon class="service-launch-icon" size={14} />
         ) : null}
       </div>
 
-      <div className="service-tile-bottom">
-        <div className="service-tile-meta">
+      <div class="service-tile-bottom">
+        <div class="service-tile-meta">
           <Badge tone={accessBadgeTone(service.access_badge)}>
             {accessBadgeLabel(service.access_badge)}
           </Badge>
@@ -76,7 +77,7 @@ function ServiceTile({ service }: { service: PortalServiceView }) {
           ) : null}
         </div>
         {service.latency_ms !== null ? (
-          <span className="service-latency num">
+          <span class="service-latency num">
             {formatLatencyMs(service.latency_ms)}
           </span>
         ) : null}
@@ -87,8 +88,11 @@ function ServiceTile({ service }: { service: PortalServiceView }) {
   if (isOffline) {
     return (
       <div
-        className="service-tile service-tile-offline"
+        class="service-tile service-tile-offline"
         aria-disabled="true"
+        data-cardo-entity="service"
+        data-cardo-id={service.id}
+        data-cardo-health={service.health}
         title={`${service.name} is offline`}
       >
         {content}
@@ -98,10 +102,13 @@ function ServiceTile({ service }: { service: PortalServiceView }) {
 
   return (
     <a
-      className="service-tile"
+      class="service-tile"
       href={service.url}
       target="_blank"
       rel="noopener noreferrer"
+      data-cardo-entity="service"
+      data-cardo-id={service.id}
+      data-cardo-health={service.health}
       title={`Open ${service.name} (${service.url})`}
     >
       {content}
@@ -110,67 +117,81 @@ function ServiceTile({ service }: { service: PortalServiceView }) {
 }
 
 export function HubView({ snapshot, loading, error, onRetry }: HubViewProps) {
-  const [showSlots, setShowSlots] = useState(false);
+  const [slotsOverride, setSlotsOverride] = useState<boolean | null>(null);
 
   if (error && !snapshot) {
-    return <InlineErrorBanner message={error} onRetry={onRetry} />;
+    return (
+      <div class="view-stack" data-cardo-view="hub">
+        <InlineErrorBanner message={error} onRetry={onRetry} />
+      </div>
+    );
   }
 
   if (!snapshot) {
     return (
-      <EmptyState text={loading ? "Loading hub state..." : "No hub snapshot available."} />
+      <div class="view-stack" data-cardo-view="hub">
+        <EmptyState
+          text={loading ? "Loading hub state..." : "No hub snapshot available."}
+        />
+      </div>
     );
   }
 
   const healthyModules = snapshot.modules.filter(
     (m) => m.health.status === "healthy",
   ).length;
-  const totalModules = snapshot.modules.length;
+  const hasUnhealthyModules = healthyModules < snapshot.modules.length;
+  const showSlots = slotsOverride ?? hasUnhealthyModules;
   const hasAlerts = snapshot.alerts.length > 0;
   const hasCritical = snapshot.alerts.some((a) => a.severity === "critical");
 
-  const updateSummary = snapshot.update.update_available && snapshot.update.latest_version
-    ? `v${snapshot.update.latest_version} ready (${snapshot.update.state})`
-    : `v${snapshot.update.current_version} · ${snapshot.update.state}`;
-
-  const updateTitle = snapshot.update.defer_reasons.join("; ") || undefined;
+  const updateSummary =
+    snapshot.update.update_available && snapshot.update.latest_version
+      ? `v${snapshot.update.latest_version} ready (${snapshot.update.state})`
+      : `v${snapshot.update.current_version} · ${snapshot.update.state}`;
 
   const statusControls = (
-    <div className="quiet-capsule-right">
-      <span className="quiet-meta">
-        Streams <strong className="mono">{snapshot.active_streams}</strong>
+    <div class="quiet-capsule-right">
+      <span class="quiet-meta">
+        Streams <strong class="mono">{snapshot.active_streams}</strong>
       </span>
       <button
         type="button"
-        className="btn btn-ghost btn-sm mono"
-        onClick={() => setShowSlots((prev) => !prev)}
+        class="btn btn-ghost btn-sm mono"
+        onClick={() => setSlotsOverride(!showSlots)}
         aria-expanded={showSlots}
       >
-        Slots {healthyModules}/{totalModules}
+        Slots {healthyModules}/{snapshot.modules.length}
       </button>
-      <span className="quiet-meta mono" title={updateTitle}>
+      <span
+        class="quiet-meta mono"
+        title={snapshot.update.defer_reasons.join("; ") || undefined}
+      >
         {updateSummary}
       </span>
     </div>
   );
 
   return (
-    <div className="view-stack">
+    <div
+      class="view-stack"
+      data-cardo-view="hub"
+      data-cardo-overall={snapshot.overall}
+    >
       {error ? <InlineErrorBanner message={error} onRetry={onRetry} /> : null}
 
-      {/* Exception-first top banner: collapses to a quiet 1-line capsule when all green */}
       {hasAlerts ? (
         <section
-          className={`alert-banner${hasCritical ? " alert-banner-critical" : ""}`}
+          class={`alert-banner${hasCritical ? " alert-banner-critical" : ""}`}
           aria-label="Active alerts"
         >
-          <div className="alert-banner-head">
-            <div className="quiet-capsule-left">
+          <div class="alert-banner-head">
+            <div class="quiet-capsule-left">
               <StatusDot
                 tone={hasCritical ? "crit" : "warn"}
                 label={`Overall: ${snapshot.overall}`}
               />
-              <strong className="num">
+              <strong class="num">
                 {snapshot.alerts.length} active alert
                 {snapshot.alerts.length === 1 ? "" : "s"}
               </strong>
@@ -178,9 +199,15 @@ export function HubView({ snapshot, loading, error, onRetry }: HubViewProps) {
             {statusControls}
           </div>
 
-          <ul className="alert-list">
+          <ul class="alert-list">
             {snapshot.alerts.map((alert) => (
-              <li key={alert.id} className="alert-row">
+              <li
+                key={alert.id}
+                class="alert-row"
+                data-cardo-entity="alert"
+                data-cardo-id={alert.id}
+                data-cardo-severity={alert.severity}
+              >
                 <StatusDot
                   tone={severityTone(alert.severity)}
                   label={alert.severity}
@@ -188,11 +215,11 @@ export function HubView({ snapshot, loading, error, onRetry }: HubViewProps) {
                 <Badge tone={severityTone(alert.severity)} mono>
                   {alert.source}
                 </Badge>
-                <span className="alert-title">{alert.title}</span>
-                <span className="alert-detail" title={alert.detail}>
+                <span class="alert-title">{alert.title}</span>
+                <span class="alert-detail" title={alert.detail}>
                   {alert.detail}
                 </span>
-                <span className="cell-sub mono num">
+                <span class="cell-sub mono num">
                   {formatRelativeTime(alert.ts)}
                 </span>
               </li>
@@ -200,13 +227,13 @@ export function HubView({ snapshot, loading, error, onRetry }: HubViewProps) {
           </ul>
         </section>
       ) : (
-        <section className="quiet-capsule" aria-label="System status">
-          <div className="quiet-capsule-left">
+        <section class="quiet-capsule" aria-label="System status">
+          <div class="quiet-capsule-left">
             <StatusDot
               tone={severityTone(snapshot.overall)}
               label={`Overall: ${snapshot.overall}`}
             />
-            <span className="cell-primary">All systems nominal</span>
+            <span class="cell-primary">All systems nominal</span>
             {snapshot.dropped_events > 0 ? (
               <Badge tone="warn" mono>
                 {snapshot.dropped_events} dropped pulses
@@ -217,9 +244,8 @@ export function HubView({ snapshot, loading, error, onRetry }: HubViewProps) {
         </section>
       )}
 
-      {/* Optional compact Bagua 8-slot strip revealed only when clicked */}
       {showSlots && snapshot.modules.length > 0 ? (
-        <section className="slot-strip" aria-label="Bagua module slots">
+        <section class="slot-strip" aria-label="Bagua module slots">
           {snapshot.modules.map((mod) => {
             const modTone =
               mod.health.status === "healthy"
@@ -232,34 +258,29 @@ export function HubView({ snapshot, loading, error, onRetry }: HubViewProps) {
             return (
               <div
                 key={mod.slot}
-                className="slot-chip"
+                class="slot-chip"
+                data-cardo-entity="module"
+                data-cardo-id={mod.module_id}
+                data-cardo-health={mod.health.status}
                 title={`${mod.module_id} v${mod.version} (${reason})`}
               >
                 <StatusDot tone={modTone} label={`Status: ${mod.health.status}`} />
-                <span className="cell-primary">{slotLabel(mod.slot)}</span>
-                <span className="mono">{mod.version}</span>
-                {mod.inflight > 0 ? (
-                  <span className="mono">· {mod.inflight}</span>
-                ) : null}
+                <span class="cell-primary">{slotLabel(mod.slot)}</span>
+                <span class="mono">{mod.version}</span>
+                {mod.inflight > 0 ? <span class="mono">· {mod.inflight}</span> : null}
               </div>
             );
           })}
         </section>
       ) : null}
 
-      {/* Restrained grouped service portal grid — flat tiles, zero nested cards */}
       {snapshot.groups.length === 0 ? (
         <EmptyState text="No portal services configured in cardo.yaml." />
       ) : (
         snapshot.groups.map((group) => (
-          <section key={group.id} className="section-block">
-            <header className="section-header">
-              <div className="section-title-group">
-                <h2 className="section-eyebrow">{group.title}</h2>
-                <span className="section-count">{group.services.length}</span>
-              </div>
-            </header>
-            <div className="portal-grid">
+          <section key={group.id} class="section-block">
+            <SectionHeader title={group.title} count={group.services.length} />
+            <div class="portal-grid">
               {group.services.map((service) => (
                 <ServiceTile key={service.id} service={service} />
               ))}

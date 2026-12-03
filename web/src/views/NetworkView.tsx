@@ -4,14 +4,17 @@
  * 本页一屏呈现节点可达性、直连/中继延迟与真实入口流向，点击单节点按需展开硬件与服务详情抽屉。
  */
 
-import { useState } from "react";
-import { fetchNetwork } from "../api/client.ts";
+import { useEffect, useState } from "preact/hooks";
+import { CACHE_KEYS, fetchNetwork } from "../api/client.ts";
 import { Drawer } from "../components/Drawer.tsx";
 import {
   Badge,
   EmptyState,
   InlineBanner,
   InlineErrorBanner,
+  KvItem,
+  MicroBar,
+  SectionHeader,
   StatusDot,
 } from "../components/Primitives.tsx";
 import {
@@ -25,27 +28,45 @@ import {
   severityTone,
 } from "../lib/format.ts";
 import { useResource } from "../lib/useResource.ts";
-import type { NetworkSnapshot, NodeStatus } from "../types/cardo.ts";
+import type {
+  HealthStatus,
+  NetworkSnapshot,
+  NodeStatus,
+  ServiceUnitStatus,
+} from "../types/cardo.ts";
 
 export interface NetworkViewProps {
   refreshSeq: number;
+  focusNodeId?: string | null;
+  onFocusNodeConsumed?: () => void;
 }
 
 type FlowFilter = "all" | "cloudflare" | "tailscale";
 
 const STEAL_WARN_PCT = 20;
 const STEAL_CRIT_PCT = 35;
+const ROUTE_COLS = [
+  "Entry Point",
+  "Exposure / Track",
+  "Auth / Protocol",
+  "Target",
+  "Health & Notes",
+];
 
 function stealBadgeTone(pct: number | null): "warn" | "crit" | null {
   if (pct === null) return null;
   if (pct >= STEAL_CRIT_PCT) return "crit";
-  if (pct >= STEAL_WARN_PCT) return "warn";
-  return null;
+  return pct >= STEAL_WARN_PCT ? "warn" : null;
+}
+
+function utilTone(pct: number): "ok" | "warn" | "crit" {
+  return pct >= 85 ? "crit" : pct >= 65 ? "warn" : "ok";
 }
 
 function nodeTone(node: NodeStatus): "ok" | "warn" | "crit" {
-  if (!node.reachable || node.error) return "crit";
   if (
+    !node.reachable ||
+    node.error ||
     (node.cpu_steal_pct !== null && node.cpu_steal_pct >= STEAL_CRIT_PCT) ||
     node.disks.some((d) => d.severity === "critical")
   ) {
@@ -62,15 +83,58 @@ function nodeTone(node: NodeStatus): "ok" | "warn" | "crit" {
   return "ok";
 }
 
+function nodeHealth(node: NodeStatus): HealthStatus {
+  const tone = nodeTone(node);
+  return tone === "ok" ? "healthy" : tone === "warn" ? "degraded" : "unhealthy";
+}
+
 function nodeToneLabel(tone: "ok" | "warn" | "crit"): string {
-  switch (tone) {
-    case "ok":
-      return "Node healthy";
-    case "warn":
-      return "Node degraded";
-    case "crit":
-      return "Node critical";
+  return tone === "ok"
+    ? "Node healthy"
+    : tone === "warn"
+      ? "Node degraded"
+      : "Node critical";
+}
+
+function nodeRttLabel(node: NodeStatus): string {
+  if (node.rtt_ms !== null) return formatLatencyMs(node.rtt_ms);
+  if (!node.reachable) return "offline";
+  return node.source === "local" ? "local" : "—";
+}
+
+function unitTone(unit: ServiceUnitStatus): "ok" | "warn" | "crit" {
+  const st = unit.state.toLowerCase();
+  if (!unit.active || st === "failed" || st === "inactive" || st === "dead") {
+    return "crit";
   }
+  if (st === "degraded" || st === "activating" || st === "reloading") {
+    return "warn";
+  }
+  return "ok";
+}
+
+function totalCpuPct(node: NodeStatus): number | null {
+  if (node.cpu_user_pct === null && node.cpu_system_pct === null) return null;
+  return Math.min(
+    100,
+    Math.max(
+      0,
+      (node.cpu_user_pct ?? 0) +
+        (node.cpu_system_pct ?? 0) +
+        (node.cpu_steal_pct ?? 0),
+    ),
+  );
+}
+
+function memUsagePct(node: NodeStatus): number | null {
+  if (
+    node.mem_used_mib === null ||
+    node.mem_total_mib === null ||
+    node.mem_total_mib <= 0
+  ) {
+    return null;
+  }
+  return Math.min(100, Math.max(0, (node.mem_used_mib / node.mem_total_mib) * 100));
 }
 
 function NodeDetailDrawer({
@@ -81,10 +145,8 @@ function NodeDetailDrawer({
   onClose: () => void;
 }) {
   const tone = nodeTone(node);
-  const memSummary =
-    node.mem_used_mib !== null && node.mem_total_mib !== null
-      ? `${node.mem_used_mib} / ${node.mem_total_mib} MiB`
-      : "—";
+  const cpuPct = totalCpuPct(node);
+  const memPct = memUsagePct(node);
   const stealTone = stealBadgeTone(node.cpu_steal_pct);
 
   return (
@@ -98,6 +160,8 @@ function NodeDetailDrawer({
       }
       subtitle={`${node.id} · ${node.source} · seen ${formatRelativeTime(node.last_seen)}`}
       closeLabel="Close node details"
+      entity="node"
+      entityId={node.id}
       onClose={onClose}
     >
       {node.error ? (
@@ -106,88 +170,138 @@ function NodeDetailDrawer({
         </InlineBanner>
       ) : null}
 
-      <section className="section-block">
-        <h4 className="section-eyebrow">Compute &amp; Connectivity</h4>
-        <div className="kv-grid">
-          <div className="kv-cell">
-            <span className="kv-label">Tailscale IP</span>
-            <span className="kv-value">{node.tailscale_ip ?? "local"}</span>
-          </div>
-          <div className="kv-cell">
-            <span className="kv-label">Path / RTT</span>
-            <span className="kv-value">
-              {node.tailscale_relay ? `Relay (${node.tailscale_relay})` : "Direct"} ·{" "}
-              {formatLatencyMs(node.rtt_ms)}
-            </span>
-          </div>
-          <div className="kv-cell">
-            <span className="kv-label">CPU User / Sys</span>
-            <span className="kv-value">
-              {formatPct(node.cpu_user_pct)} / {formatPct(node.cpu_system_pct)}
-            </span>
-          </div>
-          <div className="kv-cell">
-            <span className="kv-label">CPU Steal%</span>
-            <span className="kv-value">
-              {stealTone ? (
+      <section class="section-block">
+        <h4 class="section-eyebrow">Compute &amp; Connectivity</h4>
+        <dl class="kv-grid">
+          <KvItem label="Tailscale IP" value={node.tailscale_ip ?? "local"} />
+          <KvItem
+            label="Path / RTT"
+            value={
+              !node.reachable
+                ? "Unreachable"
+                : `${node.tailscale_relay ? `Relay (${node.tailscale_relay})` : "Direct"} · ${formatLatencyMs(node.rtt_ms)}`
+            }
+          />
+          <KvItem
+            label="CPU User / Sys"
+            value={`${formatPct(node.cpu_user_pct)} / ${formatPct(node.cpu_system_pct)}`}
+          >
+            {cpuPct !== null ? (
+              <MicroBar
+                ratio={cpuPct / 100}
+                tone={utilTone(cpuPct)}
+                label={`CPU utilization ${cpuPct.toFixed(0)}%`}
+              />
+            ) : null}
+          </KvItem>
+          <KvItem
+            label="CPU Steal%"
+            value={
+              stealTone ? (
                 <Badge tone={stealTone} mono>
                   {formatPct(node.cpu_steal_pct)}
                 </Badge>
               ) : (
                 formatPct(node.cpu_steal_pct)
-              )}
-            </span>
-          </div>
-          <div className="kv-cell">
-            <span className="kv-label">Load 1m / Cores</span>
-            <span className="kv-value">
-              {node.load_1m !== null ? node.load_1m.toFixed(2) : "—"} /{" "}
-              {node.cpu_cores ?? "—"}
-            </span>
-          </div>
-          <div className="kv-cell">
-            <span className="kv-label">Memory</span>
-            <span className="kv-value">{memSummary}</span>
-          </div>
-          <div className="kv-cell">
-            <span className="kv-label">Agent RSS</span>
-            <span className="kv-value">
-              {node.rss_kib !== null ? formatBytes(node.rss_kib * 1024) : "—"}
-            </span>
-          </div>
-          <div className="kv-cell">
-            <span className="kv-label">Uptime</span>
-            <span className="kv-value">{formatUptime(node.uptime_secs)}</span>
-          </div>
-        </div>
+              )
+            }
+          >
+            {node.cpu_steal_pct !== null ? (
+              <MicroBar
+                ratio={node.cpu_steal_pct / 100}
+                tone={stealTone ?? "ok"}
+                label={`CPU steal ${node.cpu_steal_pct.toFixed(1)}%`}
+              />
+            ) : null}
+          </KvItem>
+          <KvItem
+            label="Load 1m / Cores"
+            value={`${node.load_1m !== null ? node.load_1m.toFixed(2) : "—"} / ${node.cpu_cores ?? "—"}`}
+          />
+          <KvItem
+            label="Memory"
+            value={
+              node.mem_used_mib !== null && node.mem_total_mib !== null
+                ? `${node.mem_used_mib} / ${node.mem_total_mib} MiB`
+                : "—"
+            }
+          >
+            {memPct !== null ? (
+              <MicroBar
+                ratio={memPct / 100}
+                tone={utilTone(memPct)}
+                label={`Memory utilization ${memPct.toFixed(0)}%`}
+              />
+            ) : null}
+          </KvItem>
+          <KvItem
+            label="Agent RSS"
+            value={node.rss_kib !== null ? formatBytes(node.rss_kib * 1024) : "—"}
+          />
+          <KvItem label="Uptime" value={formatUptime(node.uptime_secs)} />
+        </dl>
       </section>
 
-      <section className="section-block">
-        <h4 className="section-eyebrow">Disk Utilization ({node.disks.length})</h4>
+      <section class="section-block">
+        <h4 class="section-eyebrow">Disk Utilization ({node.disks.length})</h4>
         {node.disks.length === 0 ? (
           <EmptyState text="No disk telemetry reported for this node." />
         ) : (
-          <div className="disk-list">
-            {node.disks.map((disk) => {
-              const diskTone = severityTone(disk.severity);
-              const pct = Math.min(100, Math.max(0, disk.used_pct));
+          <div class="disk-list">
+            {node.disks.map((disk) => (
+              <div key={`${disk.mount}-${disk.filesystem}`} class="disk-item">
+                <div class="disk-item-head">
+                  <span class="mono cell-primary">
+                    {disk.mount}{" "}
+                    <span class="cell-sub">({disk.filesystem})</span>
+                  </span>
+                  <span class="mono">
+                    {disk.used_gib.toFixed(1)} / {disk.total_gib.toFixed(1)} GiB (
+                    {disk.used_pct}%)
+                  </span>
+                </div>
+                <MicroBar
+                  ratio={disk.used_pct / 100}
+                  tone={severityTone(disk.severity)}
+                  label={`${disk.mount} disk usage ${disk.used_pct}%`}
+                />
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      <section class="section-block">
+        <h4 class="section-eyebrow">Service Units ({node.services.length})</h4>
+        {node.services.length === 0 ? (
+          <EmptyState text="No systemd units monitored on this node." />
+        ) : (
+          <div class="unit-list">
+            {node.services.map((unit) => {
+              const uTone = unitTone(unit);
               return (
-                <div key={`${disk.mount}-${disk.filesystem}`} className="disk-item">
-                  <div className="disk-item-head">
-                    <span className="mono cell-primary">
-                      {disk.mount}{" "}
-                      <span className="cell-sub">({disk.filesystem})</span>
+                <div key={`${unit.scope}:${unit.name}`} class="unit-row">
+                  <div class="unit-ident">
+                    <StatusDot tone={uTone} label={`Unit ${unit.state}`} />
+                    <span class="mono cell-primary unit-name" title={unit.name}>
+                      {unit.name}
                     </span>
-                    <span className="mono">
-                      {disk.used_gib.toFixed(1)} / {disk.total_gib.toFixed(1)} GiB (
-                      {disk.used_pct}%)
-                    </span>
+                    <Badge tone="muted" mono>
+                      {unit.scope}
+                    </Badge>
                   </div>
-                  <div className="meter-track" aria-hidden="true">
-                    <div
-                      className={`meter-fill meter-fill-${diskTone}`}
-                      style={{ width: `${pct}%` }}
-                    />
+                  <div class="unit-metrics mono">
+                    <span>{unit.state}</span>
+                    <span class="cell-sub">
+                      {unit.memory_mib !== null
+                        ? `${unit.memory_mib.toFixed(1)} MiB`
+                        : "—"}
+                    </span>
+                    <span class="cell-sub">
+                      {unit.latency_ms !== null
+                        ? formatLatencyMs(unit.latency_ms)
+                        : "—"}
+                    </span>
                   </div>
                 </div>
               );
@@ -195,48 +309,24 @@ function NodeDetailDrawer({
           </div>
         )}
       </section>
-
-      <section className="section-block">
-        <h4 className="section-eyebrow">Service Units ({node.services.length})</h4>
-        {node.services.length === 0 ? (
-          <EmptyState text="No systemd units monitored on this node." />
-        ) : (
-          <div className="unit-list">
-            {node.services.map((unit) => (
-              <div key={`${unit.scope}:${unit.name}`} className="unit-row">
-                <div className="cell-inline">
-                  <StatusDot
-                    tone={unit.active ? "ok" : "crit"}
-                    label={unit.active ? "Unit active" : "Unit inactive"}
-                  />
-                  <span className="mono cell-primary">{unit.name}</span>
-                  <Badge tone="muted" mono>
-                    {unit.scope}
-                  </Badge>
-                </div>
-                <div className="cell-inline mono">
-                  <span>{unit.state}</span>
-                  {unit.memory_mib !== null ? (
-                    <span className="cell-sub">{unit.memory_mib.toFixed(1)} MiB</span>
-                  ) : null}
-                  {unit.latency_ms !== null ? (
-                    <span className="cell-sub">
-                      {formatLatencyMs(unit.latency_ms)}
-                    </span>
-                  ) : null}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
     </Drawer>
   );
 }
 
-export function NetworkView({ refreshSeq }: NetworkViewProps) {
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+export function NetworkView({
+  refreshSeq,
+  focusNodeId = null,
+  onFocusNodeConsumed,
+}: NetworkViewProps) {
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(focusNodeId);
   const [flowFilter, setFlowFilter] = useState<FlowFilter>("all");
+
+  useEffect(() => {
+    if (focusNodeId) {
+      setSelectedNodeId(focusNodeId);
+      onFocusNodeConsumed?.();
+    }
+  }, [focusNodeId, onFocusNodeConsumed]);
 
   const {
     data: snapshot,
@@ -246,6 +336,7 @@ export function NetworkView({ refreshSeq }: NetworkViewProps) {
   } = useResource<NetworkSnapshot>(
     (signal) => fetchNetwork(signal).then((res) => res.data),
     {
+      cacheKey: CACHE_KEYS.network,
       refreshSeq,
       errorFallback: "Failed to load network snapshot",
     },
@@ -255,14 +346,20 @@ export function NetworkView({ refreshSeq }: NetworkViewProps) {
     snapshot?.nodes.find((n) => n.id === selectedNodeId) ?? null;
 
   if (error && !snapshot) {
-    return <InlineErrorBanner message={error} onRetry={reload} />;
+    return (
+      <div class="view-stack" data-cardo-view="network">
+        <InlineErrorBanner message={error} onRetry={reload} />
+      </div>
+    );
   }
 
   if (!snapshot) {
     return (
-      <EmptyState
-        text={loading ? "Loading network topology..." : "No network snapshot available."}
-      />
+      <div class="view-stack" data-cardo-view="network">
+        <EmptyState
+          text={loading ? "Loading network topology..." : "No network snapshot available."}
+        />
+      </div>
     );
   }
 
@@ -274,45 +371,46 @@ export function NetworkView({ refreshSeq }: NetworkViewProps) {
     (showTailscale ? snapshot.tailscale_exposures.length : 0);
 
   return (
-    <div className="view-stack">
+    <div class="view-stack" data-cardo-view="network">
       {error ? <InlineErrorBanner message={error} onRetry={reload} /> : null}
 
-      {/* Top Node Interconnect Strip */}
-      <section className="section-block">
-        <header className="section-header">
-          <div className="section-title-group">
-            <h2 className="section-eyebrow">Node Interconnect</h2>
-            <span className="section-count">
-              {reachableNodes}/{snapshot.nodes.length} reachable
-            </span>
-          </div>
-          <div className="section-actions">
+      <section class="section-block">
+        <SectionHeader
+          title="Node Interconnect"
+          count={`${reachableNodes}/${snapshot.nodes.length} reachable`}
+          actions={
             <Badge tone={snapshot.tailscale_online ? "ok" : "warn"} mono>
               {snapshot.tailscale_online
                 ? `Tailnet Online${snapshot.tailscale_self_ip ? ` · ${snapshot.tailscale_self_ip}` : ""}`
                 : "Tailnet Offline"}
             </Badge>
-          </div>
-        </header>
+          }
+        />
 
         {snapshot.nodes.length === 0 ? (
           <EmptyState text="No local or remote probe nodes registered." />
         ) : (
-          <div className="node-strip">
+          <div class="node-strip">
             {snapshot.nodes.map((node) => {
               const tone = nodeTone(node);
               const stealTone = stealBadgeTone(node.cpu_steal_pct);
               const isSelected = selectedNodeId === node.id;
+              const cpuPct = totalCpuPct(node);
+              const memPct = memUsagePct(node);
+
               return (
                 <button
                   key={node.id}
                   type="button"
-                  className={`node-tile${isSelected ? " node-tile-selected" : ""}`}
+                  class={`node-tile${isSelected ? " node-tile-selected" : ""}`}
                   onClick={() => setSelectedNodeId(node.id)}
                   aria-pressed={isSelected}
+                  data-cardo-entity="node"
+                  data-cardo-id={node.id}
+                  data-cardo-health={nodeHealth(node)}
                 >
-                  <div className="node-tile-head">
-                    <span className="node-tile-name">
+                  <div class="node-tile-head">
+                    <span class="node-tile-name">
                       <StatusDot tone={tone} label={nodeToneLabel(tone)} />
                       <span>{node.display_name}</span>
                     </span>
@@ -321,14 +419,37 @@ export function NetworkView({ refreshSeq }: NetworkViewProps) {
                     </Badge>
                   </div>
 
-                  <div className="node-tile-row">
-                    <span className="mono">{node.tailscale_ip ?? "127.0.0.1"}</span>
-                    <span className="mono">
-                      {node.rtt_ms !== null ? formatLatencyMs(node.rtt_ms) : "local"}
-                    </span>
+                  <div class="node-tile-row">
+                    <span class="mono">{node.tailscale_ip ?? "127.0.0.1"}</span>
+                    <span class="mono">{nodeRttLabel(node)}</span>
                   </div>
 
-                  <div className="node-tile-row">
+                  {cpuPct !== null || memPct !== null ? (
+                    <div class="node-tile-meters">
+                      <div class="node-meter">
+                        <div class="node-meter-label mono">
+                          <span>CPU</span>
+                          <span>{cpuPct !== null ? `${cpuPct.toFixed(0)}%` : "—"}</span>
+                        </div>
+                        <MicroBar
+                          ratio={cpuPct !== null ? cpuPct / 100 : 0}
+                          tone={cpuPct !== null ? utilTone(cpuPct) : "muted"}
+                        />
+                      </div>
+                      <div class="node-meter">
+                        <div class="node-meter-label mono">
+                          <span>MEM</span>
+                          <span>{memPct !== null ? `${memPct.toFixed(0)}%` : "—"}</span>
+                        </div>
+                        <MicroBar
+                          ratio={memPct !== null ? memPct / 100 : 0}
+                          tone={memPct !== null ? utilTone(memPct) : "muted"}
+                        />
+                      </div>
+                    </div>
+                  ) : null}
+
+                  <div class="node-tile-row">
                     {!node.reachable ? (
                       <Badge tone="crit">Unreachable</Badge>
                     ) : node.tailscale_relay ? (
@@ -343,7 +464,7 @@ export function NetworkView({ refreshSeq }: NetworkViewProps) {
                         steal {formatPct(node.cpu_steal_pct)}
                       </Badge>
                     ) : (
-                      <span className="cell-sub mono">
+                      <span class="cell-sub mono">
                         {formatRelativeTime(node.last_seen)}
                       </span>
                     )}
@@ -355,70 +476,65 @@ export function NetworkView({ refreshSeq }: NetworkViewProps) {
         )}
       </section>
 
-      {/* Unified Ingress & Exposure Flow Table */}
-      <section className="section-block">
-        <header className="section-header">
-          <div className="section-title-group">
-            <h2 className="section-eyebrow">Ingress &amp; Exposure Flow</h2>
-            <span className="section-count">{visibleRouteCount}</span>
-          </div>
-          <div className="segment-group" role="group" aria-label="Exposure source filter">
-            <button
-              type="button"
-              aria-pressed={flowFilter === "all"}
-              className={`segment-btn${flowFilter === "all" ? " segment-btn-active" : ""}`}
-              onClick={() => setFlowFilter("all")}
-            >
-              All
-            </button>
-            <button
-              type="button"
-              aria-pressed={flowFilter === "cloudflare"}
-              className={`segment-btn${flowFilter === "cloudflare" ? " segment-btn-active" : ""}`}
-              onClick={() => setFlowFilter("cloudflare")}
-            >
-              Cloudflare ({snapshot.ingress_routes.length})
-            </button>
-            <button
-              type="button"
-              aria-pressed={flowFilter === "tailscale"}
-              className={`segment-btn${flowFilter === "tailscale" ? " segment-btn-active" : ""}`}
-              onClick={() => setFlowFilter("tailscale")}
-            >
-              Tailscale ({snapshot.tailscale_exposures.length})
-            </button>
-          </div>
-        </header>
+      <section class="section-block">
+        <SectionHeader
+          title="Ingress & Exposure Flow"
+          count={visibleRouteCount}
+          actions={
+            <div class="segment-group" role="group" aria-label="Exposure source filter">
+              {(
+                [
+                  ["all", "All"],
+                  ["cloudflare", `Cloudflare (${snapshot.ingress_routes.length})`],
+                  ["tailscale", `Tailscale (${snapshot.tailscale_exposures.length})`],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={flowFilter === id}
+                  class={`segment-btn${flowFilter === id ? " segment-btn-active" : ""}`}
+                  onClick={() => setFlowFilter(id)}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          }
+        />
 
         {visibleRouteCount === 0 ? (
           <EmptyState text="No ingress routes or Tailscale Serve exposures match this filter." />
         ) : (
-          <div className="table-surface">
-            <table className="data-table">
+          <div class="table-surface">
+            <table class="data-table">
               <thead>
                 <tr>
-                  <th>Entry Point</th>
-                  <th>Exposure / Track</th>
-                  <th>Auth / Protocol</th>
-                  <th>Target</th>
-                  <th>Health &amp; Notes</th>
+                  {ROUTE_COLS.map((c) => (
+                    <th key={c}>{c}</th>
+                  ))}
                 </tr>
               </thead>
               <tbody>
                 {showCloudflare
                   ? snapshot.ingress_routes.map((route) => (
-                      <tr key={`cf-${route.id}`}>
+                      <tr
+                        key={`cf-${route.id}`}
+                        data-cardo-entity="route"
+                        data-cardo-id={route.id}
+                        data-cardo-health={route.health}
+                      >
                         <td>
-                          <div className="cell-stack">
-                            <span className="mono cell-primary">
+                          <div class="cell-stack">
+                            <span class="mono cell-primary">
                               {route.public_host}
                               {route.path_prefix}
                             </span>
-                            <span className="cell-sub mono">{route.id}</span>
+                            <span class="cell-sub mono">{route.id}</span>
                           </div>
                         </td>
                         <td>
-                          <div className="cell-inline">
+                          <div class="cell-inline">
                             <Badge tone="accent">
                               {exposureLabel(route.exposure)}
                             </Badge>
@@ -435,21 +551,23 @@ export function NetworkView({ refreshSeq }: NetworkViewProps) {
                             {route.auth_mode}
                           </Badge>
                         </td>
-                        <td className="mono">
-                          <span className="flow-arrow" aria-hidden="true">
-                            →
-                          </span>{" "}
-                          {route.target}
+                        <td class="mono">
+                          <span class="target-flow">
+                            <span class="flow-arrow" aria-hidden="true">
+                              →
+                            </span>
+                            <span>{route.target}</span>
+                          </span>
                         </td>
                         <td>
-                          <div className="cell-inline">
+                          <div class="cell-inline">
                             <StatusDot
                               tone={healthTone(route.health)}
                               label={`Health: ${route.health}`}
                             />
                             <span>{route.health}</span>
                             {route.latency_ms !== null ? (
-                              <span className="cell-sub mono">
+                              <span class="cell-sub mono">
                                 {formatLatencyMs(route.latency_ms)}
                               </span>
                             ) : null}
@@ -461,26 +579,27 @@ export function NetworkView({ refreshSeq }: NetworkViewProps) {
 
                 {showTailscale
                   ? snapshot.tailscale_exposures.map((exp, idx) => (
-                      <tr key={`ts-${exp.port}-${exp.target}-${idx}`}>
+                      <tr
+                        key={`ts-${exp.port}-${exp.target}-${idx}`}
+                        data-cardo-entity="exposure"
+                        data-cardo-id={`${exp.exposure}:${exp.port}`}
+                        data-cardo-health="healthy"
+                      >
                         <td>
-                          <div className="cell-stack">
-                            <span className="mono cell-primary">
+                          <div class="cell-stack">
+                            <span class="mono cell-primary">
                               {exp.dns_name
                                 ? `${exp.dns_name}:${exp.port}`
                                 : `:${exp.port}`}
                             </span>
-                            <span className="cell-sub mono">
+                            <span class="cell-sub mono">
                               tailscale serve · port {exp.port}
                             </span>
                           </div>
                         </td>
                         <td>
                           <Badge
-                            tone={
-                              exp.exposure === "tailscale_funnel"
-                                ? "warn"
-                                : "ok"
-                            }
+                            tone={exp.exposure === "tailscale_funnel" ? "warn" : "ok"}
                           >
                             {exposureLabel(exp.exposure)}
                           </Badge>
@@ -490,14 +609,16 @@ export function NetworkView({ refreshSeq }: NetworkViewProps) {
                             {exp.protocol}
                           </Badge>
                         </td>
-                        <td className="mono">
-                          <span className="flow-arrow" aria-hidden="true">
-                            →
-                          </span>{" "}
-                          {exp.target}
+                        <td class="mono">
+                          <span class="target-flow">
+                            <span class="flow-arrow" aria-hidden="true">
+                              →
+                            </span>
+                            <span>{exp.target}</span>
+                          </span>
                         </td>
                         <td>
-                          <span className="cell-sub">
+                          <span class="cell-sub">
                             {exp.note || "Active exposure"}
                           </span>
                         </td>
