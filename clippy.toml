@@ -1,0 +1,6 @@
+allow-unwrap-in-tests = true
+
+disallowed-methods = [
+    { path = "std::process::Command::new", reason = "Use cardo_core::exec::run_cmd (argv array, null stdin, kill_on_drop, hard timeout; never sh -c)" },
+    { path = "tokio::process::Command::new", reason = "Use cardo_core::exec::run_cmd (argv array, null stdin, kill_on_drop, hard timeout; never sh -c)" },
+]

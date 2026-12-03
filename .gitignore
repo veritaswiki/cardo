@@ -1,0 +1,15 @@
+/target/
+/web/node_modules/
+/web/dist/
+/.work/
+/data/
+*.db
+*.db-shm
+*.db-wal
+*.env
+*.key
+*.pem
+*.token
+cardo.yaml
+!cardo.example.yaml
+.DS_Store
