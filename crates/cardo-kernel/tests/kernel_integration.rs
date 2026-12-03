@@ -21,398 +21,108 @@ use bytes::Bytes;
 use cardo_core::CARDO_VERSION;
 use cardo_core::config::{
     AiUpstreamConfig, AuthSchemeRequirement, CardoConfig, McpProfileConfig, ModelAliasConfig,
-    SecretRef, UpdateConfig, UpstreamAuthMode, diff_configs,
+    OAuth21Config, SecretRef, StaticBearerClient, UpdateConfig, UpstreamAuthMode,
+    list_config_backups,
 };
 use cardo_core::crypto::{
     generate_ed25519_keypair, sha256_hex, sign_probe_payload, verify_mode_0600, write_file_0600,
 };
 use cardo_core::exec::run_cmd_with_allowlist;
 use cardo_core::model::{
-    AiConnectSnapshot, ApiEnvelope, ControlPlanSummary, EndpointKind, ErrorClass, HealthzResponse,
-    HubSnapshot, LogsResponse, NetworkSnapshot, ProbeHeartbeat, ProbeLogBatch, ProbeLogRecord,
-    Severity, StreamEvent, StreamKind,
+    AiConnectSnapshot, AlertBannerItem, ApiEnvelope, DiagnosticBundle, EndpointKind, ErrorClass,
+    HealthzResponse, HubSnapshot, LogsResponse, ModuleStatusView, NetworkSnapshot, PortalGroupView,
+    ProbeHeartbeat, ProbeLogBatch, ProbeLogRecord, Severity, StreamEvent, StreamKind,
+    UpdateStatusView,
 };
 use cardo_core::module::{
-    AiPipeSlot, ApplyReceipt, AuthError, AuthPrincipal, AuthRequest, AuthScheme, Capability,
-    ControlMcpCall, ControlMcpResult, ControlMcpSlot, IdentitySlot, McpInspectDecision,
-    McpResponseRewrite, ModelRouteDecision, ModelRouteRequest, ModuleManifest, OAuthHttpResponse,
-    PlanReceipt, RollbackReceipt, RuntimeContext, SlotHealth, SlotKind, sign_manifest_hex,
+    ApplyReceipt, Capability, ModuleManifest, PlanReceipt, PortalSlot, RollbackReceipt, SlotHealth,
+    SlotKind, sign_manifest_hex,
 };
 use cardo_kernel::state::ModuleBuilder;
 use cardo_kernel::updater::{
     PackReleaseParams, SelfUpdateOptions, SelfUpdateOutcome, current_platform, pack_signed_release,
-    run_self_update, verify_module_manifest_file,
+    probe_local_daemon_health, run_self_update, verify_module_manifest_file,
 };
 use cardo_kernel::{KernelState, spawn_test_server};
-use cardo_modules::build_default_modules;
-use chrono::Utc;
-use std::collections::BTreeMap;
+use cardo_modules::{DefaultPortal, build_default_modules};
+use chrono::{Duration as ChronoDuration, Utc};
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
-struct TestIdentity {
-    manifest: ModuleManifest,
-    expected_token: String,
-}
-
-#[async_trait]
-impl IdentitySlot for TestIdentity {
-    fn manifest(&self) -> &ModuleManifest {
-        &self.manifest
-    }
-    fn health(&self) -> SlotHealth {
-        SlotHealth::Healthy
-    }
-    async fn authenticate(
-        &self,
-        req: &AuthRequest,
-    ) -> std::result::Result<AuthPrincipal, AuthError> {
-        let Some(ref auth) = req.authorization else {
-            return Err(AuthError::MissingCredentials {
-                www_authenticate: Some("Bearer realm=\"cardo-test\"".to_string()),
-            });
-        };
-        if auth == &format!("Bearer {}", self.expected_token) {
-            Ok(AuthPrincipal {
-                subject: "test-agent".to_string(),
-                scheme: AuthScheme::StaticBearer,
-                scopes: vec!["mcp:tools".to_string()],
-                audience: req.resource_uri.clone(),
-                client_id: Some("test-client".to_string()),
-            })
-        } else {
-            Err(AuthError::InvalidToken {
-                reason: "invalid bearer".to_string(),
-                www_authenticate: Some(
-                    "Bearer realm=\"cardo-test\", error=\"invalid_token\"".to_string(),
-                ),
-            })
-        }
-    }
-    async fn handle_oauth_endpoint(
-        &self,
-        _method: &str,
-        path: &str,
-        _query: Option<&str>,
-        _headers: &BTreeMap<String, String>,
-        _body: &[u8],
-    ) -> Result<Option<OAuthHttpResponse>> {
-        if path == "/.well-known/oauth-authorization-server" {
-            return Ok(Some(OAuthHttpResponse {
-                status: 200,
-                content_type: "application/json".to_string(),
-                headers: BTreeMap::new(),
-                body: serde_json::json!({
-                    "issuer": "https://mem.cardo.example",
-                    "token_endpoint": "https://mem.cardo.example/oauth/token"
-                })
-                .to_string(),
-            }));
-        }
-        Ok(None)
-    }
-}
-
-struct TestAiPipe {
-    manifest: ModuleManifest,
-    profiles: Vec<McpProfileConfig>,
-    model_upstream_url: Option<String>,
+/// Minimal wrapper around the real `DefaultPortal` used solely to simulate a slot
+/// self-check failure during hot-reload auto-rollback tests (all 8 production Bagua
+/// slots from `build_default_modules` run for real).
+struct ToggleHealthPortal {
+    inner: Arc<dyn PortalSlot>,
     unhealthy: bool,
 }
 
-impl AiPipeSlot for TestAiPipe {
+#[async_trait]
+impl PortalSlot for ToggleHealthPortal {
     fn manifest(&self) -> &ModuleManifest {
-        &self.manifest
+        self.inner.manifest()
     }
+
     fn health(&self) -> SlotHealth {
         if self.unhealthy {
             SlotHealth::Unhealthy {
-                reason: "simulated unhealthy ai_pipe slot".to_string(),
+                reason: "simulated unhealthy portal slot".to_string(),
             }
         } else {
-            SlotHealth::Healthy
+            self.inner.health()
         }
     }
-    fn match_profile(&self, path: &str) -> Option<McpProfileConfig> {
-        self.profiles.iter().find(|p| p.path == path).cloned()
+
+    fn resolve_groups(&self, tailnet_available: bool) -> Vec<PortalGroupView> {
+        self.inner.resolve_groups(tailnet_available)
     }
-    fn inspect_mcp_request(
+
+    async fn build_hub_snapshot(
         &self,
-        profile_id: &str,
-        _headers: &BTreeMap<String, String>,
-        body: Option<&serde_json::Value>,
-    ) -> McpInspectDecision {
-        let Some(prof) = self.profiles.iter().find(|p| p.id == profile_id) else {
-            return McpInspectDecision::Allow {
-                forwarded_body: body.cloned(),
-                stripped_headers: Vec::new(),
-                injected_headers: BTreeMap::new(),
-                tool_name: None,
-            };
-        };
-        if let Some(b) = body
-            && b.get("method").and_then(|v| v.as_str()) == Some("tools/call")
-        {
-            let name = b
-                .get("params")
-                .and_then(|p| p.get("name"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if prof.deny_tools.iter().any(|d| d == name) {
-                return McpInspectDecision::Block {
-                    err_class: ErrorClass::PolicyBlocked,
-                    http_status: 403,
-                    jsonrpc_error: serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": b.get("id").cloned().unwrap_or(serde_json::Value::Null),
-                        "error": {
-                            "code": -32003,
-                            "message": format!("policy_blocked: tool '{name}' denied"),
-                            "data": { "err_class": "policy_blocked" }
-                        }
-                    }),
-                    reason: format!("tool '{name}' denied"),
-                };
-            }
-        }
-        McpInspectDecision::Allow {
-            forwarded_body: body.cloned(),
-            stripped_headers: prof.strip_headers.clone(),
-            injected_headers: prof.inject_headers.clone(),
-            tool_name: None,
-        }
-    }
-    fn rewrite_mcp_response(
-        &self,
-        profile_id: &str,
-        mut body: serde_json::Value,
-    ) -> McpResponseRewrite {
-        let Some(prof) = self.profiles.iter().find(|p| p.id == profile_id) else {
-            return McpResponseRewrite {
-                body,
-                truncated: false,
-                original_tools_count: None,
-                filtered_tools_count: None,
-            };
-        };
-        let mut orig = None;
-        let mut filtered = None;
-        if let Some(tools) = body
-            .get_mut("result")
-            .and_then(|r| r.get_mut("tools"))
-            .and_then(|t| t.as_array_mut())
-        {
-            orig = Some(tools.len());
-            if !prof.allow_tools.is_empty() {
-                tools.retain(|t| {
-                    t.get("name")
-                        .and_then(|n| n.as_str())
-                        .is_some_and(|name| prof.allow_tools.iter().any(|a| a == name))
-                });
-            }
-            filtered = Some(tools.len());
-        }
-        McpResponseRewrite {
-            body,
-            truncated: false,
-            original_tools_count: orig,
-            filtered_tools_count: filtered,
-        }
-    }
-    fn truncate_text_response(&self, _profile_id: &str, raw: &str) -> (String, bool) {
-        (raw.to_string(), false)
-    }
-    fn route_model(&self, req: &ModelRouteRequest) -> ModelRouteDecision {
-        if req.alias == "cardo/fast-lite"
-            && let Some(ref url) = self.model_upstream_url
-        {
-            if req.effort.as_deref() == Some("high") {
-                return ModelRouteDecision::Deny {
-                    err_class: ErrorClass::PolicyBlocked,
-                    http_status: 403,
-                    reason: "effort 'high' denied on fast-lite".to_string(),
-                };
-            }
-            return ModelRouteDecision::Allow {
-                upstream_id: "mock-model".to_string(),
-                upstream_url: url.clone(),
-                upstream_model: "upstream-fast-v4".to_string(),
-                context_window: 128_000,
-                max_output_tokens: Some(8192),
-                auth_header: None,
-            };
-        }
-        ModelRouteDecision::Deny {
-            err_class: ErrorClass::PolicyBlocked,
-            http_status: 403,
-            reason: "denied in test".to_string(),
-        }
-    }
-    fn ai_connect_snapshot(
-        &self,
-        recent_plans: Vec<ControlPlanSummary>,
-        can_rollback: bool,
-    ) -> AiConnectSnapshot {
-        AiConnectSnapshot {
-            generated_at: Utc::now(),
-            mcp_profiles: Vec::new(),
-            model_contracts: Vec::new(),
-            client_snippets: Vec::new(),
-            recent_plans,
-            control_mcp_path: "/cardo/mcp".to_string(),
-            can_rollback,
-        }
+        active_streams: usize,
+        dropped_events: u64,
+        alerts: Vec<AlertBannerItem>,
+        modules: Vec<ModuleStatusView>,
+        update: UpdateStatusView,
+        tailnet_available: bool,
+    ) -> Result<HubSnapshot> {
+        self.inner
+            .build_hub_snapshot(
+                active_streams,
+                dropped_events,
+                alerts,
+                modules,
+                update,
+                tailnet_available,
+            )
+            .await
     }
 }
 
-struct TestControlMcp {
-    manifest: ModuleManifest,
-    proposed: Mutex<Option<(String, CardoConfig)>>,
-}
-
-#[async_trait]
-impl ControlMcpSlot for TestControlMcp {
-    fn manifest(&self) -> &ModuleManifest {
-        &self.manifest
-    }
-    fn health(&self) -> SlotHealth {
-        SlotHealth::Healthy
-    }
-    async fn handle_call(
-        &self,
-        call: &ControlMcpCall,
-        ctx: &RuntimeContext,
-    ) -> Result<ControlMcpResult> {
-        if call.tool_name.as_deref() == Some("cardo_mutate_test") {
-            let new_yaml = call
-                .arguments
-                .get("yaml")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| anyhow::anyhow!("missing yaml"))?;
-            let new_cfg = CardoConfig::load_from_yaml_str(new_yaml)?;
-            return Ok(ControlMcpResult {
-                ok: true,
-                payload: serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": call.jsonrpc_id,
-                    "result": { "applied": true }
-                }),
-                err_class: ErrorClass::None,
-                mutated_config: Some(new_cfg),
-            });
-        }
-        Ok(ControlMcpResult {
-            ok: true,
-            payload: serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": call.jsonrpc_id,
-                "result": {
-                    "active_streams": ctx.active_streams,
-                    "modules": ctx.modules.len(),
-                }
-            }),
-            err_class: ErrorClass::None,
-            mutated_config: None,
-        })
-    }
-    async fn plan_config(&self, current: &CardoConfig, proposed_yaml: &str) -> Result<PlanReceipt> {
-        let proposed = CardoConfig::load_from_yaml_str(proposed_yaml)?;
-        let diff = diff_configs(current, &proposed);
-        let plan_id = "plan-test-001".to_string();
-        let sha = proposed.canonical_sha256()?;
-        if let Ok(mut guard) = self.proposed.lock() {
-            *guard = Some((plan_id.clone(), proposed));
-        }
-        Ok(PlanReceipt {
-            plan_id,
-            created_at: Utc::now(),
-            expires_at: Utc::now() + chrono::Duration::minutes(10),
-            diff,
-            proposed_sha256: sha,
-        })
-    }
-    async fn apply_plan(
-        &self,
-        plan_id: &str,
-        current: &CardoConfig,
-    ) -> Result<(ApplyReceipt, CardoConfig)> {
-        let guard = self
-            .proposed
-            .lock()
-            .map_err(|_| anyhow::anyhow!("lock poisoned"))?;
-        let Some((id, cfg)) = guard.as_ref() else {
-            anyhow::bail!("no plan staged");
-        };
-        if id != plan_id {
-            anyhow::bail!("unknown plan_id");
-        }
-        let receipt = ApplyReceipt {
-            plan_id: plan_id.to_string(),
-            applied_at: Utc::now(),
-            backup_path: None,
-            old_sha256: current.canonical_sha256()?,
-            new_sha256: cfg.canonical_sha256()?,
-            rolled_back_on_error: false,
-        };
-        Ok((receipt, cfg.clone()))
-    }
-    async fn rollback(&self) -> Result<(RollbackReceipt, CardoConfig)> {
-        anyhow::bail!("delegate rollback to kernel previous_runtime")
-    }
-    fn recent_plans(&self) -> Vec<ControlPlanSummary> {
-        Vec::new()
-    }
-    fn can_rollback(&self) -> bool {
-        false
-    }
-}
-
-fn make_test_builder(token: String, fail_next_ai_pipe_health: Arc<AtomicBool>) -> ModuleBuilder {
+fn make_real_builder_with_health_toggle(fail_next_portal_health: Arc<AtomicBool>) -> ModuleBuilder {
     Arc::new(move |cfg: &CardoConfig, dir: PathBuf| {
         let mods = build_default_modules(cfg, dir)?;
-        let id_manifest = mods.registry().identity.active_manifest();
-        mods.registry().identity.stage(
-            Arc::new(TestIdentity {
-                manifest: id_manifest.clone(),
-                expected_token: token.clone(),
-            }),
-            id_manifest,
-        )?;
-        let _ = mods.registry().identity.commit_staged()?;
-
-        let ai_manifest = mods.registry().ai_pipe.active_manifest();
-        let unhealthy = fail_next_ai_pipe_health.load(Ordering::Acquire);
-        let model_upstream_url = cfg
-            .ai_pipe
-            .upstreams
-            .iter()
-            .find(|u| u.kind == EndpointKind::ModelUpstream)
-            .map(|u| u.url.clone());
-        mods.registry().ai_pipe.stage(
-            Arc::new(TestAiPipe {
-                manifest: ai_manifest.clone(),
-                profiles: cfg.ai_pipe.mcp_profiles.clone(),
-                model_upstream_url,
-                unhealthy,
-            }),
-            ai_manifest,
-        )?;
-        let _ = mods.registry().ai_pipe.commit_staged()?;
-
-        let ctrl_manifest = mods.registry().control_mcp.active_manifest();
-        mods.registry().control_mcp.stage(
-            Arc::new(TestControlMcp {
-                manifest: ctrl_manifest.clone(),
-                proposed: Mutex::new(None),
-            }),
-            ctrl_manifest,
-        )?;
-        let _ = mods.registry().control_mcp.commit_staged()?;
-
+        if fail_next_portal_health.load(Ordering::Acquire) {
+            let portal_manifest = mods.registry().portal.active_manifest();
+            let real_portal: Arc<dyn PortalSlot> = Arc::new(DefaultPortal::new(
+                portal_manifest.clone(),
+                cfg.portal.clone(),
+            ));
+            mods.registry().portal.stage(
+                Arc::new(ToggleHealthPortal {
+                    inner: real_portal,
+                    unhealthy: true,
+                }),
+                portal_manifest,
+            )?;
+            let _ = mods.registry().portal.commit_staged()?;
+        }
         Ok(mods)
     })
 }
@@ -549,12 +259,42 @@ async fn end_to_end_kernel_api_hmac_probe_yang_proxy_sse_and_hot_reload() {
     let hmac_secret = "probe-test-secret-0123456789abcdef";
     write_file_0600(&secret_file, hmac_secret.as_bytes()).unwrap();
 
+    let test_token = "tok-integration-123456".to_string();
+    let bearer_file = tmp.path().join("static-bearer.key");
+    write_file_0600(&bearer_file, test_token.as_bytes()).unwrap();
+    let oauth_pass = tmp.path().join("oauth-pass.key");
+    let oauth_jwt = tmp.path().join("oauth-jwt.key");
+    let oauth_csrf = tmp.path().join("oauth-csrf.key");
+    write_file_0600(&oauth_pass, b"test-oauth-passphrase-12345").unwrap();
+    write_file_0600(&oauth_jwt, b"test-oauth-jwt-secret-0123456789abcdef").unwrap();
+    write_file_0600(&oauth_csrf, b"test-oauth-csrf-secret-0123456789abcdef").unwrap();
+
     let (upstream_addr, upstream_st) = spawn_mock_upstream().await;
 
     let mut cfg = CardoConfig::default();
     cfg.server.data_dir = data_dir.clone();
+    cfg.mesh.tailscale_enabled = false;
     cfg.identity.probe_hmac_secret =
         Some(SecretRef::new(format!("file:{}", secret_file.display())));
+    cfg.identity.static_bearers.push(StaticBearerClient {
+        id: "test-agent".to_string(),
+        token_ref: SecretRef::new(format!("file:{}", bearer_file.display())),
+        scopes: vec!["mcp:tools".to_string(), "models:invoke".to_string()],
+        allowed_routes: Vec::new(),
+    });
+    cfg.identity.oauth21 = Some(OAuth21Config {
+        enabled: true,
+        public_base_url: "https://mem.cardo.example".to_string(),
+        passphrase_ref: SecretRef::new(format!("file:{}", oauth_pass.display())),
+        jwt_secret_ref: SecretRef::new(format!("file:{}", oauth_jwt.display())),
+        csrf_secret_ref: SecretRef::new(format!("file:{}", oauth_csrf.display())),
+        static_client_id: None,
+        static_client_secret_ref: None,
+        allowed_scopes: vec!["mcp:tools".to_string()],
+        access_token_ttl_secs: 3600,
+        refresh_token_ttl_days: 30,
+        state_file: PathBuf::from("oauth-state.json"),
+    });
     cfg.ai_pipe.upstreams.push(AiUpstreamConfig {
         id: "mock-mcp".to_string(),
         kind: EndpointKind::McpUpstream,
@@ -612,8 +352,7 @@ async fn end_to_end_kernel_api_hmac_probe_yang_proxy_sse_and_hot_reload() {
     write_file_0600(&cfg_path, cfg.to_yaml_string().unwrap().as_bytes()).unwrap();
 
     let fail_health = Arc::new(AtomicBool::new(false));
-    let test_token = "tok-integration-123456".to_string();
-    let builder = make_test_builder(test_token.clone(), Arc::clone(&fail_health));
+    let builder = make_real_builder_with_health_toggle(Arc::clone(&fail_health));
 
     let (addr, state, shutdown_tx) =
         spawn_test_server(cfg.clone(), Some(cfg_path.clone()), Some(builder))
@@ -874,6 +613,7 @@ async fn end_to_end_kernel_api_hmac_probe_yang_proxy_sse_and_hot_reload() {
     // 7b. Logical Model Northbound routes (`/v1/models`, `/v1/chat/completions` Allow + Deny)
     let models_resp: serde_json::Value = client
         .get(format!("{base}/v1/models"))
+        .bearer_auth(&test_token)
         .send()
         .await
         .unwrap()
@@ -884,6 +624,7 @@ async fn end_to_end_kernel_api_hmac_probe_yang_proxy_sse_and_hot_reload() {
 
     let denied_effort = client
         .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(&test_token)
         .json(&serde_json::json!({
             "model": "cardo/fast-lite",
             "reasoning_effort": "high",
@@ -896,6 +637,7 @@ async fn end_to_end_kernel_api_hmac_probe_yang_proxy_sse_and_hot_reload() {
 
     let allowed_model = client
         .post(format!("{base}/v1/chat/completions"))
+        .bearer_auth(&test_token)
         .json(&serde_json::json!({
             "model": "cardo/fast-lite",
             "reasoning_effort": "low",
@@ -993,6 +735,37 @@ async fn end_to_end_kernel_api_hmac_probe_yang_proxy_sse_and_hot_reload() {
         .await
         .unwrap();
     assert!(apply_resp.ok);
+    let apply_data = apply_resp.data.unwrap();
+    let backup_path = PathBuf::from(apply_data.backup_path.unwrap());
+    assert!(backup_path.exists());
+    verify_mode_0600(&backup_path).unwrap();
+    // Single-owner backup: ONLY one `snapshot-*.yaml` file created (zero `cardo-config-*.yaml`).
+    let all_backup_entries: Vec<String> = std::fs::read_dir(data_dir.join("backups"))
+        .unwrap()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .collect();
+    assert_eq!(all_backup_entries.len(), 1);
+    assert!(all_backup_entries[0].starts_with("snapshot-"));
+
+    // (c) `recent_plans` MUST survive hot-reload!
+    let ai_after_apply: ApiEnvelope<AiConnectSnapshot> = client
+        .get(format!("{base}/api/ai-connect"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ai_snap = ai_after_apply.data.unwrap();
+    assert!(ai_snap.can_rollback);
+    assert!(
+        ai_snap
+            .recent_plans
+            .iter()
+            .any(|p| p.plan_id == plan_id && p.status == "applied"),
+        "recent_plans must survive ArcSwap hot-reload and preserve applied plan"
+    );
 
     // Immediately after ArcSwap reload: /mcp/hot/v2 -> 200 OK!
     let after = client
@@ -1004,7 +777,31 @@ async fn end_to_end_kernel_api_hmac_probe_yang_proxy_sse_and_hot_reload() {
         .unwrap();
     assert_eq!(after.status(), StatusCode::OK);
 
-    // Self-check failure via Control MCP `/cardo/mcp` must automatically roll back and keep v2 intact!
+    // (b) Self-check failure via REAL Control MCP `cardo_plan_config` + `cardo_apply_plan`
+    // MUST auto-rollback, create ZERO new backups, and NEVER mark the plan `applied`!
+    let mcp_plan_resp: serde_json::Value = client
+        .post(format!("{base}/cardo/mcp"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 70,
+            "method": "tools/call",
+            "params": {
+                "name": "cardo_plan_config",
+                "arguments": { "proposed_yaml": cfg.to_yaml_string().unwrap() }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bad_plan_id = mcp_plan_resp["result"]["structuredContent"]["plan_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let backups_before_failed_apply = list_config_backups(&data_dir).len();
     fail_health.store(true, Ordering::Release);
     let bad_ctrl = client
         .post(format!("{base}/cardo/mcp"))
@@ -1013,8 +810,8 @@ async fn end_to_end_kernel_api_hmac_probe_yang_proxy_sse_and_hot_reload() {
             "id": 7,
             "method": "tools/call",
             "params": {
-                "name": "cardo_mutate_test",
-                "arguments": { "yaml": cfg.to_yaml_string().unwrap() }
+                "name": "cardo_apply_plan",
+                "arguments": { "plan_id": bad_plan_id }
             }
         }))
         .send()
@@ -1024,6 +821,19 @@ async fn end_to_end_kernel_api_hmac_probe_yang_proxy_sse_and_hot_reload() {
     let bad_ctrl_json: serde_json::Value = bad_ctrl.json().await.unwrap();
     assert_eq!(bad_ctrl_json["error"]["data"]["rolled_back_on_error"], true);
     fail_health.store(false, Ordering::Release);
+
+    // Zero phantom backups created on failed self-check, and plan is NOT marked `applied`!
+    assert_eq!(
+        list_config_backups(&data_dir).len(),
+        backups_before_failed_apply
+    );
+    let plans_after_fail = state.runtime.load().modules.control_mcp().recent_plans();
+    let failed_plan = plans_after_fail
+        .iter()
+        .find(|p| p.plan_id == bad_plan_id)
+        .expect("failed plan present in history");
+    assert_ne!(failed_plan.status, "applied");
+    assert_eq!(failed_plan.status, "failed");
 
     // v2 route MUST still be active after failed self-check auto-rollback!
     let still_v2 = client
@@ -1036,6 +846,7 @@ async fn end_to_end_kernel_api_hmac_probe_yang_proxy_sse_and_hot_reload() {
     assert_eq!(still_v2.status(), StatusCode::OK);
 
     // Explicit rollback restores original v1 config (/mcp/hot/v2 returns 404 again)
+    // and consumes the backup so a second rollback returns 409 (zero A <-> B ping-pong!).
     let rb: ApiEnvelope<RollbackReceipt> = client
         .post(format!("{base}/api/control/rollback"))
         .json(&serde_json::json!({}))
@@ -1046,6 +857,15 @@ async fn end_to_end_kernel_api_hmac_probe_yang_proxy_sse_and_hot_reload() {
         .await
         .unwrap();
     assert!(rb.ok);
+    assert!(!state.can_rollback());
+
+    let second_rb = client
+        .post(format!("{base}/api/control/rollback"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(second_rb.status(), StatusCode::CONFLICT);
 
     let after_rb = client
         .post(format!("{base}/mcp/hot/v2"))
@@ -1056,7 +876,579 @@ async fn end_to_end_kernel_api_hmac_probe_yang_proxy_sse_and_hot_reload() {
         .unwrap();
     assert_eq!(after_rb.status(), StatusCode::NOT_FOUND);
 
+    // Verify /cardo/mcp apply records `plan_id` in SQLite config_snapshots and rolls back via cardo_rollback.
+    let mcp_plan_v2: serde_json::Value = client
+        .post(format!("{base}/cardo/mcp"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 71,
+            "method": "tools/call",
+            "params": {
+                "name": "cardo_plan_config",
+                "arguments": { "proposed_yaml": yaml_v2 }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mcp_plan_id = mcp_plan_v2["result"]["structuredContent"]["plan_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mcp_apply: serde_json::Value = client
+        .post(format!("{base}/cardo/mcp"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 72,
+            "method": "tools/call",
+            "params": {
+                "name": "cardo_apply_plan",
+                "arguments": { "plan_id": mcp_plan_id }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        mcp_apply["result"]["structuredContent"]["backup_path"]
+            .as_str()
+            .is_some()
+    );
+    let audit_rows = state.store.recent_config_snapshots(10).unwrap();
+    assert!(
+        audit_rows
+            .iter()
+            .any(|r| r.plan_id.as_deref() == Some(mcp_plan_id.as_str())),
+        "Control MCP apply must record plan_id in SQLite config_snapshots"
+    );
+    let mcp_rb: serde_json::Value = client
+        .post(format!("{base}/cardo/mcp"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 73,
+            "method": "tools/call",
+            "params": { "name": "cardo_rollback", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        mcp_rb["result"]["structuredContent"]["restored_sha256"]
+            .as_str()
+            .is_some()
+    );
+    assert!(!state.can_rollback());
+
     let _ = shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn batch_b2_regressions_guardrails_persistence_diagnostics_proxy_and_live_idlegate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data_dir = tmp.path().join("data");
+    let hmac_file = tmp.path().join("probe.key");
+    let hmac_secret = "b2-probe-secret-0123456789abcdef";
+    write_file_0600(&hmac_file, hmac_secret.as_bytes()).unwrap();
+
+    // --- Regression (a): `allow_apply=false` blocks BOTH `/cardo/mcp` and `/api/control/rollback` ---
+    let mut ro_cfg = CardoConfig::default();
+    ro_cfg.server.data_dir = data_dir.clone();
+    ro_cfg.mesh.tailscale_enabled = false;
+    ro_cfg.control_mcp.allow_apply = false;
+    ro_cfg.identity.probe_hmac_secret =
+        Some(SecretRef::new(format!("file:{}", hmac_file.display())));
+
+    // Plant an active backup snapshot on disk to prove rollback is still strictly blocked when allow_apply=false!
+    let sha = ro_cfg.canonical_sha256().unwrap();
+    cardo_core::config::write_config_backup(&data_dir, &ro_cfg, &sha, 5).unwrap();
+
+    let (ro_addr, ro_state, ro_shutdown) =
+        spawn_test_server(ro_cfg.clone(), None, None).await.unwrap();
+    let ro_base = format!("http://{ro_addr}");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    assert!(!ro_state.can_rollback());
+
+    let http_rb = client
+        .post(format!("{ro_base}/api/control/rollback"))
+        .json(&serde_json::json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_rb.status(), StatusCode::FORBIDDEN);
+    let http_rb_json: serde_json::Value = http_rb.json().await.unwrap();
+    assert_eq!(http_rb_json["error"]["err_class"], "policy_blocked");
+
+    let mcp_rb: serde_json::Value = client
+        .post(format!("{ro_base}/cardo/mcp"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "cardo_rollback", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mcp_rb["error"]["code"], -32003);
+    assert_eq!(mcp_rb["error"]["data"]["err_class"], "policy_blocked");
+    // Backup must remain untouched on disk!
+    assert_eq!(list_config_backups(&data_dir).len(), 1);
+
+    // Seed a stale heartbeat (10 minutes old) & probe log + error pulse into SQLite, then shut down.
+    let stale_ts = Utc::now() - ChronoDuration::seconds(600);
+    ro_state
+        .store
+        .upsert_heartbeat_at(
+            &ProbeHeartbeat {
+                node_id: "dead-edge-01".to_string(),
+                hostname: "dead-edge-01".to_string(),
+                role: "relay".to_string(),
+                tailscale_ip: Some("100.64.0.99".to_string()),
+                cpu_cores: 2,
+                cpu_user_pct: 5.0,
+                cpu_system_pct: 1.0,
+                cpu_steal_pct: 0.2,
+                mem_used_mib: 128,
+                mem_total_mib: 512,
+                mem_avail_mib: 384,
+                load_1m: 0.1,
+                uptime_secs: 1000,
+                rss_kib: Some(4096),
+                disks: Vec::new(),
+                services: Vec::new(),
+                timestamp: stale_ts,
+            },
+            stale_ts,
+        )
+        .unwrap();
+    ro_state
+        .store
+        .insert_probe_logs(&ProbeLogBatch {
+            node_id: "dead-edge-01".to_string(),
+            sent_at: Utc::now(),
+            records: vec![ProbeLogRecord {
+                ts: Utc::now(),
+                service: "sing-box".to_string(),
+                severity: Severity::Critical,
+                message: "edge tunnel timeout".to_string(),
+            }],
+        })
+        .unwrap();
+    ro_state.emit_pulse(StreamEvent {
+        ts: Utc::now(),
+        req_id: "req-diag-unique-1".to_string(),
+        source: "ai_pipe:test".to_string(),
+        endpoint_id: Some("mock-up".to_string()),
+        kind: StreamKind::GatewayPulse,
+        severity: Severity::Critical,
+        status: Some(502),
+        err_class: ErrorClass::UpstreamError,
+        ttft_ms: Some(12),
+        total_ms: Some(25),
+        bytes: Some(0),
+        redacted_summary: "POST /v1/chat/completions upstream body read error".to_string(),
+    });
+    let _ = ro_shutdown.send(());
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    // --- Regressions (d), (e), (f) after fresh restart reading the same `data_dir` ---
+    // Spawn a broken raw TCP server that sends HTTP 200 with Content-Length: 500 then drops socket
+    // after 5 bytes (for Regression (g): `/v1/*` returns 502 instead of silent 200 empty body!).
+    let broken_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let broken_addr = broken_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = broken_listener.accept().await {
+            tokio::spawn(async move {
+                let mut req_buf = [0u8; 2048];
+                let _ = sock.read(&mut req_buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 500\r\nConnection: close\r\n\r\n{\"par",
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    // Spawn an infinite SSE upstream that stays open until dropped (for SSE client-drop test).
+    let sse_started = Arc::new(tokio::sync::Notify::new());
+    let sse_started_bg = Arc::clone(&sse_started);
+    let sse_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let started = Arc::clone(&sse_started_bg);
+            async move {
+                let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(4);
+                tokio::spawn(async move {
+                    let _ = tx
+                        .send(Ok(Bytes::from("data: {\"delta\":\"hi\"}\n\n")))
+                        .await;
+                    started.notify_one();
+                    // Hold stream open until client disconnects and drops rx.
+                    tx.closed().await;
+                });
+                let mut resp = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+                *resp.status_mut() = StatusCode::OK;
+                resp.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                );
+                resp
+            }
+        }),
+    );
+    let sse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sse_addr = sse_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(sse_listener, sse_app).await;
+    });
+
+    let mut cfg2 = CardoConfig::default();
+    cfg2.server.data_dir = data_dir.clone();
+    cfg2.mesh.tailscale_enabled = false;
+    cfg2.mesh.probe_stale_after_secs = 60;
+    cfg2.ai_pipe.upstreams.push(AiUpstreamConfig {
+        id: "broken-model".to_string(),
+        kind: EndpointKind::ModelUpstream,
+        url: format!("http://{broken_addr}/v1"),
+        auth_mode: UpstreamAuthMode::None,
+        auth_header: None,
+        auth_secret_ref: None,
+        disable_keepalive: true,
+        timeout_secs: 5,
+    });
+    cfg2.ai_pipe.upstreams.push(AiUpstreamConfig {
+        id: "sse-model".to_string(),
+        kind: EndpointKind::ModelUpstream,
+        url: format!("http://{sse_addr}/v1"),
+        auth_mode: UpstreamAuthMode::None,
+        auth_header: None,
+        auth_secret_ref: None,
+        disable_keepalive: true,
+        timeout_secs: 5,
+    });
+    cfg2.ai_pipe.model_aliases.push(ModelAliasConfig {
+        alias: "cardo/broken".to_string(),
+        upstream_id: "broken-model".to_string(),
+        upstream_model: "broken-v1".to_string(),
+        context_window: 32_000,
+        max_output_tokens: Some(4096),
+        allowed_efforts: vec!["low".to_string()],
+        denied_efforts: Vec::new(),
+        rpm_limit: None,
+        daily_budget_usd: None,
+        enabled: true,
+        phase_note: "broken upstream test".to_string(),
+    });
+    cfg2.ai_pipe.model_aliases.push(ModelAliasConfig {
+        alias: "cardo/sse".to_string(),
+        upstream_id: "sse-model".to_string(),
+        upstream_model: "sse-v1".to_string(),
+        context_window: 32_000,
+        max_output_tokens: Some(4096),
+        allowed_efforts: vec!["low".to_string()],
+        denied_efforts: Vec::new(),
+        rpm_limit: None,
+        daily_budget_usd: None,
+        enabled: true,
+        phase_note: "sse upstream test".to_string(),
+    });
+
+    let (addr2, state2, shutdown2) = spawn_test_server(cfg2.clone(), None, None).await.unwrap();
+    let base2 = format!("http://{addr2}");
+
+    // (d) Stale SQLite heartbeat MUST remain `reachable: false` after restart AND hot-reload!
+    let net_restart: ApiEnvelope<NetworkSnapshot> = client
+        .get(format!("{base2}/api/network"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dead_node = net_restart
+        .data
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find(|n| n.id == "dead-edge-01")
+        .expect("persisted stale node must appear");
+    assert!(
+        !dead_node.reachable,
+        "stale SQLite heartbeat must NOT resurrect as reachable=true on restart"
+    );
+
+    // Hot-reload config and verify stale heartbeat STILL stays `reachable: false`!
+    let mut cfg2_reloaded = cfg2.clone();
+    cfg2_reloaded.server.max_request_body_bytes = 2048;
+    state2
+        .apply_new_config(cfg2_reloaded, "test_reload", None, None, "test reload")
+        .await
+        .unwrap();
+    let _ = state2.collect_snapshots_once().await;
+    let net_reloaded: ApiEnvelope<NetworkSnapshot> = client
+        .get(format!("{base2}/api/network"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let dead_node_after_reload = net_reloaded
+        .data
+        .unwrap()
+        .nodes
+        .into_iter()
+        .find(|n| n.id == "dead-edge-01")
+        .expect("persisted stale node must survive hot-reload");
+    assert!(
+        !dead_node_after_reload.reachable,
+        "stale SQLite heartbeat must NOT resurrect as reachable=true after hot-reload"
+    );
+
+    // Verify dynamic `server.max_request_body_bytes` hot-reloaded to 2048 bytes rejects 4 KiB body!
+    let big_payload = serde_json::json!({ "yaml": "a".repeat(4096) });
+    let too_big = client
+        .post(format!("{base2}/api/control/plan"))
+        .json(&big_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // (f) `source=probe` MUST hit SQLite after restart (both `/api/logs` and `/cardo/mcp` `cardo_logs_query`)!
+    let probe_logs: ApiEnvelope<LogsResponse> = client
+        .get(format!("{base2}/api/logs?source=probe"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let probe_data = probe_logs.data.unwrap();
+    assert_eq!(probe_data.total_matched, 1);
+    assert_eq!(probe_data.entries[0].source, "probe:dead-edge-01");
+
+    let mcp_logs: serde_json::Value = client
+        .post(format!("{base2}/cardo/mcp"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "cardo_logs_query",
+                "arguments": { "source": "probe", "only_errors": true }
+            }
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        mcp_logs["result"]["structuredContent"]["matched"],
+        serde_json::json!(1)
+    );
+
+    // (e) `/api/diagnostics` MUST have 0 duplicate errors and 0 duplicate pulses!
+    let diag: ApiEnvelope<DiagnosticBundle> = client
+        .get(format!("{base2}/api/diagnostics"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bundle = diag.data.unwrap();
+    assert!(!bundle.recent_errors.is_empty());
+    assert!(!bundle.recent_pulses.is_empty());
+    let mut err_keys = HashSet::new();
+    for e in &bundle.recent_errors {
+        let k = (
+            e.ts.timestamp_millis(),
+            e.source.clone(),
+            e.req_id.clone(),
+            e.message.clone(),
+        );
+        assert!(
+            err_keys.insert(k),
+            "duplicate error in /api/diagnostics: {e:?}"
+        );
+    }
+    let mut pulse_keys = HashSet::new();
+    for p in &bundle.recent_pulses {
+        let k = (
+            p.ts.timestamp_millis(),
+            p.req_id.clone(),
+            p.source.clone(),
+            p.redacted_summary.clone(),
+        );
+        assert!(
+            pulse_keys.insert(k),
+            "duplicate pulse in /api/diagnostics: {p:?}"
+        );
+    }
+
+    // (g1) `/v1/*` MUST return 502 (`upstream_error`) on truncated/broken upstream body (never 200 empty)!
+    let broken_resp = client
+        .post(format!("{base2}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "cardo/broken",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(broken_resp.status(), StatusCode::BAD_GATEWAY);
+    let broken_json: serde_json::Value = broken_resp.json().await.unwrap();
+    assert_eq!(broken_json["error"]["err_class"], "upstream_error");
+
+    // (g2) SSE client drop MUST immediately decrement `active_streams` to 0 AND live daemon
+    // `probe_local_daemon_health` reflects active_streams accurately!
+    let live_idle = probe_local_daemon_health("127.0.0.1", addr2.port())
+        .await
+        .expect("live daemon healthz must respond");
+    assert_eq!(live_idle.active_streams, 0);
+
+    let sse_resp = client
+        .post(format!("{base2}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "cardo/sse",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    sse_started.notified().await;
+    assert_eq!(state2.active_stream_count(), 1);
+
+    let live_busy = probe_local_daemon_health("127.0.0.1", addr2.port())
+        .await
+        .expect("live daemon healthz must respond while SSE active");
+    assert_eq!(live_busy.active_streams, 1);
+    assert!(!live_busy.idle_gate_ready);
+
+    // Drop client response mid-stream -> `tx.closed()` breaks SSE task & drops ActiveStreamGuard immediately!
+    drop(sse_resp);
+    let mut dropped_cleanly = false;
+    for _ in 0..30 {
+        if state2.active_stream_count() == 0 {
+            dropped_cleanly = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        dropped_cleanly,
+        "active_streams must return to 0 promptly after SSE client disconnects"
+    );
+
+    let _ = shutdown2.send(());
+
+    // --- Concurrency / TOCTOU drift regression: competing plans & duplicate apply ---
+    let tmp_race = tempfile::tempdir().unwrap();
+    let mut race_cfg = CardoConfig::default();
+    race_cfg.server.data_dir = tmp_race.path().join("data");
+    race_cfg.mesh.tailscale_enabled = false;
+    let (race_addr, _race_state, race_shutdown) = spawn_test_server(race_cfg.clone(), None, None)
+        .await
+        .unwrap();
+    let race_base = format!("http://{race_addr}");
+
+    let mut cfg_a = race_cfg.clone();
+    cfg_a.server.port = 18111;
+    let mut cfg_b = race_cfg.clone();
+    cfg_b.server.port = 18112;
+
+    let plan_a: ApiEnvelope<PlanReceipt> = client
+        .post(format!("{race_base}/api/control/plan"))
+        .json(&serde_json::json!({ "yaml": cfg_a.to_yaml_string().unwrap() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let plan_b: ApiEnvelope<PlanReceipt> = client
+        .post(format!("{race_base}/api/control/plan"))
+        .json(&serde_json::json!({ "yaml": cfg_b.to_yaml_string().unwrap() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pid_a = plan_a.data.unwrap().plan_id;
+    let pid_b = plan_b.data.unwrap().plan_id;
+
+    let (res_a, res_b) = tokio::join!(
+        client
+            .post(format!("{race_base}/api/control/apply"))
+            .json(&serde_json::json!({ "plan_id": pid_a }))
+            .send(),
+        client
+            .post(format!("{race_base}/api/control/apply"))
+            .json(&serde_json::json!({ "plan_id": pid_b }))
+            .send(),
+    );
+    let ok_a = res_a.unwrap().status().is_success();
+    let ok_b = res_b.unwrap().status().is_success();
+    assert_ne!(
+        ok_a, ok_b,
+        "exactly one of two competing concurrent plans against the same base_sha256 must succeed"
+    );
+    assert_eq!(
+        list_config_backups(&race_cfg.server.data_dir).len(),
+        1,
+        "competing concurrent applies must write exactly ONE backup snapshot"
+    );
+
+    // Concurrent duplicate apply of the exact same plan_id (even for a no-op change)
+    let cur_cfg = _race_state.runtime.load().config.clone();
+    let plan_dup: ApiEnvelope<PlanReceipt> = client
+        .post(format!("{race_base}/api/control/plan"))
+        .json(&serde_json::json!({ "yaml": cur_cfg.to_yaml_string().unwrap() }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let pid_dup = plan_dup.data.unwrap().plan_id;
+    let (dup1, dup2) = tokio::join!(
+        client
+            .post(format!("{race_base}/api/control/apply"))
+            .json(&serde_json::json!({ "plan_id": pid_dup }))
+            .send(),
+        client
+            .post(format!("{race_base}/api/control/apply"))
+            .json(&serde_json::json!({ "plan_id": pid_dup }))
+            .send(),
+    );
+    assert_ne!(
+        dup1.unwrap().status().is_success(),
+        dup2.unwrap().status().is_success(),
+        "concurrent duplicate apply of identical plan_id must succeed at most once"
+    );
+
+    let _ = race_shutdown.send(());
 }
 
 #[test]

@@ -1,7 +1,9 @@
 //! Declarative YAML configuration for Cardo, zero-plaintext secret guard,
 //! bind/conflict validation, and structured configuration diffing.
 
-use crate::crypto::{sha256_hex, verify_ed25519_pubkey_hex, verify_mode_0600};
+use crate::crypto::{
+    ensure_dir_0700, sha256_hex, verify_ed25519_pubkey_hex, verify_mode_0600, write_file_0600,
+};
 use crate::model::{
     Endpoint, EndpointKind, ExposureKind, HealthStatus, Plane, Policy, TransportKind,
 };
@@ -15,6 +17,7 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use url::Url;
 
 // ---------------------------------------------------------------------------
@@ -1724,6 +1727,76 @@ pub fn diff_configs(old: &CardoConfig, new: &CardoConfig) -> ConfigDiff {
         old_sha256,
         new_sha256,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical Single-Owner Config Backup Helpers (`data_dir/backups/snapshot-*.yaml`)
+// ---------------------------------------------------------------------------
+
+static BACKUP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Lists active (unconsumed) `data_dir/backups/snapshot-*.yaml` files sorted oldest-first.
+pub fn list_config_backups(data_dir: &Path) -> Vec<PathBuf> {
+    let backup_dir = data_dir.join("backups");
+    let Ok(entries) = std::fs::read_dir(&backup_dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.file_name()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|n| n.starts_with("snapshot-") && n.ends_with(".yaml"))
+        })
+        .collect();
+    files.sort();
+    files
+}
+
+/// Writes a single `0600` `snapshot-*.yaml` backup inside `0700` `data_dir/backups/`
+/// and prunes older active `snapshot-*.yaml` files beyond `max_backups`.
+pub fn write_config_backup(
+    data_dir: &Path,
+    cfg: &CardoConfig,
+    sha: &str,
+    max_backups: usize,
+) -> Result<PathBuf> {
+    let backup_dir = data_dir.join("backups");
+    ensure_dir_0700(&backup_dir)?;
+    let yaml = cfg.to_yaml_string()?;
+    let ts_ms = chrono::Utc::now().timestamp_millis();
+    let seq = BACKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let sha_short: String = sha.chars().take(12).collect();
+    let file_name = format!("snapshot-{ts_ms:016}-{seq:06}-{sha_short}.yaml");
+    let path = backup_dir.join(file_name);
+    write_file_0600(&path, yaml.as_bytes())?;
+
+    let keep = max_backups.max(1);
+    let mut all = list_config_backups(data_dir);
+    if all.len() > keep {
+        let remove_count = all.len() - keep;
+        for old in all.drain(0..remove_count) {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    Ok(path)
+}
+
+/// Marks a consumed `snapshot-*.yaml` backup as `.yaml.restored` so audit history
+/// stays intact while preventing `A <-> B` rollback ping-pong.
+pub fn consume_config_backup(path: &Path) -> Result<PathBuf> {
+    let archived = path.with_extension("yaml.restored");
+    std::fs::rename(path, &archived).with_context(|| {
+        format!(
+            "failed archiving restored backup {}",
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("backup")
+        )
+    })?;
+    Ok(archived)
 }
 
 #[cfg(test)]

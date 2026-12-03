@@ -11,33 +11,40 @@ use crate::ai_pipe::DefaultAiPipe;
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use cardo_core::CARDO_VERSION;
-use cardo_core::config::{CardoConfig, ConfigDiff, ControlMcpConfig, diff_configs};
+use cardo_core::config::{
+    CardoConfig, ConfigDiff, ControlMcpConfig, diff_configs, list_config_backups,
+};
 use cardo_core::crypto::{ensure_dir_0700, write_file_0600};
-use cardo_core::model::{ControlPlanSummary, ErrorClass, Severity};
+use cardo_core::model::{
+    ControlPlanSummary, ErrorClass, LogQuery, Severity, StreamKind, matches_log_query,
+};
 use cardo_core::module::{
     ApplyReceipt, Capability, CapabilityGuard, ControlMcpCall, ControlMcpResult, ControlMcpSlot,
     ModuleManifest, PlanReceipt, RollbackReceipt, RuntimeContext, SandboxGuard, SlotHealth,
     VaultRefSlot,
 };
 use chrono::{DateTime, Duration, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use uuid::Uuid;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_STORED_PLANS: usize = 64;
+const PLANS_STATE_FILENAME: &str = "control-plans.json";
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 struct StoredPlan {
     plan_id: String,
     created_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
     base_sha256: String,
     proposed_sha256: String,
-    proposed_config: CardoConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    proposed_config: Option<CardoConfig>,
     diff: ConfigDiff,
     status: String,
 }
@@ -73,10 +80,10 @@ pub struct DefaultControlMcp {
     manifest: ModuleManifest,
     guard: CapabilityGuard,
     config: ControlMcpConfig,
-    backup_dir: PathBuf,
+    data_dir: PathBuf,
+    plans_path: PathBuf,
     vault: Arc<dyn VaultRefSlot>,
     plans: RwLock<BTreeMap<String, StoredPlan>>,
-    backup_seq: AtomicU64,
 }
 
 impl DefaultControlMcp {
@@ -87,55 +94,24 @@ impl DefaultControlMcp {
         vault: Arc<dyn VaultRefSlot>,
     ) -> Self {
         let guard = CapabilityGuard::from_manifest(&manifest);
+        let plans_path = data_dir.join(PLANS_STATE_FILENAME);
+        let initial_plans = load_persisted_plans(&plans_path);
         Self {
             manifest,
             guard,
             config,
-            backup_dir: data_dir.join("backups"),
+            data_dir,
+            plans_path,
             vault,
-            plans: RwLock::new(BTreeMap::new()),
-            backup_seq: AtomicU64::new(1),
+            plans: RwLock::new(initial_plans),
         }
     }
 
-    fn list_active_backup_files(&self) -> Vec<PathBuf> {
-        let Ok(entries) = std::fs::read_dir(&self.backup_dir) else {
-            return Vec::new();
-        };
-        let mut files: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_file()
-                    && p.file_name()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|n| n.starts_with("snapshot-") && n.ends_with(".yaml"))
-            })
-            .collect();
-        files.sort();
-        files
-    }
-
-    fn write_backup_snapshot(&self, current: &CardoConfig, sha: &str) -> Result<PathBuf> {
-        ensure_dir_0700(&self.backup_dir)?;
-        let yaml = current.to_yaml_string()?;
-        let ts_ms = Utc::now().timestamp_millis();
-        let seq = self.backup_seq.fetch_add(1, Ordering::Relaxed);
-        let sha_short: String = sha.chars().take(12).collect();
-        let file_name = format!("snapshot-{ts_ms:016}-{seq:06}-{sha_short}.yaml");
-        let path = self.backup_dir.join(file_name);
-        write_file_0600(&path, yaml.as_bytes())?;
-
-        // Prune oldest backups beyond configured retention limit.
-        let keep = self.config.max_backups.max(1);
-        let mut all = self.list_active_backup_files();
-        if all.len() > keep {
-            let remove_count = all.len() - keep;
-            for old in all.drain(0..remove_count) {
-                let _ = std::fs::remove_file(old);
-            }
-        }
-        Ok(path)
+    fn persist_plans_locked(&self, map: &BTreeMap<String, StoredPlan>) -> Result<()> {
+        ensure_dir_0700(&self.data_dir)?;
+        let list: Vec<&StoredPlan> = map.values().collect();
+        let bytes = serde_json::to_vec_pretty(&list).context("failed encoding control plans")?;
+        write_file_0600(&self.plans_path, &bytes)
     }
 
     fn jsonrpc_ok(&self, id: Option<Value>, result: Value) -> Value {
@@ -290,61 +266,52 @@ impl DefaultControlMcp {
     }
 
     fn handle_l1_logs_query(&self, args: &Value, ctx: &RuntimeContext) -> Value {
-        let source_filter = args.get("source").and_then(Value::as_str);
-        let node_filter = args.get("node_id").and_then(Value::as_str);
-        let service_filter = args.get("service").and_then(Value::as_str);
-        let only_errors = args
-            .get("only_errors")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let keyword = args
-            .get("keyword")
-            .and_then(Value::as_str)
-            .map(|s| s.to_ascii_lowercase());
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
             .unwrap_or(100)
             .clamp(1, 500) as usize;
+        let query = LogQuery {
+            source: args
+                .get("source")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            node_id: args
+                .get("node_id")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            service: args
+                .get("service")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            kind: args
+                .get("kind")
+                .and_then(Value::as_str)
+                .and_then(|s| s.trim().parse::<StreamKind>().ok()),
+            only_errors: args
+                .get("only_errors")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            keyword: args
+                .get("keyword")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            since: args
+                .get("since")
+                .and_then(Value::as_str)
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc)),
+            limit,
+        };
 
         let mut filtered: Vec<Value> = ctx
             .recent_logs
             .iter()
-            .filter(|e| {
-                if let Some(s) = source_filter
-                    && !e.source.eq_ignore_ascii_case(s)
-                    && !e
-                        .source
-                        .to_ascii_lowercase()
-                        .starts_with(&format!("{}:", s.to_ascii_lowercase()))
-                {
-                    return false;
-                }
-                if let Some(n) = node_filter
-                    && e.node_id.as_deref() != Some(n)
-                {
-                    return false;
-                }
-                if let Some(svc) = service_filter
-                    && e.service.as_deref() != Some(svc)
-                {
-                    return false;
-                }
-                if only_errors
-                    && !matches!(e.severity, Severity::Warn | Severity::Critical)
-                    && e.err_class == ErrorClass::None
-                    && !e.status.is_some_and(|st| st >= 400)
-                {
-                    return false;
-                }
-                if let Some(ref kw) = keyword
-                    && !e.message.to_ascii_lowercase().contains(kw)
-                    && !e.source.to_ascii_lowercase().contains(kw)
-                {
-                    return false;
-                }
-                true
-            })
+            .filter(|e| matches_log_query(e, &query))
             .take(limit)
             .map(|e| serde_json::to_value(e).unwrap_or(Value::Null))
             .collect();
@@ -401,6 +368,20 @@ impl DefaultControlMcp {
             "snippets": snippets,
         })
     }
+}
+
+fn load_persisted_plans(path: &Path) -> BTreeMap<String, StoredPlan> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return BTreeMap::new();
+    };
+    let Ok(list) = serde_json::from_str::<Vec<StoredPlan>>(&raw) else {
+        return BTreeMap::new();
+    };
+    let mut map = BTreeMap::new();
+    for plan in list {
+        map.insert(plan.plan_id.clone(), plan);
+    }
+    map
 }
 
 #[async_trait]
@@ -701,7 +682,7 @@ impl ControlMcpSlot for DefaultControlMcp {
             expires_at,
             base_sha256,
             proposed_sha256: proposed_sha256.clone(),
-            proposed_config: proposed,
+            proposed_config: Some(proposed),
             diff: diff.clone(),
             status: "pending".to_string(),
         };
@@ -711,15 +692,21 @@ impl ControlMcpSlot for DefaultControlMcp {
                 .plans
                 .write()
                 .map_err(|_| anyhow::anyhow!("control_mcp plans lock poisoned"))?;
-            if map.len() >= MAX_STORED_PLANS
-                && let Some(oldest_key) = map
+            for (k, v) in load_persisted_plans(&self.plans_path) {
+                map.entry(k).or_insert(v);
+            }
+            while map.len() >= MAX_STORED_PLANS {
+                let Some(oldest_key) = map
                     .iter()
                     .min_by_key(|(_, p)| p.created_at)
                     .map(|(k, _)| k.clone())
-            {
+                else {
+                    break;
+                };
                 map.remove(&oldest_key);
             }
             map.insert(plan_id.clone(), stored);
+            self.persist_plans_locked(&map)?;
         }
 
         Ok(PlanReceipt {
@@ -767,26 +754,21 @@ impl ControlMcpSlot for DefaultControlMcp {
                     current_sha
                 );
             }
-            plan.proposed_config.validate()?;
-            (plan.proposed_config.clone(), plan.proposed_sha256.clone())
+            let proposed = plan
+                .proposed_config
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("plan '{plan_id}' payload already finalized"))?;
+            proposed.validate()?;
+            (proposed, plan.proposed_sha256.clone())
         };
 
-        let backup_path = self.write_backup_snapshot(current, &current_sha)?;
-
-        {
-            let mut map = self
-                .plans
-                .write()
-                .map_err(|_| anyhow::anyhow!("control_mcp plans lock poisoned"))?;
-            if let Some(plan) = map.get_mut(plan_id) {
-                plan.status = "applied".to_string();
-            }
-        }
-
+        // Single-owner commit invariant: backup writing, atomic swap, and plan
+        // finalization happen ONLY inside `KernelState::apply_new_config` AFTER
+        // the 8-slot self-check passes.
         let receipt = ApplyReceipt {
             plan_id: plan_id.to_string(),
             applied_at: now,
-            backup_path: Some(backup_path.display().to_string()),
+            backup_path: None,
             old_sha256: current_sha,
             new_sha256: proposed_sha,
             rolled_back_on_error: false,
@@ -802,7 +784,7 @@ impl ControlMcpSlot for DefaultControlMcp {
             bail!("rollback is disabled by control_mcp.allow_apply=false");
         }
 
-        let backups = self.list_active_backup_files();
+        let backups = list_config_backups(&self.data_dir);
         let latest = backups
             .last()
             .cloned()
@@ -814,10 +796,8 @@ impl ControlMcpSlot for DefaultControlMcp {
             .with_context(|| "backup configuration snapshot failed validation")?;
         let restored_sha256 = restored_cfg.canonical_sha256()?;
 
-        // Mark snapshot restored so audit history remains intact while rollback stack advances.
-        let archived = latest.with_extension("yaml.restored");
-        let _ = std::fs::rename(&latest, &archived);
-
+        // Backup archival (`.yaml.restored`) happens inside `KernelState::rollback_config`
+        // ONLY after 8-slot self-check passes so failed rollbacks never consume snapshots.
         let receipt = RollbackReceipt {
             rolled_back_at: Utc::now(),
             restored_from: latest
@@ -828,6 +808,39 @@ impl ControlMcpSlot for DefaultControlMcp {
             restored_sha256,
         };
         Ok((receipt, restored_cfg))
+    }
+
+    fn finalize_plan(&self, plan_id: &str, applied: bool) -> Result<()> {
+        let mut map = self
+            .plans
+            .write()
+            .map_err(|_| anyhow::anyhow!("control_mcp plans lock poisoned"))?;
+        // Merge any plans persisted concurrently by an outgoing RuntimeState before
+        // updating `plan_id` so hot-reload finalization never clobbers concurrent plans.
+        for (k, v) in load_persisted_plans(&self.plans_path) {
+            map.entry(k).or_insert(v);
+        }
+        while map.len() > MAX_STORED_PLANS {
+            let Some(oldest_key) = map
+                .iter()
+                .filter(|(k, _)| k.as_str() != plan_id)
+                .min_by_key(|(_, p)| p.created_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            map.remove(&oldest_key);
+        }
+        if let Some(plan) = map.get_mut(plan_id) {
+            plan.status = if applied {
+                "applied".to_string()
+            } else {
+                "failed".to_string()
+            };
+            plan.proposed_config = None;
+            self.persist_plans_locked(&map)?;
+        }
+        Ok(())
     }
 
     fn recent_plans(&self) -> Vec<ControlPlanSummary> {
@@ -842,7 +855,7 @@ impl ControlMcpSlot for DefaultControlMcp {
     }
 
     fn can_rollback(&self) -> bool {
-        !self.list_active_backup_files().is_empty()
+        self.config.allow_apply && !list_config_backups(&self.data_dir).is_empty()
     }
 }
 
@@ -1066,7 +1079,7 @@ mod tests {
             .to_string();
         assert!(!control.can_rollback());
 
-        // 4. L3 apply plan -> creates 0600 backup, mutates config, rejects re-apply
+        // 4. L3 apply plan validates & emits mutated_config without premature backup/status mutation
         let apply_call = control
             .handle_call(
                 &ControlMcpCall {
@@ -1085,14 +1098,32 @@ mod tests {
             .mutated_config
             .expect("apply must emit new config");
         assert_eq!(applied_cfg.server.port, 18090);
-        let backup_path = PathBuf::from(
-            apply_call.payload["result"]["structuredContent"]["backup_path"]
-                .as_str()
-                .unwrap(),
-        );
+        // No premature backup before kernel commit!
+        assert!(list_config_backups(dir.path()).is_empty());
+        assert!(!control.can_rollback());
+
+        // Simulate kernel atomic commit (single-owner backup + finalize_plan)
+        let base_sha = base_cfg.canonical_sha256().unwrap();
+        let backup_path =
+            cardo_core::config::write_config_backup(dir.path(), &base_cfg, &base_sha, 2).unwrap();
+        control.finalize_plan(&plan_id, true).unwrap();
         assert!(backup_path.exists());
         verify_mode_0600(&backup_path).unwrap();
         assert!(control.can_rollback());
+
+        // Persisted plan history survives fresh DefaultControlMcp reconstruction (hot-reload!)
+        let reloaded = DefaultControlMcp::new(
+            control.manifest().clone(),
+            ControlMcpConfig {
+                max_backups: 2,
+                ..Default::default()
+            },
+            dir.path().to_path_buf(),
+            Arc::clone(&control.vault),
+        );
+        assert_eq!(reloaded.recent_plans().len(), 1);
+        assert_eq!(reloaded.recent_plans()[0].plan_id, plan_id);
+        assert_eq!(reloaded.recent_plans()[0].status, "applied");
 
         // Advance active runtime config
         ctx.config = applied_cfg;
@@ -1113,7 +1144,7 @@ mod tests {
             .unwrap();
         assert!(!reapply.ok);
 
-        // 5. L3 rollback -> restores original port 18080 from 0600 backup
+        // 5. L3 rollback -> reads latest backup; consuming backup clears can_rollback()
         let rb_call = control
             .handle_call(
                 &ControlMcpCall {
@@ -1136,6 +1167,7 @@ mod tests {
             restored_cfg.canonical_sha256().unwrap(),
             base_cfg.canonical_sha256().unwrap()
         );
+        cardo_core::config::consume_config_backup(&backup_path).unwrap();
         assert!(!control.can_rollback());
 
         // 6. Drift detection: plan against base_cfg fails apply if current config changed
@@ -1163,9 +1195,12 @@ mod tests {
                 .await
                 .unwrap();
             let (_rec, applied) = control.apply_plan(&p.plan_id, &cur).await.unwrap();
+            let cur_sha = cur.canonical_sha256().unwrap();
+            cardo_core::config::write_config_backup(dir.path(), &cur, &cur_sha, 2).unwrap();
+            control.finalize_plan(&p.plan_id, true).unwrap();
             cur = applied;
         }
-        assert_eq!(control.list_active_backup_files().len(), 2);
+        assert_eq!(list_config_backups(dir.path()).len(), 2);
     }
 
     #[tokio::test(flavor = "current_thread")]

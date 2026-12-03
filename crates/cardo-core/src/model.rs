@@ -131,7 +131,7 @@ pub enum HealthStatus {
     Unknown,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamKind {
     SystemdLog,
@@ -673,6 +673,104 @@ impl Default for LogQuery {
     }
 }
 
+/// Canonical deduplication key for merged log streams across SQLite and live `LedgerSlot`.
+/// Includes `req_id` so distinct same-millisecond requests never collide, and preserves
+/// line/row `id` when `req_id` is absent (`FileLog` / `SystemdLog` / `ProbeLog`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LogDedupKey {
+    pub ts_ms: i64,
+    pub kind: StreamKind,
+    pub source: String,
+    pub req_id: Option<String>,
+    pub row_id: Option<i64>,
+    pub service: Option<String>,
+    pub message: String,
+}
+
+impl LogEntry {
+    pub fn dedup_key(&self) -> LogDedupKey {
+        LogDedupKey {
+            ts_ms: self.ts.timestamp_millis(),
+            kind: self.kind,
+            source: self.source.clone(),
+            req_id: self.req_id.clone(),
+            row_id: self.id.filter(|_| self.req_id.is_none()),
+            service: self.service.clone(),
+            message: self.message.clone(),
+        }
+    }
+}
+
+/// Returns `true` when `entry` represents an error/warning/non-2xx event.
+pub fn log_entry_is_error(entry: &LogEntry) -> bool {
+    matches!(entry.severity, Severity::Warn | Severity::Critical)
+        || entry.err_class != ErrorClass::None
+        || entry.status.is_some_and(|s| s >= 400)
+}
+
+/// Canonical `LogQuery` predicate shared between in-memory filtering (`DefaultLedger`,
+/// `DefaultControlMcp`) and SQLite `KernelStore::query_logs` parity tests.
+pub fn matches_log_query(entry: &LogEntry, q: &LogQuery) -> bool {
+    if let Some(ref src) = q.source
+        && !src.trim().is_empty()
+    {
+        let s = src.trim();
+        let exact = entry.source.eq_ignore_ascii_case(s);
+        let prefix = entry
+            .source
+            .to_ascii_lowercase()
+            .starts_with(&format!("{}:", s.to_ascii_lowercase()));
+        if !exact && !prefix {
+            return false;
+        }
+    }
+    if let Some(ref node_id) = q.node_id
+        && !node_id.trim().is_empty()
+        && entry.node_id.as_deref() != Some(node_id.trim())
+    {
+        return false;
+    }
+    if let Some(ref service) = q.service
+        && !service.trim().is_empty()
+        && entry.service.as_deref() != Some(service.trim())
+    {
+        return false;
+    }
+    if let Some(kind) = q.kind
+        && entry.kind != kind
+    {
+        return false;
+    }
+    if q.only_errors && !log_entry_is_error(entry) {
+        return false;
+    }
+    if let Some(since) = q.since
+        && entry.ts < since
+    {
+        return false;
+    }
+    if let Some(ref kw) = q.keyword
+        && !kw.trim().is_empty()
+    {
+        let needle = kw.trim().to_ascii_lowercase();
+        let in_msg = entry.message.to_ascii_lowercase().contains(&needle);
+        let in_src = entry.source.to_ascii_lowercase().contains(&needle);
+        let in_svc = entry
+            .service
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains(&needle));
+        let in_req = entry
+            .req_id
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains(&needle));
+        let in_err = entry.err_class.as_str().contains(&needle);
+        if !in_msg && !in_src && !in_svc && !in_req && !in_err {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct LogsResponse {
@@ -928,5 +1026,70 @@ mod tests {
             assert_eq!(serde_json::to_value(ec).unwrap(), ec.as_str());
             assert_eq!(ec.as_str().parse::<ErrorClass>().unwrap(), ec);
         }
+    }
+
+    #[test]
+    fn canonical_matches_log_query_handles_source_prefix_req_id_and_errors() {
+        let now = Utc::now();
+        let entry = LogEntry {
+            id: Some(1),
+            ts: now,
+            req_id: Some("req-abc-999".to_string()),
+            source: "probe:edge-01".to_string(),
+            node_id: Some("edge-01".to_string()),
+            service: Some("sing-box".to_string()),
+            kind: StreamKind::ProbeLog,
+            severity: Severity::Warn,
+            status: Some(502),
+            err_class: ErrorClass::UpstreamError,
+            ttft_ms: None,
+            total_ms: None,
+            bytes: None,
+            message: "upstream 100%_retry failed".to_string(),
+        };
+
+        assert!(log_entry_is_error(&entry));
+        assert!(matches_log_query(
+            &entry,
+            &LogQuery {
+                source: Some("PROBE".to_string()),
+                ..Default::default()
+            }
+        ));
+        assert!(matches_log_query(
+            &entry,
+            &LogQuery {
+                source: Some("probe:edge-01".to_string()),
+                ..Default::default()
+            }
+        ));
+        assert!(!matches_log_query(
+            &entry,
+            &LogQuery {
+                source: Some("prob".to_string()),
+                ..Default::default()
+            }
+        ));
+        assert!(matches_log_query(
+            &entry,
+            &LogQuery {
+                keyword: Some("REQ-ABC-999".to_string()),
+                ..Default::default()
+            }
+        ));
+        assert!(matches_log_query(
+            &entry,
+            &LogQuery {
+                keyword: Some("100%_retry".to_string()),
+                ..Default::default()
+            }
+        ));
+        assert!(!matches_log_query(
+            &entry,
+            &LogQuery {
+                keyword: Some("100Xretry".to_string()),
+                ..Default::default()
+            }
+        ));
     }
 }

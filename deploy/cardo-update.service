@@ -1,6 +1,14 @@
 # Cardo Idle-Aware Signed Incremental Self-Updater oneshot service template
-# Runs inside the configured idle window (e.g. 03:00-05:00 UTC) and defers
-# automatically whenever active_streams > 0 or a config transaction is active.
+# Runs inside the configured idle window (e.g. 03:00-05:00 UTC).
+# Passing `--config` instructs `cardo self-update --apply` to query the running
+# local daemon's `/healthz` endpoint and automatically defer whenever
+# `active_streams > 0` or `idle_gate_ready == false`.
+#
+# Post-restart verification:
+#   After restarting `cardo.service`, check `GET /healthz` (`status == "ok"` and
+#   `modules_healthy == true`). If the new binary fails post-restart health check,
+#   restore the `.bak` snapshot immediately via:
+#     /usr/local/bin/cardo self-update --rollback --config /etc/cardo/cardo.yaml
 
 [Unit]
 Description=Cardo Idle-Aware Signed Self-Update Check & Apply

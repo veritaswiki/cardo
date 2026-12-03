@@ -424,7 +424,15 @@ impl MeshSlot for DefaultMesh {
     }
 
     fn ingest_probe_heartbeat(&self, heartbeat: ProbeHeartbeat) -> Result<()> {
-        self.ingest_probe_heartbeat_at(heartbeat, Utc::now())
+        DefaultMesh::ingest_probe_heartbeat_at(self, heartbeat, Utc::now())
+    }
+
+    fn ingest_probe_heartbeat_at(
+        &self,
+        heartbeat: ProbeHeartbeat,
+        received_at: DateTime<Utc>,
+    ) -> Result<()> {
+        DefaultMesh::ingest_probe_heartbeat_at(self, heartbeat, received_at)
     }
 
     async fn network_snapshot(

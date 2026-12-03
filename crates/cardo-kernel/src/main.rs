@@ -7,8 +7,8 @@ use cardo_core::redact::{redact_json_value, redact_text};
 use cardo_kernel::run_server;
 use cardo_kernel::state::KernelState;
 use cardo_kernel::updater::{
-    PackReleaseParams, SelfUpdateOptions, current_platform, pack_signed_release, run_self_update,
-    verify_module_manifest_file,
+    PackReleaseParams, SelfUpdateOptions, current_platform, pack_signed_release,
+    probe_local_daemon_health, run_self_update, verify_module_manifest_file,
 };
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
@@ -294,12 +294,16 @@ fn handle_validate(args: ValidateArgs) -> Result<()> {
 }
 
 async fn handle_self_update(args: SelfUpdateArgs) -> Result<()> {
-    let (mut update_cfg, enforce_0600) = match args.config.as_ref() {
+    let (mut update_cfg, enforce_0600, local_server_addr) = match args.config.as_ref() {
         Some(path) => {
             let cfg = CardoConfig::load_from_file(path)?;
-            (cfg.update, cfg.vault.enforce_mode_0600)
+            (
+                cfg.update,
+                cfg.vault.enforce_mode_0600,
+                Some((cfg.server.bind_host, cfg.server.port)),
+            )
         }
-        None => (UpdateConfig::default(), true),
+        None => (UpdateConfig::default(), true, None),
     };
     if let Some(repo) = args.repo {
         update_cfg.repo = repo;
@@ -321,6 +325,25 @@ async fn handle_self_update(args: SelfUpdateArgs) -> Result<()> {
         .or_else(|| std::env::var("CARDO_GITHUB_TOKEN").ok())
         .or_else(|| std::env::var("GITHUB_TOKEN").ok());
 
+    // Query running local daemon `/healthz` when `--config` is provided so `IdleGate`
+    // reflects real-time `active_streams` and `idle_gate_ready` instead of optimistic defaults.
+    let (active_streams, idle_for_secs, config_tx_active) = if !args.rollback
+        && !args.force_idle
+        && let Some((ref bind_host, port)) = local_server_addr
+        && let Some(live) = probe_local_daemon_health(bind_host, port).await
+    {
+        if live.active_streams > 0 {
+            (live.active_streams, 0, false)
+        } else if !live.idle_gate_ready {
+            // Live daemon reports not idle-ready (e.g., recent activity or active config tx).
+            (0, 0, update_cfg.min_idle_secs == 0)
+        } else {
+            (0, u64::MAX, false)
+        }
+    } else {
+        (0, u64::MAX, false)
+    };
+
     let check_only = args.check || (!args.apply && !args.rollback);
     let outcome = run_self_update(&SelfUpdateOptions {
         component: "cardo".to_string(),
@@ -331,9 +354,9 @@ async fn handle_self_update(args: SelfUpdateArgs) -> Result<()> {
         rollback: args.rollback,
         bin_path: args.bin_path,
         force_idle: args.force_idle,
-        active_streams: 0,
-        idle_for_secs: u64::MAX,
-        config_tx_active: false,
+        active_streams,
+        idle_for_secs,
+        config_tx_active,
         github_token,
         verify_staged_binary: true,
     })

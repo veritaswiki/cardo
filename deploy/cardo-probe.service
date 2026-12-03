@@ -12,6 +12,7 @@ Wants=network-online.target
 Type=simple
 User=cardo-probe
 Group=cardo-probe
+SupplementaryGroups=systemd-journal
 UMask=0077
 Environment=RUST_LOG=cardo_probe=info
 EnvironmentFile=-/etc/cardo/cardo-probe.env

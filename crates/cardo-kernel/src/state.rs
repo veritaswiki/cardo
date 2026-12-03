@@ -6,34 +6,56 @@ use crate::store::{KernelStore, MetricPoint};
 use crate::updater::build_update_status_view;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
-use cardo_core::config::{CardoConfig, SecretRef};
+use cardo_core::config::{
+    CardoConfig, SecretRef, consume_config_backup, list_config_backups, write_config_backup,
+};
 use cardo_core::crypto::{ReplayGuard, ensure_dir_0700, write_file_0600};
 use cardo_core::model::{
     AlertBannerItem, DiagnosticBundle, ErrorClass, HubSnapshot, LogEntry, LogQuery, LogsResponse,
-    NetworkSnapshot, NodeSource, NodeStatus, ProbeHeartbeat, Severity, StreamEvent, StreamKind,
-    UpdateStatusView,
+    NetworkSnapshot, NodeSource, Severity, StreamEvent, StreamKind, UpdateStatusView,
 };
-use cardo_core::module::{RuntimeContext, SlotHealth};
+use cardo_core::module::{RollbackReceipt, RuntimeContext, SlotHealth};
 use cardo_core::redact::{redact_json_value, redact_text};
 use cardo_modules::{CardoModules, build_default_modules};
-use chrono::{DateTime, Utc};
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use chrono::Utc;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex as TokioMutex, mpsc};
+use std::time::{Duration, Instant};
+use tokio::sync::{Mutex as TokioMutex, mpsc, watch};
 use tracing::{info, warn};
 
-const MAX_RECENT_PULSES: usize = 256;
-
 pub type ModuleBuilder = Arc<dyn Fn(&CardoConfig, PathBuf) -> Result<CardoModules> + Send + Sync>;
+
+/// Typed failure classification for `KernelState::rollback_config` so HTTP and
+/// Control MCP callers map policy blocks, missing backups, and self-check errors consistently.
+#[derive(Debug, Clone)]
+pub enum RollbackError {
+    PolicyBlocked(String),
+    Unavailable(String),
+    SelfCheckFailed(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for RollbackError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PolicyBlocked(m)
+            | Self::Unavailable(m)
+            | Self::SelfCheckFailed(m)
+            | Self::Internal(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for RollbackError {}
 
 /// Immutable Yang-plane snapshot swapped atomically via `ArcSwap`.
 pub struct RuntimeState {
     pub config: CardoConfig,
     pub modules: CardoModules,
-    pub loaded_at: DateTime<Utc>,
+    pub loaded_at: chrono::DateTime<Utc>,
     pub config_sha256: String,
 }
 
@@ -50,27 +72,35 @@ impl RuntimeState {
 }
 
 /// RAII guard tracking an active Yang-plane request or SSE stream.
-/// Decrements `active_streams` and updates `last_activity_epoch` on drop.
+/// Decrements `active_streams` and updates monotonic `last_activity_offset_ms` on drop.
 pub struct ActiveStreamGuard {
     active_streams: Arc<AtomicUsize>,
-    last_activity_epoch: Arc<AtomicU64>,
+    boot_instant: Instant,
+    last_activity_offset_ms: Arc<AtomicU64>,
 }
 
 impl ActiveStreamGuard {
-    pub fn acquire(active_streams: Arc<AtomicUsize>, last_activity_epoch: Arc<AtomicU64>) -> Self {
+    pub fn acquire(
+        active_streams: Arc<AtomicUsize>,
+        boot_instant: Instant,
+        last_activity_offset_ms: Arc<AtomicU64>,
+    ) -> Self {
         active_streams.fetch_add(1, Ordering::AcqRel);
-        last_activity_epoch.store(now_epoch_secs(), Ordering::Release);
+        last_activity_offset_ms.store(boot_instant.elapsed().as_millis() as u64, Ordering::Release);
         Self {
             active_streams,
-            last_activity_epoch,
+            boot_instant,
+            last_activity_offset_ms,
         }
     }
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
-        self.last_activity_epoch
-            .store(now_epoch_secs(), Ordering::Release);
+        self.last_activity_offset_ms.store(
+            self.boot_instant.elapsed().as_millis() as u64,
+            Ordering::Release,
+        );
         self.active_streams.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -92,18 +122,11 @@ impl Drop for ConfigTxGuard {
     }
 }
 
-pub fn now_epoch_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 pub struct KernelState {
     pub runtime: Arc<ArcSwap<RuntimeState>>,
-    pub previous_runtime: RwLock<Option<Arc<RuntimeState>>>,
     pub active_streams: Arc<AtomicUsize>,
-    pub last_activity_epoch: Arc<AtomicU64>,
+    boot_instant: Instant,
+    pub last_activity_offset_ms: Arc<AtomicU64>,
     pub dropped_events: Arc<AtomicU64>,
     pub config_tx_active: Arc<AtomicBool>,
     pub config_tx_lock: TokioMutex<()>,
@@ -112,8 +135,8 @@ pub struct KernelState {
     pub store: Arc<KernelStore>,
     pub replay_guard: Arc<ReplayGuard>,
     pub pulse_tx: mpsc::Sender<StreamEvent>,
-    pub recent_pulses: Arc<RwLock<VecDeque<StreamEvent>>>,
-    pub heartbeats: Arc<RwLock<HashMap<String, ProbeHeartbeat>>>,
+    shutdown_tx: watch::Sender<bool>,
+    pulse_shutdown_tx: watch::Sender<bool>,
     pub hub_snapshot: Arc<RwLock<Option<HubSnapshot>>>,
     pub network_snapshot: Arc<RwLock<Option<NetworkSnapshot>>>,
     pub update_status: Arc<RwLock<UpdateStatusView>>,
@@ -148,8 +171,8 @@ impl KernelState {
 
         let initial_hbs = store.load_heartbeats().unwrap_or_default();
         let modules = (module_builder)(&config, data_dir.clone())?;
-        for hb in initial_hbs.values() {
-            let _ = modules.mesh().ingest_probe_heartbeat(hb.clone());
+        for (hb, received_at) in initial_hbs.into_values() {
+            let _ = modules.mesh().ingest_probe_heartbeat_at(hb, received_at);
         }
 
         let initial_rt = Arc::new(RuntimeState::new(config.clone(), modules)?);
@@ -165,12 +188,8 @@ impl KernelState {
 
         let pulse_cap = config.server.pulse_channel_capacity.max(1);
         let (pulse_tx, pulse_rx) = mpsc::channel::<StreamEvent>(pulse_cap);
-
-        let initial_pulses: VecDeque<StreamEvent> = store
-            .recent_pulses(MAX_RECENT_PULSES)
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
+        let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+        let (pulse_shutdown_tx, _pulse_shutdown_rx) = watch::channel(false);
 
         // Dedicated non-keepalive loopback client eliminates ECONNRESET 502 races
         // against local MCP/model upstreams with short idle timeouts.
@@ -182,18 +201,18 @@ impl KernelState {
             .context("failed building non-keepalive proxy HTTP client")?;
 
         let keepalive_client = reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(Duration::from_secs(10))
             .build()
             .context("failed building keepalive proxy HTTP client")?;
 
-        let now_epoch = now_epoch_secs();
         let initial_update = build_update_status_view(&config.update, 0, 0, false, None, None);
 
         let state = Arc::new(Self {
             runtime: Arc::new(ArcSwap::from(initial_rt)),
-            previous_runtime: RwLock::new(None),
             active_streams: Arc::new(AtomicUsize::new(0)),
-            last_activity_epoch: Arc::new(AtomicU64::new(now_epoch)),
+            boot_instant: Instant::now(),
+            last_activity_offset_ms: Arc::new(AtomicU64::new(0)),
             dropped_events: Arc::new(AtomicU64::new(0)),
             config_tx_active: Arc::new(AtomicBool::new(false)),
             config_tx_lock: TokioMutex::new(()),
@@ -202,8 +221,8 @@ impl KernelState {
             store,
             replay_guard: Arc::new(ReplayGuard::new(config.identity.probe_replay_window_secs)),
             pulse_tx,
-            recent_pulses: Arc::new(RwLock::new(initial_pulses)),
-            heartbeats: Arc::new(RwLock::new(initial_hbs)),
+            shutdown_tx,
+            pulse_shutdown_tx,
             hub_snapshot: Arc::new(RwLock::new(None)),
             network_snapshot: Arc::new(RwLock::new(None)),
             update_status: Arc::new(RwLock::new(initial_update)),
@@ -215,10 +234,39 @@ impl KernelState {
         Ok((state, pulse_rx))
     }
 
+    /// Runs a blocking SQLite `KernelStore` operation on Tokio's dedicated blocking pool
+    /// so async Yin/Yang worker threads never stall on SQLite I/O or mutex locks.
+    pub async fn with_store<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&KernelStore) -> Result<T> + Send + 'static,
+    {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || f(&store))
+            .await
+            .context("sqlite worker task panicked")?
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn trigger_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Signals the Yin-plane pulse consumer to drain all remaining queued pulses
+    /// and exit. MUST only be called AFTER HTTP/SSE streams have finished emitting
+    /// their final `StreamEvent`s so zero final pulses are lost on shutdown.
+    pub fn trigger_pulse_shutdown(&self) {
+        let _ = self.pulse_shutdown_tx.send(true);
+    }
+
     pub fn acquire_stream_guard(&self) -> ActiveStreamGuard {
         ActiveStreamGuard::acquire(
             Arc::clone(&self.active_streams),
-            Arc::clone(&self.last_activity_epoch),
+            self.boot_instant,
+            Arc::clone(&self.last_activity_offset_ms),
         )
     }
 
@@ -234,8 +282,9 @@ impl KernelState {
         if self.active_stream_count() > 0 {
             return 0;
         }
-        let last = self.last_activity_epoch.load(Ordering::Acquire);
-        now_epoch_secs().saturating_sub(last)
+        let now_ms = self.boot_instant.elapsed().as_millis() as u64;
+        let last_ms = self.last_activity_offset_ms.load(Ordering::Acquire);
+        now_ms.saturating_sub(last_ms) / 1000
     }
 
     pub fn is_config_tx_active(&self) -> bool {
@@ -252,29 +301,68 @@ impl KernelState {
     }
 
     /// Spawns the Yin-plane bounded pulse consumer task that persists pulses to
-    /// `LedgerSlot` and SQLite without ever blocking Yang requests.
+    /// the canonical SQLite `KernelStore` via `spawn_blocking` and flushes all
+    /// remaining buffered pulses cleanly on shutdown.
     pub fn spawn_pulse_consumer(
         self: &Arc<Self>,
         mut pulse_rx: mpsc::Receiver<StreamEvent>,
     ) -> tokio::task::JoinHandle<()> {
-        let state = Arc::clone(self);
-        tokio::spawn(async move {
-            while let Some(mut ev) = pulse_rx.recv().await {
-                let rt = state.runtime.load();
-                ev.redacted_summary = rt.modules.vault_ref().redact_text(&ev.redacted_summary);
+        let runtime = Arc::clone(&self.runtime);
+        let store = Arc::clone(&self.store);
+        let mut pulse_shutdown_rx = self.pulse_shutdown_tx.subscribe();
 
-                if let Err(err) = rt.modules.ledger().record_pulse(ev.clone()) {
-                    warn!(error = %redact_text(&err.to_string()), "ledger record_pulse failed");
-                }
-                if let Err(err) = state.store.insert_stream_event(&ev) {
-                    warn!(error = %redact_text(&err.to_string()), "sqlite insert_stream_event failed");
-                }
-                if let Ok(mut buf) = state.recent_pulses.write() {
-                    buf.push_front(ev);
-                    while buf.len() > MAX_RECENT_PULSES {
-                        buf.pop_back();
+        tokio::spawn(async move {
+            async fn persist_one(
+                runtime: &Arc<ArcSwap<RuntimeState>>,
+                store: &Arc<KernelStore>,
+                mut ev: StreamEvent,
+            ) {
+                let (node_id, redacted) = {
+                    let rt = runtime.load();
+                    (
+                        rt.config.mesh.node_id.clone(),
+                        rt.modules.vault_ref().redact_text(&ev.redacted_summary),
+                    )
+                };
+                ev.redacted_summary = redacted;
+                let store_bg = Arc::clone(store);
+                let res = tokio::task::spawn_blocking(move || {
+                    store_bg.insert_stream_event(&ev, Some(&node_id))
+                })
+                .await;
+                match res {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        warn!(error = %redact_text(&err.to_string()), "sqlite insert_stream_event failed");
+                    }
+                    Err(err) => {
+                        warn!(error = %redact_text(&err.to_string()), "sqlite pulse worker panicked");
                     }
                 }
+            }
+
+            if !*pulse_shutdown_rx.borrow_and_update() {
+                loop {
+                    tokio::select! {
+                        biased;
+                        maybe_ev = pulse_rx.recv() => {
+                            let Some(ev) = maybe_ev else {
+                                break;
+                            };
+                            persist_one(&runtime, &store, ev).await;
+                        }
+                        changed = pulse_shutdown_rx.changed() => {
+                            if changed.is_err() || *pulse_shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Always drain all remaining buffered pulses into SQLite before exiting.
+            while let Ok(ev) = pulse_rx.try_recv() {
+                persist_one(&runtime, &store, ev).await;
             }
         })
     }
@@ -288,7 +376,7 @@ impl KernelState {
             _ => rt.modules.ingress().list_routes(),
         };
 
-        let mut net_snap = match rt
+        let net_snap = match rt
             .modules
             .mesh()
             .network_snapshot(ingress_routes.clone())
@@ -308,11 +396,8 @@ impl KernelState {
             }
         };
 
-        // Ensure persisted probe heartbeats appear in NetworkSnapshot even before Wave 3 MeshSlot replaces stubs.
-        merge_persisted_heartbeats(&rt.config, &self.heartbeats, &mut net_snap);
-
         let modules = rt.modules.status_views();
-        let alerts = evaluate_runtime_alerts(&rt.config, &net_snap, &modules);
+        let alerts = evaluate_runtime_alerts(&rt.config, &net_snap);
 
         let update_view = build_update_status_view(
             &rt.config.update,
@@ -399,9 +484,20 @@ impl KernelState {
                     .rss_kib
                     .or_else(cardo_core::telemetry::read_self_rss_kib),
             };
-            if let Err(err) = self.store.insert_metric_point(&pt) {
+            let now = Utc::now();
+            if let Err(err) = self
+                .with_store(move |s| {
+                    s.insert_metric_point(&pt)?;
+                    let _ = s.prune_expired(now)?;
+                    Ok(())
+                })
+                .await
+            {
                 warn!(error = %redact_text(&err.to_string()), "failed persisting metric point");
             }
+        } else {
+            let now = Utc::now();
+            let _ = self.with_store(move |s| s.prune_expired(now)).await;
         }
 
         if let Ok(mut guard) = self.network_snapshot.write() {
@@ -425,51 +521,54 @@ impl KernelState {
         })
     }
 
-    /// Queries merged, deduplicated redacted logs from both `LedgerSlot` and SQLite store.
+    /// Queries merged, deduplicated redacted logs from canonical SQLite `KernelStore`
+    /// and live `LedgerSlot` (tailed local files & journalctl).
     pub async fn query_merged_logs(&self, query: &LogQuery) -> Result<LogsResponse> {
         let rt = self.runtime.load();
         let max_limit = rt.config.ledger.max_query_limit.max(1);
         let effective_limit = query.limit.clamp(1, max_limit);
 
         let slot_res = rt.modules.ledger().query_logs(query).await.ok();
-        let store_res = self.store.query_logs(query, max_limit)?;
+        let query_owned = query.clone();
+        let store_res = self
+            .with_store(move |s| s.query_logs(&query_owned, max_limit))
+            .await?;
 
         let mut available_sources: BTreeSet<String> =
             store_res.available_sources.into_iter().collect();
         let mut combined: Vec<LogEntry> = Vec::new();
-        let mut seen: HashSet<(i64, String, String)> = HashSet::new();
-
-        if let Some(sr) = slot_res {
-            for s in sr.available_sources {
-                available_sources.insert(s);
-            }
-            for mut entry in sr.entries {
-                entry.message = redact_text(&entry.message);
-                let key = (
-                    entry.ts.timestamp_millis(),
-                    entry.source.clone(),
-                    entry.message.clone(),
-                );
-                if seen.insert(key) {
-                    combined.push(entry);
-                }
-            }
-        }
+        let mut seen: HashSet<cardo_core::model::LogDedupKey> = HashSet::new();
 
         for entry in store_res.entries {
-            let key = (
-                entry.ts.timestamp_millis(),
-                entry.source.clone(),
-                entry.message.clone(),
-            );
-            if seen.insert(key) {
+            if seen.insert(entry.dedup_key()) {
                 combined.push(entry);
             }
         }
 
+        let mut slot_total_matched = 0usize;
+        let mut slot_overlap = 0usize;
+        if let Some(sr) = slot_res {
+            slot_total_matched = sr.total_matched;
+            for s in sr.available_sources {
+                available_sources.insert(s);
+            }
+            for mut entry in sr.entries {
+                entry.message = rt.modules.vault_ref().redact_text(&entry.message);
+                entry.message = redact_text(&entry.message);
+                if seen.insert(entry.dedup_key()) {
+                    combined.push(entry);
+                } else {
+                    slot_overlap += 1;
+                }
+            }
+        }
+
         combined.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| b.id.cmp(&a.id)));
-        let total_matched = combined.len().max(store_res.total_matched);
-        let truncated = combined.len() > effective_limit || store_res.truncated;
+        let total_matched = store_res
+            .total_matched
+            .saturating_add(slot_total_matched.saturating_sub(slot_overlap))
+            .max(combined.len());
+        let truncated = total_matched > effective_limit || store_res.truncated;
         combined.truncate(effective_limit);
 
         Ok(LogsResponse {
@@ -483,6 +582,19 @@ impl KernelState {
 
     /// Builds a `RuntimeContext` snapshot for `ControlMcpSlot` and `LedgerSlot::export_diagnostics`.
     pub async fn build_runtime_context(&self) -> RuntimeContext {
+        self.build_runtime_context_for_logs(Some(LogQuery {
+            limit: 100,
+            ..LogQuery::default()
+        }))
+        .await
+    }
+
+    /// Builds a `RuntimeContext` with an optional custom `LogQuery` (allowing `cardo_logs_query`
+    /// to query the full merged SQLite + Ledger store instead of a truncated 100-row slice).
+    pub async fn build_runtime_context_for_logs(
+        &self,
+        log_query: Option<LogQuery>,
+    ) -> RuntimeContext {
         let rt = self.runtime.load();
         let hub_snapshot = self.hub_snapshot.read().ok().and_then(|g| g.clone());
         let network_snapshot = self.network_snapshot.read().ok().and_then(|g| g.clone());
@@ -493,19 +605,17 @@ impl KernelState {
                 .ai_pipe()
                 .ai_connect_snapshot(recent_plans, can_rollback),
         );
-        let recent_logs = self
-            .query_merged_logs(&LogQuery {
-                limit: 100,
-                ..LogQuery::default()
-            })
-            .await
-            .map(|r| r.entries)
-            .unwrap_or_default();
+        let recent_logs = match log_query {
+            Some(q) => self
+                .query_merged_logs(&q)
+                .await
+                .map(|r| r.entries)
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
         let recent_pulses = self
-            .recent_pulses
-            .read()
-            .ok()
-            .map(|buf| buf.iter().take(100).cloned().collect())
+            .with_store(|s| s.recent_pulses(100))
+            .await
             .unwrap_or_default();
         let modules = rt.modules.status_views();
 
@@ -525,7 +635,13 @@ impl KernelState {
     /// Exports a fully redacted diagnostic bundle safe to share with any AI agent.
     pub async fn export_redacted_diagnostics(&self) -> Result<DiagnosticBundle> {
         let rt = self.runtime.load();
-        let ctx = self.build_runtime_context().await;
+        let ctx = self
+            .build_runtime_context_for_logs(Some(LogQuery {
+                only_errors: true,
+                limit: 100,
+                ..LogQuery::default()
+            }))
+            .await;
         let mut bundle = rt.modules.ledger().export_diagnostics(&ctx).await?;
 
         if bundle.nodes.is_empty()
@@ -537,17 +653,6 @@ impl KernelState {
             && let Some(ref hub) = ctx.hub_snapshot
         {
             bundle.alerts = hub.alerts.clone();
-        }
-        if bundle.recent_errors.is_empty() {
-            bundle.recent_errors = self
-                .query_merged_logs(&LogQuery {
-                    only_errors: true,
-                    limit: 50,
-                    ..LogQuery::default()
-                })
-                .await
-                .map(|r| r.entries)
-                .unwrap_or_default();
         }
         let bundle_base = if bundle.overall == Severity::Unknown {
             Severity::Ok
@@ -567,47 +672,15 @@ impl KernelState {
 
     pub fn can_rollback(&self) -> bool {
         let rt = self.runtime.load();
-        if rt.modules.control_mcp().can_rollback() {
-            return true;
-        }
-        if self
-            .previous_runtime
-            .read()
-            .ok()
-            .is_some_and(|g| g.is_some())
-        {
-            return true;
-        }
-        self.store
-            .latest_previous_config_yaml(&rt.config_sha256)
-            .ok()
-            .flatten()
-            .is_some()
+        rt.config.control_mcp.allow_apply && !list_config_backups(&self.data_dir).is_empty()
     }
 
-    /// Atomically builds a new `RuntimeState`, runs a mandatory self-check on all 8
-    /// Bagua slots, persists a `0600` backup + active config (if configured), swaps
-    /// `ArcSwap<RuntimeState>`, and automatically rolls back on any failure.
-    pub async fn apply_new_config(
-        &self,
-        new_cfg: CardoConfig,
-        action: &str,
-        plan_id: Option<&str>,
-        summary: &str,
-    ) -> Result<(String, String, Option<String>)> {
-        let _tx_lock = self.config_tx_lock.lock().await;
-        let _tx_flag = ConfigTxGuard::acquire(Arc::clone(&self.config_tx_active));
+    async fn build_and_verify_runtime(&self, cfg: &CardoConfig) -> Result<Arc<RuntimeState>> {
+        cfg.validate()
+            .context("configuration failed validation before hot-reload")?;
 
-        new_cfg
-            .validate()
-            .context("new configuration failed validation before hot-reload")?;
-
-        let old_rt = self.runtime.load_full();
-        let old_sha = old_rt.config_sha256.clone();
-
-        // Build candidate modules & run self-check BEFORE touching active ArcSwap.
-        let new_modules = (self.module_builder)(&new_cfg, self.data_dir.clone())
-            .context("failed constructing modules for new configuration")?;
+        let new_modules = (self.module_builder)(cfg, self.data_dir.clone())
+            .context("failed constructing modules for candidate configuration")?;
 
         let views = new_modules.status_views();
         if views.len() != 8 {
@@ -626,42 +699,143 @@ impl KernelState {
             }
         }
 
-        // Re-hydrate persisted probe heartbeats into new MeshSlot.
-        if let Ok(hbs) = self.heartbeats.read() {
-            for hb in hbs.values() {
-                let _ = new_modules.mesh().ingest_probe_heartbeat(hb.clone());
+        // Re-hydrate persisted probe heartbeats preserving original received_at timestamps
+        // so dead edge nodes never resurrect as reachable after hot-reload or rollback.
+        let persisted_hbs = self
+            .with_store(|s| s.load_heartbeats())
+            .await
+            .unwrap_or_default();
+        for (hb, received_at) in persisted_hbs.into_values() {
+            let _ = new_modules
+                .mesh()
+                .ingest_probe_heartbeat_at(hb, received_at);
+        }
+
+        Ok(Arc::new(RuntimeState::new(cfg.clone(), new_modules)?))
+    }
+
+    fn invalidate_snapshots(&self) {
+        if let Ok(mut g) = self.network_snapshot.write() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.hub_snapshot.write() {
+            *g = None;
+        }
+    }
+
+    /// Atomically builds a new `RuntimeState`, re-verifies `allow_apply` and
+    /// `expected_base_sha256` inside `config_tx_lock` (closing TOCTOU double-apply
+    /// and concurrent drift races), runs a mandatory self-check on all 8 Bagua slots,
+    /// writes ONE `0600` `snapshot-*.yaml` backup ONLY AFTER self-check passes,
+    /// persists active config (if configured), swaps `ArcSwap<RuntimeState>`,
+    /// finalizes plan status, and leaves zero phantom backups on failure.
+    pub async fn apply_new_config(
+        &self,
+        new_cfg: CardoConfig,
+        action: &str,
+        plan_id: Option<&str>,
+        expected_base_sha256: Option<&str>,
+        summary: &str,
+    ) -> Result<(String, String, Option<String>)> {
+        let _tx_lock = self.config_tx_lock.lock().await;
+        let _tx_flag = ConfigTxGuard::acquire(Arc::clone(&self.config_tx_active));
+
+        let old_rt = self.runtime.load_full();
+        let old_sha = old_rt.config_sha256.clone();
+
+        // Re-check policy & base hash under exclusive `config_tx_lock` to eliminate
+        // concurrent double-apply and competing-plan drift races.
+        if plan_id.is_some() || expected_base_sha256.is_some() {
+            if !old_rt.config.control_mcp.allow_apply {
+                bail!("apply_plan is disabled by control_mcp.allow_apply=false");
+            }
+            if let Some(expected) = expected_base_sha256
+                && old_sha != expected
+            {
+                bail!(
+                    "configuration drifted before commit (expected base_sha256={expected}, current={old_sha})"
+                );
+            }
+            if let Some(pid) = plan_id {
+                let not_pending = old_rt
+                    .modules
+                    .control_mcp()
+                    .recent_plans()
+                    .into_iter()
+                    .find(|p| p.plan_id == pid)
+                    .is_some_and(|p| p.status != "pending");
+                if not_pending {
+                    bail!("plan '{pid}' is no longer pending");
+                }
             }
         }
 
-        let new_rt = Arc::new(RuntimeState::new(new_cfg.clone(), new_modules)?);
+        // Build candidate modules & run 8-slot self-check BEFORE writing ANY backup or swapping.
+        let new_rt = match self.build_and_verify_runtime(&new_cfg).await {
+            Ok(rt) => rt,
+            Err(err) => {
+                if let Some(pid) = plan_id {
+                    let _ = old_rt.modules.control_mcp().finalize_plan(pid, false);
+                }
+                return Err(err);
+            }
+        };
         let new_sha = new_rt.config_sha256.clone();
 
-        // Write 0600 backup of previous config before mutating disk or live ArcSwap.
-        let backup_path = self.write_config_backup(&old_rt.config)?;
+        // Single-owner 0600 backup (`data_dir/backups/snapshot-*.yaml`) written ONLY after self-check passes.
+        let backup_file = write_config_backup(
+            &self.data_dir,
+            &old_rt.config,
+            &old_sha,
+            new_cfg.control_mcp.max_backups,
+        )?;
+        let backup_path_str = backup_file.display().to_string();
 
-        // Persist active config file if configured; if writing fails, abort before swap.
+        // Persist active config file if configured; clean up backup and abort before swap on error.
         let new_yaml = new_cfg.to_yaml_string()?;
-        if let Some(ref cfg_path) = self.config_path {
-            write_file_0600(cfg_path, new_yaml.as_bytes()).with_context(|| {
+        if let Some(ref cfg_path) = self.config_path
+            && let Err(err) = write_file_0600(cfg_path, new_yaml.as_bytes())
+        {
+            let _ = std::fs::remove_file(&backup_file);
+            if let Some(pid) = plan_id {
+                let _ = old_rt.modules.control_mcp().finalize_plan(pid, false);
+            }
+            return Err(err).with_context(|| {
                 format!(
                     "failed persisting active config to {}; keeping previous runtime",
                     cfg_path.display()
                 )
-            })?;
+            });
         }
 
         // Atomic lock-free swap of Yang-plane runtime snapshot.
-        let swapped_old = self.runtime.swap(Arc::clone(&new_rt));
+        let _swapped_old = self.runtime.swap(Arc::clone(&new_rt));
         self.replay_guard
             .set_window_secs(new_rt.config.identity.probe_replay_window_secs);
-        if let Ok(mut prev) = self.previous_runtime.write() {
-            *prev = Some(swapped_old);
+        self.invalidate_snapshots();
+
+        // Finalize plan as `applied` on the active runtime (persisted to `0600` control-plans.json).
+        if let Some(pid) = plan_id {
+            let _ = new_rt.modules.control_mcp().finalize_plan(pid, true);
         }
 
         // Record audit snapshot in SQLite and emit audit pulse.
+        let sha_for_db = new_sha.clone();
+        let action_owned = action.to_string();
+        let plan_id_owned = plan_id.map(String::from);
+        let summary_owned = summary.to_string();
+        let yaml_for_db = new_yaml.clone();
         let _ = self
-            .store
-            .record_config_snapshot(&new_sha, action, plan_id, summary, &new_yaml);
+            .with_store(move |s| {
+                s.record_config_snapshot(
+                    &sha_for_db,
+                    &action_owned,
+                    plan_id_owned.as_deref(),
+                    &summary_owned,
+                    &yaml_for_db,
+                )
+            })
+            .await;
 
         self.emit_pulse(StreamEvent {
             ts: Utc::now(),
@@ -689,90 +863,115 @@ impl KernelState {
             "atomically swapped Cardo RuntimeState"
         );
 
-        Ok((old_sha, new_sha, backup_path))
+        Ok((old_sha, new_sha, Some(backup_path_str)))
     }
 
-    /// Restores the previous `RuntimeState` atomically (using `previous_runtime`
-    /// or latest previous SQLite config snapshot when needed).
-    pub async fn rollback_runtime(&self) -> Result<(String, String)> {
+    /// Single canonical rollback path used by BOTH `/api/control/rollback` and `/cardo/mcp` `cardo_rollback`.
+    /// Enforces `control_mcp.allow_apply`, runs full 8-slot self-check, re-hydrates probe heartbeats,
+    /// consumes the `snapshot-*.yaml` backup ONLY after self-check passes, updates `ReplayGuard`,
+    /// records a SQLite audit snapshot, and emits an audit pulse.
+    pub async fn rollback_config(
+        &self,
+        via: &str,
+    ) -> std::result::Result<RollbackReceipt, RollbackError> {
         let _tx_lock = self.config_tx_lock.lock().await;
         let _tx_flag = ConfigTxGuard::acquire(Arc::clone(&self.config_tx_active));
 
         let current_rt = self.runtime.load_full();
-
-        if let Some(prev_rt) = self
-            .previous_runtime
-            .write()
-            .ok()
-            .and_then(|mut g| g.take())
-        {
-            let restored_sha = prev_rt.config_sha256.clone();
-            let yaml = prev_rt.config.to_yaml_string()?;
-            if let Some(ref cfg_path) = self.config_path {
-                write_file_0600(cfg_path, yaml.as_bytes())?;
-            }
-            self.replay_guard
-                .set_window_secs(prev_rt.config.identity.probe_replay_window_secs);
-            self.runtime.store(prev_rt);
-            let _ = self.store.record_config_snapshot(
-                &restored_sha,
-                "rollback",
-                None,
-                "rolled back to previous in-memory runtime snapshot",
-                &yaml,
-            );
-            return Ok(("previous_runtime".to_string(), restored_sha));
+        if !current_rt.config.control_mcp.allow_apply {
+            return Err(RollbackError::PolicyBlocked(
+                "rollback is disabled by control_mcp.allow_apply=false".to_string(),
+            ));
         }
 
-        if let Some((prev_sha, prev_yaml)) = self
-            .store
-            .latest_previous_config_yaml(&current_rt.config_sha256)?
-        {
-            let cfg = CardoConfig::load_from_yaml_str(&prev_yaml)?;
-            let modules = (self.module_builder)(&cfg, self.data_dir.clone())?;
-            let new_rt = Arc::new(RuntimeState::new(cfg, modules)?);
-            if let Some(ref cfg_path) = self.config_path {
-                write_file_0600(cfg_path, prev_yaml.as_bytes())?;
-            }
-            self.replay_guard
-                .set_window_secs(new_rt.config.identity.probe_replay_window_secs);
-            self.runtime.store(new_rt);
-            let _ = self.store.record_config_snapshot(
-                &prev_sha,
-                "rollback",
-                None,
-                "rolled back from sqlite config snapshot",
-                &prev_yaml,
-            );
-            return Ok(("sqlite_snapshot".to_string(), prev_sha));
+        let backups = list_config_backups(&self.data_dir);
+        let Some(latest) = backups.last().cloned() else {
+            return Err(RollbackError::Unavailable(
+                "no configuration backup snapshot available for rollback".to_string(),
+            ));
+        };
+
+        let restored_from = latest
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("snapshot.yaml")
+            .to_string();
+
+        let prev_yaml = std::fs::read_to_string(&latest)
+            .map_err(|_| RollbackError::Internal("failed reading backup snapshot".to_string()))?;
+        let restored_cfg = CardoConfig::load_from_yaml_str(&prev_yaml)
+            .map_err(|e| RollbackError::SelfCheckFailed(redact_text(&e.to_string())))?;
+
+        // Run full 8-slot self-check + heartbeat re-hydration BEFORE consuming backup or swapping.
+        let new_rt = self
+            .build_and_verify_runtime(&restored_cfg)
+            .await
+            .map_err(|e| RollbackError::SelfCheckFailed(redact_text(&e.to_string())))?;
+        let restored_sha = new_rt.config_sha256.clone();
+        let old_sha = current_rt.config_sha256.clone();
+
+        if let Some(ref cfg_path) = self.config_path {
+            write_file_0600(cfg_path, prev_yaml.as_bytes()).map_err(|e| {
+                RollbackError::Internal(format!(
+                    "failed persisting rolled-back config: {}",
+                    redact_text(&e.to_string())
+                ))
+            })?;
         }
 
-        bail!("no previous configuration snapshot available for rollback")
-    }
+        // Consume snapshot (`snapshot-*.yaml` -> `.yaml.restored`) to prevent A <-> B ping-pong.
+        consume_config_backup(&latest).map_err(|e| {
+            RollbackError::Internal(format!(
+                "failed archiving consumed backup: {}",
+                redact_text(&e.to_string())
+            ))
+        })?;
 
-    fn write_config_backup(&self, old_cfg: &CardoConfig) -> Result<Option<String>> {
-        let backup_dir = self.data_dir.join("backups");
-        ensure_dir_0700(&backup_dir)?;
-        let ts = Utc::now().format("%Y%m%dT%H%M%S%.3fZ");
-        let path = backup_dir.join(format!("cardo-config-{ts}.yaml"));
-        let yaml = old_cfg.to_yaml_string()?;
-        write_file_0600(&path, yaml.as_bytes())?;
+        self.runtime.store(Arc::clone(&new_rt));
+        self.replay_guard
+            .set_window_secs(new_rt.config.identity.probe_replay_window_secs);
+        self.invalidate_snapshots();
 
-        // Enforce retention cap on backup files.
-        let max_backups = old_cfg.control_mcp.max_backups.max(1);
-        if let Ok(entries) = std::fs::read_dir(&backup_dir) {
-            let mut files: Vec<PathBuf> = entries
-                .filter_map(|e| e.ok().map(|x| x.path()))
-                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("yaml"))
-                .collect();
-            files.sort();
-            while files.len() > max_backups {
-                let oldest = files.remove(0);
-                let _ = std::fs::remove_file(oldest);
-            }
-        }
+        let sha_for_db = restored_sha.clone();
+        let summary_db = format!("rolled back from {restored_from} via {via}");
+        let yaml_for_db = prev_yaml.clone();
+        let _ = self
+            .with_store(move |s| {
+                s.record_config_snapshot(&sha_for_db, "rollback", None, &summary_db, &yaml_for_db)
+            })
+            .await;
 
-        Ok(Some(path.display().to_string()))
+        self.emit_pulse(StreamEvent {
+            ts: Utc::now(),
+            req_id: uuid::Uuid::new_v4().simple().to_string(),
+            source: "kernel".to_string(),
+            endpoint_id: Some("config_rollback".to_string()),
+            kind: StreamKind::AuditEvent,
+            severity: Severity::Warn,
+            status: Some(200),
+            err_class: ErrorClass::None,
+            ttft_ms: None,
+            total_ms: None,
+            bytes: Some(prev_yaml.len() as u64),
+            redacted_summary: format!(
+                "config rollback ({via}): {} -> {} from {restored_from}",
+                &old_sha[..old_sha.len().min(12)],
+                &restored_sha[..restored_sha.len().min(12)]
+            ),
+        });
+
+        info!(
+            via = via,
+            restored_from = %restored_from,
+            restored_sha = %restored_sha,
+            "atomically rolled back Cardo RuntimeState"
+        );
+
+        Ok(RollbackReceipt {
+            rolled_back_at: Utc::now(),
+            restored_from,
+            restored_sha256: restored_sha,
+        })
     }
 }
 
@@ -785,67 +984,7 @@ pub fn resolve_secret_value(rt: &RuntimeState, secret_ref: &SecretRef) -> Result
     }
 }
 
-fn merge_persisted_heartbeats(
-    cfg: &CardoConfig,
-    heartbeats: &RwLock<HashMap<String, ProbeHeartbeat>>,
-    net_snap: &mut NetworkSnapshot,
-) {
-    let Ok(guard) = heartbeats.read() else {
-        return;
-    };
-    let existing: HashSet<String> = net_snap.nodes.iter().map(|n| n.id.clone()).collect();
-    let now = Utc::now();
-    let stale_secs = cfg.mesh.probe_stale_after_secs.max(10) as i64;
-
-    for (node_id, hb) in guard.iter() {
-        if existing.contains(node_id) {
-            continue;
-        }
-        let age_secs = now.signed_duration_since(hb.timestamp).num_seconds();
-        let reachable = age_secs <= stale_secs;
-        let display_name = cfg
-            .mesh
-            .nodes
-            .iter()
-            .find(|n| n.id == *node_id)
-            .map(|n| n.display_name.clone())
-            .unwrap_or_else(|| hb.hostname.clone());
-
-        net_snap.nodes.push(NodeStatus {
-            id: hb.node_id.clone(),
-            display_name,
-            role: hb.role.clone(),
-            source: NodeSource::Probe,
-            reachable,
-            tailscale_ip: hb.tailscale_ip.clone(),
-            tailscale_relay: None,
-            rtt_ms: None,
-            cpu_cores: Some(hb.cpu_cores),
-            cpu_user_pct: Some(hb.cpu_user_pct),
-            cpu_system_pct: Some(hb.cpu_system_pct),
-            cpu_steal_pct: Some(hb.cpu_steal_pct),
-            load_1m: Some(hb.load_1m),
-            mem_used_mib: Some(hb.mem_used_mib),
-            mem_total_mib: Some(hb.mem_total_mib),
-            uptime_secs: Some(hb.uptime_secs),
-            disks: hb.disks.clone(),
-            services: hb.services.clone(),
-            rss_kib: hb.rss_kib,
-            last_seen: hb.timestamp,
-            error: if reachable {
-                None
-            } else {
-                Some(format!("heartbeat stale ({age_secs}s ago)"))
-            },
-        });
-    }
-}
-
-fn evaluate_runtime_alerts(
-    cfg: &CardoConfig,
-    net: &NetworkSnapshot,
-    modules: &[cardo_core::model::ModuleStatusView],
-) -> Vec<AlertBannerItem> {
+fn evaluate_runtime_alerts(cfg: &CardoConfig, net: &NetworkSnapshot) -> Vec<AlertBannerItem> {
     let mut alerts = Vec::new();
     let now = Utc::now();
 
@@ -892,32 +1031,6 @@ fn evaluate_runtime_alerts(
                     source: format!("node:{}", node.id),
                     title: format!("Disk warning on {} ({})", node.display_name, disk.mount),
                     detail: format!("used {}% ({:.1} GiB avail)", disk.used_pct, disk.avail_gib),
-                    ts: now,
-                });
-            }
-        }
-    }
-
-    for m in modules {
-        match &m.health {
-            SlotHealth::Healthy => {}
-            SlotHealth::Degraded { reason } => {
-                alerts.push(AlertBannerItem {
-                    id: format!("module-degraded:{}", m.module_id),
-                    severity: Severity::Warn,
-                    source: format!("slot:{}", m.slot.as_str()),
-                    title: format!("Module {} degraded", m.module_id),
-                    detail: redact_text(reason),
-                    ts: now,
-                });
-            }
-            SlotHealth::Unhealthy { reason } => {
-                alerts.push(AlertBannerItem {
-                    id: format!("module-unhealthy:{}", m.module_id),
-                    severity: Severity::Critical,
-                    source: format!("slot:{}", m.slot.as_str()),
-                    title: format!("Module {} unhealthy", m.module_id),
-                    detail: redact_text(reason),
                     ts: now,
                 });
             }

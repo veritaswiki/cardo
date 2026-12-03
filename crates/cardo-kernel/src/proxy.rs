@@ -433,34 +433,61 @@ pub async fn handle_mcp_proxy(
         tokio::spawn(async move {
             // Keep ActiveStreamGuard alive for the ENTIRE SSE stream duration!
             let _active_guard = stream_guard;
+            let mut shutdown_rx = state_bg.subscribe_shutdown();
             let mut resp = upstream_resp;
             let mut buffer = Vec::<u8>::new();
             let mut total_bytes: u64 = 0;
             let mut any_truncated = false;
-            let mut stream_err = false;
+            let mut client_disconnected = false;
+            let mut upstream_stream_err = false;
 
-            while let Ok(Some(chunk)) = resp.chunk().await {
-                buffer.extend_from_slice(&chunk);
-                while let Some((frame_end, delim_len)) = find_sse_frame_end(&buffer) {
-                    let frame_bytes: Vec<u8> = buffer.drain(..frame_end + delim_len).collect();
-                    let raw_frame = String::from_utf8_lossy(&frame_bytes);
-                    let (rewritten, truncated) = rewrite_sse_frame(&rt_bg, &profile_id, &raw_frame);
-                    if truncated {
-                        any_truncated = true;
+            if !*shutdown_rx.borrow_and_update() {
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = tx.closed() => {
+                            client_disconnected = true;
+                            break;
+                        }
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        chunk_res = resp.chunk() => {
+                            match chunk_res {
+                                Ok(Some(chunk)) => {
+                                    buffer.extend_from_slice(&chunk);
+                                    while let Some((frame_end, delim_len)) = find_sse_frame_end(&buffer) {
+                                        let frame_bytes: Vec<u8> = buffer.drain(..frame_end + delim_len).collect();
+                                        let raw_frame = String::from_utf8_lossy(&frame_bytes);
+                                        let (rewritten, truncated) = rewrite_sse_frame(&rt_bg, &profile_id, &raw_frame);
+                                        if truncated {
+                                            any_truncated = true;
+                                        }
+                                        let out_bytes = Bytes::from(rewritten);
+                                        total_bytes = total_bytes.saturating_add(out_bytes.len() as u64);
+                                        if tx.send(Ok(out_bytes)).await.is_err() {
+                                            client_disconnected = true;
+                                            break;
+                                        }
+                                    }
+                                    if client_disconnected {
+                                        break;
+                                    }
+                                }
+                                Ok(None) => break,
+                                Err(_) => {
+                                    upstream_stream_err = true;
+                                    break;
+                                }
+                            }
+                        }
                     }
-                    let out_bytes = Bytes::from(rewritten);
-                    total_bytes = total_bytes.saturating_add(out_bytes.len() as u64);
-                    if tx.send(Ok(out_bytes)).await.is_err() {
-                        stream_err = true;
-                        break;
-                    }
-                }
-                if stream_err {
-                    break;
                 }
             }
 
-            if !stream_err && !buffer.is_empty() {
+            if !client_disconnected && !upstream_stream_err && !buffer.is_empty() {
                 let tail = String::from_utf8_lossy(&buffer);
                 let (rewritten, truncated) = rewrite_sse_frame(&rt_bg, &profile_id, &tail);
                 if truncated {
@@ -471,7 +498,9 @@ pub async fn handle_mcp_proxy(
                 let _ = tx.send(Ok(out_bytes)).await;
             }
 
-            let err_class = if any_truncated {
+            let err_class = if upstream_stream_err {
+                ErrorClass::UpstreamError
+            } else if any_truncated {
                 ErrorClass::Truncated
             } else if status.as_u16() >= 400 {
                 ErrorClass::UpstreamError
@@ -482,13 +511,18 @@ pub async fn handle_mcp_proxy(
                 .as_deref()
                 .map(|t| format!(" tool={t}"))
                 .unwrap_or_default();
+            let err_suffix = if upstream_stream_err {
+                " [mid-stream error]"
+            } else {
+                ""
+            };
             state_bg.emit_pulse(StreamEvent {
                 ts: Utc::now(),
                 req_id,
                 source: format!("ai_pipe:{profile_id}"),
                 endpoint_id: Some(upstream_id),
                 kind: StreamKind::GatewayPulse,
-                severity: if status.as_u16() >= 500 {
+                severity: if upstream_stream_err || status.as_u16() >= 500 {
                     Severity::Critical
                 } else if status.as_u16() >= 400 || any_truncated {
                     Severity::Warn
@@ -501,7 +535,7 @@ pub async fn handle_mcp_proxy(
                 total_ms: Some(started.elapsed().as_millis() as u64),
                 bytes: Some(total_bytes),
                 redacted_summary: format!(
-                    "{method_str} {path_bg} [sse]{tool_suffix} -> {}",
+                    "{method_str} {path_bg} [sse]{tool_suffix}{err_suffix} -> {}",
                     status.as_u16()
                 ),
             });
@@ -514,37 +548,67 @@ pub async fn handle_mcp_proxy(
         return response;
     }
 
-    // 6B. Non-streaming response (`application/json` or plain text).
-    let raw_resp_bytes =
-        match read_reqwest_body_bounded(upstream_resp, MAX_NON_STREAM_RESPONSE_BYTES).await {
-            Ok(b) => b,
-            Err(_) => {
-                drop(stream_guard);
-                state.emit_pulse(StreamEvent {
-                    ts: Utc::now(),
-                    req_id,
-                    source: format!("ai_pipe:{}", profile.id),
-                    endpoint_id: Some(upstream.id.clone()),
-                    kind: StreamKind::GatewayPulse,
-                    severity: Severity::Critical,
-                    status: Some(StatusCode::BAD_GATEWAY.as_u16()),
-                    err_class: ErrorClass::UpstreamError,
-                    ttft_ms: Some(ttft_ms),
-                    total_ms: Some(started.elapsed().as_millis() as u64),
-                    bytes: None,
-                    redacted_summary: format!("{method} {norm_path} upstream body read error"),
-                });
-                return (
-                    StatusCode::BAD_GATEWAY,
-                    Json(ApiEnvelope::<serde_json::Value>::err(
-                        "upstream_read_error",
-                        ErrorClass::UpstreamError,
-                        "failed reading upstream response",
-                    )),
-                )
-                    .into_response();
-            }
-        };
+    // 6B. Non-streaming response (`application/json` or plain text) with bounded body read timeout.
+    let raw_resp_bytes = match tokio::time::timeout(
+        connect_timeout,
+        read_reqwest_body_bounded(upstream_resp, MAX_NON_STREAM_RESPONSE_BYTES),
+    )
+    .await
+    {
+        Ok(Ok(b)) => b,
+        Ok(Err(_)) => {
+            drop(stream_guard);
+            state.emit_pulse(StreamEvent {
+                ts: Utc::now(),
+                req_id,
+                source: format!("ai_pipe:{}", profile.id),
+                endpoint_id: Some(upstream.id.clone()),
+                kind: StreamKind::GatewayPulse,
+                severity: Severity::Critical,
+                status: Some(StatusCode::BAD_GATEWAY.as_u16()),
+                err_class: ErrorClass::UpstreamError,
+                ttft_ms: Some(ttft_ms),
+                total_ms: Some(started.elapsed().as_millis() as u64),
+                bytes: None,
+                redacted_summary: format!("{method} {norm_path} upstream body read error"),
+            });
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(ApiEnvelope::<serde_json::Value>::err(
+                    "upstream_read_error",
+                    ErrorClass::UpstreamError,
+                    "failed reading upstream response",
+                )),
+            )
+                .into_response();
+        }
+        Err(_) => {
+            drop(stream_guard);
+            state.emit_pulse(StreamEvent {
+                ts: Utc::now(),
+                req_id,
+                source: format!("ai_pipe:{}", profile.id),
+                endpoint_id: Some(upstream.id.clone()),
+                kind: StreamKind::GatewayPulse,
+                severity: Severity::Critical,
+                status: Some(StatusCode::GATEWAY_TIMEOUT.as_u16()),
+                err_class: ErrorClass::UpstreamTimeout,
+                ttft_ms: Some(ttft_ms),
+                total_ms: Some(started.elapsed().as_millis() as u64),
+                bytes: None,
+                redacted_summary: format!("{method} {norm_path} upstream body read timed out"),
+            });
+            return (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(ApiEnvelope::<serde_json::Value>::err(
+                    "upstream_timeout",
+                    ErrorClass::UpstreamTimeout,
+                    "upstream response body timed out",
+                )),
+            )
+                .into_response();
+        }
+    };
 
     let (final_bytes, truncated) = if content_type.contains("application/json")
         && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw_resp_bytes)
@@ -786,10 +850,24 @@ pub async fn handle_v1_model_proxy(
                 headers.insert(hn, hv);
             }
 
+            let upstream_cfg = rt
+                .config
+                .ai_pipe
+                .upstreams
+                .iter()
+                .find(|u| u.id == upstream_id);
+            let disable_keepalive = upstream_cfg.is_none_or(|u| u.disable_keepalive);
+            let upstream_timeout =
+                Duration::from_secs(upstream_cfg.map(|u| u.timeout_secs.max(1)).unwrap_or(120));
+            let client = if disable_keepalive {
+                &state.loopback_client
+            } else {
+                &state.keepalive_client
+            };
+
             let upstream_resp = match tokio::time::timeout(
-                Duration::from_secs(120),
-                state
-                    .loopback_client
+                upstream_timeout,
+                client
                     .post(&target_url)
                     .headers(headers)
                     .body(encoded_body)
@@ -868,27 +946,58 @@ pub async fn handle_v1_model_proxy(
                 let state_bg = Arc::clone(&state);
                 tokio::spawn(async move {
                     let _guard = stream_guard;
+                    let mut shutdown_rx = state_bg.subscribe_shutdown();
                     let mut resp = upstream_resp;
                     let mut total_bytes = 0u64;
-                    while let Ok(Some(chunk)) = resp.chunk().await {
-                        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
-                        if tx.send(Ok(chunk)).await.is_err() {
-                            break;
+                    let mut upstream_stream_err = false;
+                    if !*shutdown_rx.borrow_and_update() {
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = tx.closed() => break,
+                                changed = shutdown_rx.changed() => {
+                                    if changed.is_err() || *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                chunk_res = resp.chunk() => {
+                                    match chunk_res {
+                                        Ok(Some(chunk)) => {
+                                            total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                                            if tx.send(Ok(chunk)).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        Ok(None) => break,
+                                        Err(_) => {
+                                            upstream_stream_err = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
+                    let err_suffix = if upstream_stream_err {
+                        " [mid-stream error]"
+                    } else {
+                        ""
+                    };
                     state_bg.emit_pulse(StreamEvent {
                         ts: Utc::now(),
                         req_id,
                         source: "ai_pipe:models".to_string(),
                         endpoint_id: Some(upstream_id),
                         kind: StreamKind::GatewayPulse,
-                        severity: if status.as_u16() >= 400 {
+                        severity: if upstream_stream_err || status.as_u16() >= 500 {
+                            Severity::Critical
+                        } else if status.as_u16() >= 400 {
                             Severity::Warn
                         } else {
                             Severity::Ok
                         },
                         status: Some(status.as_u16()),
-                        err_class: if status.as_u16() >= 400 {
+                        err_class: if upstream_stream_err || status.as_u16() >= 400 {
                             ErrorClass::UpstreamError
                         } else {
                             ErrorClass::None
@@ -897,7 +1006,7 @@ pub async fn handle_v1_model_proxy(
                         total_ms: Some(started.elapsed().as_millis() as u64),
                         bytes: Some(total_bytes),
                         redacted_summary: format!(
-                            "POST /v1/{subpath} alias={alias} -> {upstream_model} ({})",
+                            "POST /v1/{subpath} alias={alias} -> {upstream_model}{err_suffix} ({})",
                             status.as_u16()
                         ),
                     });
@@ -908,9 +1017,70 @@ pub async fn handle_v1_model_proxy(
                 *response.headers_mut() = out_headers;
                 response
             } else {
-                let bytes = read_reqwest_body_bounded(upstream_resp, MAX_NON_STREAM_RESPONSE_BYTES)
-                    .await
-                    .unwrap_or_default();
+                let bytes = match tokio::time::timeout(
+                    upstream_timeout,
+                    read_reqwest_body_bounded(upstream_resp, MAX_NON_STREAM_RESPONSE_BYTES),
+                )
+                .await
+                {
+                    Ok(Ok(b)) => b,
+                    Ok(Err(_)) => {
+                        drop(stream_guard);
+                        state.emit_pulse(StreamEvent {
+                            ts: Utc::now(),
+                            req_id,
+                            source: "ai_pipe:models".to_string(),
+                            endpoint_id: Some(upstream_id),
+                            kind: StreamKind::GatewayPulse,
+                            severity: Severity::Critical,
+                            status: Some(StatusCode::BAD_GATEWAY.as_u16()),
+                            err_class: ErrorClass::UpstreamError,
+                            ttft_ms: Some(ttft_ms),
+                            total_ms: Some(started.elapsed().as_millis() as u64),
+                            bytes: None,
+                            redacted_summary: format!(
+                                "POST /v1/{subpath} alias={alias} upstream body read error"
+                            ),
+                        });
+                        return (
+                            StatusCode::BAD_GATEWAY,
+                            Json(ApiEnvelope::<serde_json::Value>::err(
+                                "upstream_read_error",
+                                ErrorClass::UpstreamError,
+                                "failed reading model upstream response",
+                            )),
+                        )
+                            .into_response();
+                    }
+                    Err(_) => {
+                        drop(stream_guard);
+                        state.emit_pulse(StreamEvent {
+                            ts: Utc::now(),
+                            req_id,
+                            source: "ai_pipe:models".to_string(),
+                            endpoint_id: Some(upstream_id),
+                            kind: StreamKind::GatewayPulse,
+                            severity: Severity::Critical,
+                            status: Some(StatusCode::GATEWAY_TIMEOUT.as_u16()),
+                            err_class: ErrorClass::UpstreamTimeout,
+                            ttft_ms: Some(ttft_ms),
+                            total_ms: Some(started.elapsed().as_millis() as u64),
+                            bytes: None,
+                            redacted_summary: format!(
+                                "POST /v1/{subpath} alias={alias} upstream body read timed out"
+                            ),
+                        });
+                        return (
+                            StatusCode::GATEWAY_TIMEOUT,
+                            Json(ApiEnvelope::<serde_json::Value>::err(
+                                "upstream_timeout",
+                                ErrorClass::UpstreamTimeout,
+                                "model upstream response body timed out",
+                            )),
+                        )
+                            .into_response();
+                    }
+                };
                 let total_bytes = bytes.len() as u64;
                 drop(stream_guard);
                 state.emit_pulse(StreamEvent {
@@ -919,7 +1089,9 @@ pub async fn handle_v1_model_proxy(
                     source: "ai_pipe:models".to_string(),
                     endpoint_id: Some(upstream_id),
                     kind: StreamKind::GatewayPulse,
-                    severity: if status.as_u16() >= 400 {
+                    severity: if status.as_u16() >= 500 {
+                        Severity::Critical
+                    } else if status.as_u16() >= 400 {
                         Severity::Warn
                     } else {
                         Severity::Ok

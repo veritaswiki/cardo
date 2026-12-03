@@ -204,16 +204,43 @@ impl IncrementalLogTailer {
         let mut buf = vec![0u8; to_read];
         let n = file.read(&mut buf)?;
         buf.truncate(n);
-        cursor.offset = cursor.offset.saturating_add(n as u64);
 
-        let text = String::from_utf8_lossy(&buf);
-        let lines: Vec<String> = text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .take(MAX_LINES_PER_FILE_PER_TICK)
-            .map(String::from)
-            .collect();
+        // Advance cursor strictly on `\n` boundaries and cap at MAX_LINES_PER_FILE_PER_TICK
+        // so burst writes (>200 lines) and multi-byte UTF-8 characters at 64 KiB are never
+        // dropped or split across ticks.
+        let mut lines = Vec::new();
+        let mut pos = 0usize;
+        let mut consumed = 0usize;
+        while pos < buf.len() && lines.len() < MAX_LINES_PER_FILE_PER_TICK {
+            let Some(rel_nl) = buf[pos..].iter().position(|&b| b == b'\n') else {
+                break;
+            };
+            let line_end = pos + rel_nl;
+            let raw_line = &buf[pos..line_end];
+            let line_str = String::from_utf8_lossy(raw_line);
+            let trimmed = line_str.trim();
+            if !trimmed.is_empty() {
+                lines.push(trimmed.to_string());
+            }
+            pos = line_end + 1;
+            consumed = pos;
+        }
+
+        // Prevent permanent stall if an unbounded >64 KiB line lacks `\n`:
+        // stop on a valid UTF-8 boundary so multi-byte characters are never split.
+        if consumed == 0 && buf.len() == MAX_TAIL_BYTES_PER_TICK {
+            let valid_len = utf8_floor_boundary(&buf);
+            if valid_len > 0 {
+                let line_str = String::from_utf8_lossy(&buf[..valid_len]);
+                let trimmed = line_str.trim();
+                if !trimmed.is_empty() {
+                    lines.push(trimmed.to_string());
+                }
+                consumed = valid_len;
+            }
+        }
+
+        cursor.offset = cursor.offset.saturating_add(consumed as u64);
         Ok(lines)
     }
 
@@ -262,6 +289,42 @@ impl IncrementalLogTailer {
             }
         }
         records
+    }
+}
+
+fn utf8_floor_boundary(buf: &[u8]) -> usize {
+    match std::str::from_utf8(buf) {
+        Ok(_) => buf.len(),
+        Err(err) => {
+            if err.error_len().is_none() {
+                err.valid_up_to()
+            } else {
+                let mut end = buf.len();
+                let mut back = 0usize;
+                while end > 0 && back < 3 && (buf[end - 1] & 0b1100_0000) == 0b1000_0000 {
+                    end -= 1;
+                    back += 1;
+                }
+                if end > 0 && (buf[end - 1] & 0b1100_0000) == 0b1100_0000 {
+                    let lead = buf[end - 1];
+                    let expected_len = if lead & 0b1111_1000 == 0b1111_0000 {
+                        4
+                    } else if lead & 0b1111_0000 == 0b1110_0000 {
+                        3
+                    } else if lead & 0b1110_0000 == 0b1100_0000 {
+                        2
+                    } else {
+                        1
+                    };
+                    if buf.len() - (end - 1) < expected_len {
+                        end -= 1;
+                    } else {
+                        return buf.len();
+                    }
+                }
+                if end == 0 { buf.len() } else { end }
+            }
+        }
     }
 }
 
@@ -451,7 +514,10 @@ pub async fn send_signed_json<T: Serialize>(
         .await
         .map_err(|e| anyhow::anyhow!("probe HTTP request failed: {}", e.without_url()))?;
 
-    Ok(resp.status())
+    let status = resp.status();
+    // Drain response body so HTTP/1.1 keep-alive connections return cleanly to the pool.
+    let _ = resp.bytes().await;
+    Ok(status)
 }
 
 /// Pushes one signed heartbeat and one signed redacted log batch (when records exist
@@ -582,5 +648,50 @@ mod tests {
         let batch3 = tailer.poll_files(&specs);
         assert_eq!(batch3.len(), 1);
         assert_eq!(batch3[0].message, "INFO rotated");
+    }
+
+    #[test]
+    fn incremental_tailer_burst_over_200_lines_and_utf8_64k_boundary_never_drops_or_splits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("burst.log");
+
+        // 1. Write 350 newline-terminated lines in a single burst (>200 per-tick cap).
+        let mut content = String::new();
+        for i in 1..=350 {
+            content.push_str(&format!("INFO burst-line-{i:04}\n"));
+        }
+        std::fs::write(&log_path, &content).unwrap();
+
+        let specs = vec![LogFileSpec::parse(&format!("burst:{}", log_path.display())).unwrap()];
+        let mut tailer = IncrementalLogTailer::new();
+
+        let tick1 = tailer.poll_files(&specs);
+        let tick2 = tailer.poll_files(&specs);
+        let tick3 = tailer.poll_files(&specs);
+        assert_eq!(tick1.len(), 200);
+        assert_eq!(tick2.len(), 150);
+        assert!(tick3.is_empty());
+
+        let all_msgs: Vec<String> = tick1.into_iter().chain(tick2).map(|r| r.message).collect();
+        assert_eq!(all_msgs.len(), 350);
+        for (idx, msg) in all_msgs.iter().enumerate() {
+            assert_eq!(msg, &format!("INFO burst-line-{:04}", idx + 1));
+        }
+
+        // 2. Multi-byte UTF-8 line straddling the 64 KiB read chunk boundary must not split or corrupt.
+        let utf8_path = tmp.path().join("utf8-boundary.log");
+        let filler = "INFO ".to_string() + &"a".repeat(MAX_TAIL_BYTES_PER_TICK - 10) + "\n";
+        let multi = "INFO 中文UTF8边界测试\n";
+        std::fs::write(&utf8_path, format!("{filler}{multi}")).unwrap();
+
+        let utf8_specs =
+            vec![LogFileSpec::parse(&format!("utf8:{}", utf8_path.display())).unwrap()];
+        let u1 = tailer.poll_files(&utf8_specs);
+        let u2 = tailer.poll_files(&utf8_specs);
+        let u3 = tailer.poll_files(&utf8_specs);
+        let combined: Vec<String> = u1.into_iter().chain(u2).map(|r| r.message).collect();
+        assert!(u3.is_empty());
+        assert_eq!(combined.len(), 2);
+        assert_eq!(combined[1], "INFO 中文UTF8边界测试");
     }
 }

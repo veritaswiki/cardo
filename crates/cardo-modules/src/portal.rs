@@ -13,6 +13,7 @@ use cardo_core::model::{
 use cardo_core::module::{
     Capability, CapabilityGuard, ModuleManifest, PortalSlot, SandboxGuard, SlotHealth,
 };
+use cardo_core::redact::redact_text;
 use chrono::Utc;
 use std::collections::BTreeSet;
 
@@ -172,7 +173,7 @@ impl PortalSlot for DefaultPortal {
                             severity: Severity::Warn,
                             source: format!("module:{}", m.slot.as_str()),
                             title: format!("Slot {} degraded", m.slot.as_str()),
-                            detail: reason.clone(),
+                            detail: redact_text(reason),
                             ts: now,
                         });
                     }
@@ -185,7 +186,7 @@ impl PortalSlot for DefaultPortal {
                             severity: Severity::Critical,
                             source: format!("module:{}", m.slot.as_str()),
                             title: format!("Slot {} unhealthy", m.slot.as_str()),
-                            detail: reason.clone(),
+                            detail: redact_text(reason),
                             ts: now,
                         });
                     }

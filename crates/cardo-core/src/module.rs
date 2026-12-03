@@ -554,6 +554,15 @@ pub trait MeshSlot: Send + Sync {
         &self,
     ) -> Result<(bool, Option<String>, Vec<TailscaleExposure>)>;
     fn ingest_probe_heartbeat(&self, heartbeat: ProbeHeartbeat) -> Result<()>;
+    /// Ingests a persisted heartbeat preserving its original `received_at` timestamp
+    /// so stale nodes never resurrect as reachable after restart or hot-reload.
+    fn ingest_probe_heartbeat_at(
+        &self,
+        heartbeat: ProbeHeartbeat,
+        _received_at: DateTime<Utc>,
+    ) -> Result<()> {
+        self.ingest_probe_heartbeat(heartbeat)
+    }
     async fn network_snapshot(
         &self,
         ingress_routes: Vec<IngressRouteView>,
@@ -631,6 +640,11 @@ pub trait ControlMcpSlot: Send + Sync {
         current: &CardoConfig,
     ) -> Result<(ApplyReceipt, CardoConfig)>;
     async fn rollback(&self) -> Result<(RollbackReceipt, CardoConfig)>;
+    /// Finalizes a validated plan after the kernel's 8-slot self-check and atomic swap
+    /// complete (`applied = true`) or fail (`applied = false`).
+    fn finalize_plan(&self, _plan_id: &str, _applied: bool) -> Result<()> {
+        Ok(())
+    }
     fn recent_plans(&self) -> Vec<ControlPlanSummary>;
     fn can_rollback(&self) -> bool;
 }

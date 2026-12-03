@@ -10,7 +10,7 @@ use cardo_core::config::{LedgerConfig, resolve_data_path};
 use cardo_core::exec::run_cmd;
 use cardo_core::model::{
     DiagnosticBundle, ErrorClass, LogEntry, LogQuery, LogsResponse, ProbeLogBatch, Severity,
-    StreamEvent, StreamKind,
+    StreamEvent, StreamKind, log_entry_is_error, matches_log_query,
 };
 use cardo_core::module::{
     Capability, CapabilityGuard, LedgerSlot, ModuleManifest, RuntimeContext, SandboxGuard,
@@ -18,7 +18,7 @@ use cardo_core::module::{
 };
 use cardo_core::telemetry::is_valid_unit_name;
 use chrono::Utc;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -26,7 +26,6 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 
 const MAX_LOG_RING_ENTRIES: usize = 10_000;
-const MAX_PULSE_RING_ENTRIES: usize = 2_000;
 const TAIL_READ_BYTES: u64 = 128 * 1024;
 const MAX_TAIL_LINES_PER_FILE: usize = 200;
 
@@ -40,7 +39,6 @@ pub struct DefaultLedger {
     vault: Arc<dyn VaultRefSlot>,
     next_id: AtomicI64,
     entries: Mutex<VecDeque<LogEntry>>,
-    pulses: Mutex<VecDeque<StreamEvent>>,
 }
 
 impl DefaultLedger {
@@ -61,7 +59,6 @@ impl DefaultLedger {
             vault,
             next_id: AtomicI64::new(1),
             entries: Mutex::new(VecDeque::with_capacity(256)),
-            pulses: Mutex::new(VecDeque::with_capacity(256)),
         }
     }
 
@@ -93,11 +90,11 @@ impl DefaultLedger {
                 .and_then(|m| m.modified().ok())
                 .map(chrono::DateTime::<Utc>::from)
                 .unwrap_or_else(Utc::now);
-            for line in lines {
+            for (idx, line) in lines.into_iter().enumerate() {
                 let redacted = self.vault.redact_text(&line);
                 let severity = Severity::infer_from_log_line(&redacted);
                 out.push(LogEntry {
-                    id: None,
+                    id: Some((idx + 1) as i64),
                     ts,
                     req_id: None,
                     source: format!("file:{}", src.id),
@@ -153,7 +150,7 @@ impl DefaultLedger {
             if res.status_code != 0 {
                 continue;
             }
-            for line in res.stdout.lines() {
+            for (idx, line) in res.stdout.lines().enumerate() {
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -161,7 +158,7 @@ impl DefaultLedger {
                 let redacted = self.vault.redact_text(trimmed);
                 let severity = Severity::infer_from_log_line(&redacted);
                 out.push(LogEntry {
-                    id: None,
+                    id: Some((idx + 1) as i64),
                     ts: now,
                     req_id: None,
                     source: format!("systemd:{unit}"),
@@ -204,73 +201,6 @@ fn tail_file_lines(path: &Path, max_bytes: u64, max_lines: usize) -> Result<Vec<
     Ok(lines)
 }
 
-fn entry_is_error(e: &LogEntry) -> bool {
-    matches!(e.severity, Severity::Warn | Severity::Critical)
-        || e.err_class != ErrorClass::None
-        || e.status.is_some_and(|s| s >= 400)
-}
-
-fn matches_query(entry: &LogEntry, q: &LogQuery) -> bool {
-    if let Some(ref src) = q.source
-        && !src.trim().is_empty()
-    {
-        let s = src.trim();
-        let exact = entry.source.eq_ignore_ascii_case(s);
-        let prefix = entry
-            .source
-            .to_ascii_lowercase()
-            .starts_with(&format!("{}:", s.to_ascii_lowercase()));
-        if !exact && !prefix {
-            return false;
-        }
-    }
-    if let Some(ref node_id) = q.node_id
-        && !node_id.trim().is_empty()
-        && entry.node_id.as_deref() != Some(node_id.trim())
-    {
-        return false;
-    }
-    if let Some(ref service) = q.service
-        && !service.trim().is_empty()
-        && entry.service.as_deref() != Some(service.trim())
-    {
-        return false;
-    }
-    if let Some(kind) = q.kind
-        && entry.kind != kind
-    {
-        return false;
-    }
-    if q.only_errors && !entry_is_error(entry) {
-        return false;
-    }
-    if let Some(since) = q.since
-        && entry.ts < since
-    {
-        return false;
-    }
-    if let Some(ref kw) = q.keyword
-        && !kw.trim().is_empty()
-    {
-        let needle = kw.trim().to_ascii_lowercase();
-        let in_msg = entry.message.to_ascii_lowercase().contains(&needle);
-        let in_src = entry.source.to_ascii_lowercase().contains(&needle);
-        let in_svc = entry
-            .service
-            .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains(&needle));
-        let in_req = entry
-            .req_id
-            .as_deref()
-            .is_some_and(|s| s.to_ascii_lowercase().contains(&needle));
-        let in_err = entry.err_class.as_str().contains(&needle);
-        if !in_msg && !in_src && !in_svc && !in_req && !in_err {
-            return false;
-        }
-    }
-    true
-}
-
 #[async_trait]
 impl LedgerSlot for DefaultLedger {
     fn manifest(&self) -> &ModuleManifest {
@@ -309,17 +239,6 @@ impl LedgerSlot for DefaultLedger {
             bytes: event.bytes,
             message: event.redacted_summary.clone(),
         };
-
-        {
-            let mut pulses = self
-                .pulses
-                .lock()
-                .map_err(|_| anyhow::anyhow!("ledger pulses lock poisoned"))?;
-            if pulses.len() >= MAX_PULSE_RING_ENTRIES {
-                pulses.pop_front();
-            }
-            pulses.push_back(event);
-        }
 
         self.push_entry(entry)
     }
@@ -383,7 +302,7 @@ impl LedgerSlot for DefaultLedger {
 
         let mut matched: Vec<LogEntry> = all
             .into_iter()
-            .filter(|e| matches_query(e, query))
+            .filter(|e| matches_log_query(e, query))
             .collect();
 
         matched.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| b.id.cmp(&a.id)));
@@ -413,28 +332,59 @@ impl LedgerSlot for DefaultLedger {
             limit: 100,
             ..Default::default()
         };
-        let mut recent_errors = self.query_logs(&err_query).await?.entries;
-        for log in &ctx.recent_logs {
-            if entry_is_error(log) {
-                let mut clean = log.clone();
-                clean.message = self.vault.redact_text(&clean.message);
+        let mut recent_errors = Vec::new();
+        let mut seen_errors = HashSet::new();
+        let local_errors = self.query_logs(&err_query).await?.entries;
+        for log in local_errors.into_iter().chain(
+            ctx.recent_logs
+                .iter()
+                .filter(|e| log_entry_is_error(e))
+                .cloned(),
+        ) {
+            let mut clean = log;
+            clean.message = self.vault.redact_text(&clean.message);
+            if seen_errors.insert(clean.dedup_key()) {
                 recent_errors.push(clean);
             }
         }
-        recent_errors.sort_by_key(|a| std::cmp::Reverse(a.ts));
+        recent_errors.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| b.id.cmp(&a.id)));
         recent_errors.truncate(100);
 
-        let mut recent_pulses: Vec<StreamEvent> = self
-            .pulses
+        let mut recent_pulses: Vec<StreamEvent> = Vec::new();
+        let mut seen_pulses: HashSet<(i64, String, String, String)> = HashSet::new();
+        let local_pulses: Vec<StreamEvent> = self
+            .entries
             .lock()
-            .map_err(|_| anyhow::anyhow!("ledger pulses lock poisoned"))?
+            .map_err(|_| anyhow::anyhow!("ledger entries lock poisoned"))?
             .iter()
-            .cloned()
+            .filter(|e| matches!(e.kind, StreamKind::GatewayPulse | StreamKind::AuditEvent))
+            .map(|e| StreamEvent {
+                ts: e.ts,
+                req_id: e.req_id.clone().unwrap_or_default(),
+                source: e.source.clone(),
+                endpoint_id: e.service.clone(),
+                kind: e.kind,
+                severity: e.severity,
+                status: e.status,
+                err_class: e.err_class,
+                ttft_ms: e.ttft_ms,
+                total_ms: e.total_ms,
+                bytes: e.bytes,
+                redacted_summary: e.message.clone(),
+            })
             .collect();
-        for p in &ctx.recent_pulses {
-            let mut clean = p.clone();
-            clean.redacted_summary = self.vault.redact_text(&clean.redacted_summary);
-            recent_pulses.push(clean);
+
+        for mut p in ctx.recent_pulses.iter().cloned().chain(local_pulses) {
+            p.redacted_summary = self.vault.redact_text(&p.redacted_summary);
+            let key = (
+                p.ts.timestamp_millis(),
+                p.req_id.clone(),
+                p.source.clone(),
+                p.redacted_summary.clone(),
+            );
+            if seen_pulses.insert(key) {
+                recent_pulses.push(p);
+            }
         }
         recent_pulses.sort_by_key(|a| std::cmp::Reverse(a.ts));
         recent_pulses.truncate(100);

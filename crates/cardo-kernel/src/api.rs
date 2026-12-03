@@ -11,7 +11,7 @@ use crate::proxy::{
     auth_error_response, build_resource_uri, handle_mcp_proxy, handle_v1_model_proxy,
     handle_v1_models, headers_to_btreemap,
 };
-use crate::state::{KernelState, RuntimeState, resolve_secret_value};
+use crate::state::{KernelState, RollbackError, RuntimeState, resolve_secret_value};
 use crate::updater::{build_update_status_view, evaluate_current_idle_gate};
 use axum::Json;
 use axum::Router;
@@ -36,7 +36,7 @@ use cardo_core::module::{
 };
 use cardo_core::redact::{redact_json_value, redact_text};
 use cardo_core::telemetry::read_self_rss_kib;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rust_embed::Embed;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -58,15 +58,9 @@ struct ApplyRequest {
 }
 
 /// Builds the complete Cardo Axum router backed by lock-free `ArcSwap<RuntimeState>`.
+/// Request body size limits are enforced dynamically per-request from live
+/// `rt.config.server.max_request_body_bytes` so hot-reloads take effect immediately.
 pub fn build_router(state: Arc<KernelState>) -> Router {
-    let max_body = state
-        .runtime
-        .load()
-        .config
-        .server
-        .max_request_body_bytes
-        .max(64 * 1024);
-
     Router::new()
         // Liveness probe (unauthenticated)
         .route("/healthz", get(healthz_handler))
@@ -135,9 +129,43 @@ pub fn build_router(state: Arc<KernelState>) -> Router {
         .route("/v1/{*rest}", any(fail_closed_not_found))
         // Dynamic dispatch (control_mcp.path + hot-reloaded Virtual MCP profiles + embedded UI)
         .fallback(dynamic_dispatch_or_ui)
-        .layer(DefaultBodyLimit::max(max_body))
+        .layer(DefaultBodyLimit::disable())
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state)
+}
+
+async fn read_bounded_body(
+    headers: &HeaderMap,
+    body: Body,
+    max_body: usize,
+) -> std::result::Result<axum::body::Bytes, Response> {
+    if let Some(len) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        && len > max_body
+    {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(ApiEnvelope::<serde_json::Value>::err(
+                "payload_too_large",
+                ErrorClass::PolicyBlocked,
+                "request body exceeds max_request_body_bytes",
+            )),
+        )
+            .into_response());
+    }
+    axum::body::to_bytes(body, max_body).await.map_err(|_| {
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(ApiEnvelope::<serde_json::Value>::err(
+                "payload_too_large",
+                ErrorClass::PolicyBlocked,
+                "request body exceeds max_request_body_bytes",
+            )),
+        )
+            .into_response()
+    })
 }
 
 async fn security_headers_middleware(req: Request, next: Next) -> Response {
@@ -442,17 +470,40 @@ async fn api_update_status_handler(
 // Declarative Control Plane Endpoints: plan / apply / rollback
 // ---------------------------------------------------------------------------
 
-async fn api_control_plan_handler(
-    State(state): State<Arc<KernelState>>,
-    headers: HeaderMap,
-    Json(req): Json<PlanRequest>,
-) -> Response {
+async fn api_control_plan_handler(State(state): State<Arc<KernelState>>, req: Request) -> Response {
     let rt = state.runtime.load();
-    if let Err(resp) =
-        require_admin_auth(&state, &rt, &Method::POST, "/api/control/plan", &headers).await
+    let (parts, body) = req.into_parts();
+    if let Err(resp) = require_admin_auth(
+        &state,
+        &rt,
+        &Method::POST,
+        "/api/control/plan",
+        &parts.headers,
+    )
+    .await
     {
         return resp;
     }
+
+    let max_body = rt.config.server.max_request_body_bytes.max(1024);
+    let raw_body = match read_bounded_body(&parts.headers, body, max_body).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let req: PlanRequest = match serde_json::from_slice(&raw_body) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiEnvelope::<PlanReceipt>::err(
+                    "invalid_plan_request",
+                    ErrorClass::ConfigInvalid,
+                    "expected JSON body with 'yaml' field",
+                )),
+            )
+                .into_response();
+        }
+    };
 
     match rt
         .modules
@@ -475,15 +526,41 @@ async fn api_control_plan_handler(
 
 async fn api_control_apply_handler(
     State(state): State<Arc<KernelState>>,
-    headers: HeaderMap,
-    Json(req): Json<ApplyRequest>,
+    req: Request,
 ) -> Response {
     let rt = state.runtime.load();
-    if let Err(resp) =
-        require_admin_auth(&state, &rt, &Method::POST, "/api/control/apply", &headers).await
+    let (parts, body) = req.into_parts();
+    if let Err(resp) = require_admin_auth(
+        &state,
+        &rt,
+        &Method::POST,
+        "/api/control/apply",
+        &parts.headers,
+    )
+    .await
     {
         return resp;
     }
+
+    let max_body = rt.config.server.max_request_body_bytes.max(1024);
+    let raw_body = match read_bounded_body(&parts.headers, body, max_body).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+    let req: ApplyRequest = match serde_json::from_slice(&raw_body) {
+        Ok(v) => v,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(ApiEnvelope::<ApplyReceipt>::err(
+                    "invalid_apply_request",
+                    ErrorClass::ConfigInvalid,
+                    "expected JSON body with 'plan_id' field",
+                )),
+            )
+                .into_response();
+        }
+    };
 
     let (mut receipt, new_cfg) = match rt
         .modules
@@ -493,12 +570,18 @@ async fn api_control_apply_handler(
     {
         Ok(pair) => pair,
         Err(err) => {
+            let err_msg = redact_text(&err.to_string());
+            let (status, err_class) = if !rt.config.control_mcp.allow_apply {
+                (StatusCode::FORBIDDEN, ErrorClass::PolicyBlocked)
+            } else {
+                (StatusCode::BAD_REQUEST, ErrorClass::ConfigInvalid)
+            };
             return (
-                StatusCode::BAD_REQUEST,
+                status,
                 Json(ApiEnvelope::<ApplyReceipt>::err(
                     "apply_plan_rejected",
-                    ErrorClass::ConfigInvalid,
-                    redact_text(&err.to_string()),
+                    err_class,
+                    err_msg,
                 )),
             )
                 .into_response();
@@ -510,6 +593,7 @@ async fn api_control_apply_handler(
             new_cfg,
             "apply_plan",
             Some(&req.plan_id),
+            Some(&receipt.old_sha256),
             "applied declarative config plan via /api/control/apply",
         )
         .await
@@ -517,9 +601,7 @@ async fn api_control_apply_handler(
         Ok((old_sha, new_sha, backup_path)) => {
             receipt.old_sha256 = old_sha;
             receipt.new_sha256 = new_sha;
-            if receipt.backup_path.is_none() {
-                receipt.backup_path = backup_path;
-            }
+            receipt.backup_path = backup_path;
             receipt.rolled_back_on_error = false;
             let _ = state.collect_snapshots_once().await;
             Json(ApiEnvelope::<ApplyReceipt>::ok(receipt)).into_response()
@@ -543,6 +625,7 @@ async fn api_control_apply_handler(
                     redact_text(&err.to_string())
                 ),
             });
+            receipt.backup_path = None;
             receipt.rolled_back_on_error = true;
             (
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -580,52 +663,47 @@ async fn api_control_rollback_handler(
         return resp;
     }
 
-    match rt.modules.control_mcp().rollback().await {
-        Ok((receipt, prev_cfg)) => {
-            match state
-                .apply_new_config(
-                    prev_cfg,
-                    "rollback",
-                    None,
-                    "rolled back configuration via /api/control/rollback",
-                )
-                .await
-            {
-                Ok(_) => {
-                    let _ = state.collect_snapshots_once().await;
-                    Json(ApiEnvelope::<RollbackReceipt>::ok(receipt)).into_response()
-                }
-                Err(err) => (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ApiEnvelope::<RollbackReceipt>::err(
-                        "rollback_swap_failed",
-                        ErrorClass::Internal,
-                        redact_text(&err.to_string()),
-                    )),
-                )
-                    .into_response(),
-            }
+    match state.rollback_config("/api/control/rollback").await {
+        Ok(receipt) => {
+            let _ = state.collect_snapshots_once().await;
+            Json(ApiEnvelope::<RollbackReceipt>::ok(receipt)).into_response()
         }
-        Err(_) => match state.rollback_runtime().await {
-            Ok((restored_from, restored_sha256)) => {
-                let _ = state.collect_snapshots_once().await;
-                Json(ApiEnvelope::ok(RollbackReceipt {
-                    rolled_back_at: Utc::now(),
-                    restored_from,
-                    restored_sha256,
-                }))
-                .into_response()
-            }
-            Err(err) => (
-                StatusCode::CONFLICT,
-                Json(ApiEnvelope::<RollbackReceipt>::err(
-                    "rollback_unavailable",
-                    ErrorClass::ConfigInvalid,
-                    redact_text(&err.to_string()),
-                )),
-            )
-                .into_response(),
-        },
+        Err(RollbackError::PolicyBlocked(msg)) => (
+            StatusCode::FORBIDDEN,
+            Json(ApiEnvelope::<RollbackReceipt>::err(
+                "rollback_disabled",
+                ErrorClass::PolicyBlocked,
+                redact_text(&msg),
+            )),
+        )
+            .into_response(),
+        Err(RollbackError::Unavailable(msg)) => (
+            StatusCode::CONFLICT,
+            Json(ApiEnvelope::<RollbackReceipt>::err(
+                "rollback_unavailable",
+                ErrorClass::ConfigInvalid,
+                redact_text(&msg),
+            )),
+        )
+            .into_response(),
+        Err(RollbackError::SelfCheckFailed(msg)) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(ApiEnvelope::<RollbackReceipt>::err(
+                "rollback_self_check_failed",
+                ErrorClass::ConfigInvalid,
+                redact_text(&msg),
+            )),
+        )
+            .into_response(),
+        Err(RollbackError::Internal(msg)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ApiEnvelope::<RollbackReceipt>::err(
+                "rollback_failed",
+                ErrorClass::Internal,
+                redact_text(&msg),
+            )),
+        )
+            .into_response(),
     }
 }
 
@@ -766,11 +844,17 @@ fn verify_probe_hmac_request(
 
 async fn api_probe_heartbeat_handler(
     State(state): State<Arc<KernelState>>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
+    req: Request,
 ) -> Response {
     let rt = state.runtime.load();
-    let header_node_id = match verify_probe_hmac_request(&state, &rt, &headers, &body) {
+    let (parts, body) = req.into_parts();
+    let max_body = rt.config.server.max_request_body_bytes.max(1024);
+    let body = match read_bounded_body(&parts.headers, body, max_body).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+
+    let header_node_id = match verify_probe_hmac_request(&state, &rt, &parts.headers, &body) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
@@ -803,25 +887,32 @@ async fn api_probe_heartbeat_handler(
             .into_response();
     }
 
-    if let Err(err) = state.store.upsert_heartbeat(&hb) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ApiEnvelope::<ProbeHeartbeatAck>::err(
-                "heartbeat_persist_failed",
-                ErrorClass::Internal,
-                redact_text(&err.to_string()),
-            )),
-        )
-            .into_response();
-    }
+    let hb_db = hb.clone();
+    let received_at = match state.with_store(move |s| s.upsert_heartbeat(&hb_db)).await {
+        Ok(ts) => ts,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ApiEnvelope::<ProbeHeartbeatAck>::err(
+                    "heartbeat_persist_failed",
+                    ErrorClass::Internal,
+                    redact_text(&err.to_string()),
+                )),
+            )
+                .into_response();
+        }
+    };
 
-    let _ = rt.modules.mesh().ingest_probe_heartbeat(hb.clone());
-    if let Ok(mut guard) = state.heartbeats.write() {
-        guard.insert(hb.node_id.clone(), hb.clone());
-    }
-    // Invalidate cached network snapshot so next GET /api/network reflects the fresh heartbeat.
+    let _ = rt
+        .modules
+        .mesh()
+        .ingest_probe_heartbeat_at(hb.clone(), received_at);
+    // Invalidate BOTH network and hub snapshot caches so alerts & node status refresh immediately.
     if let Ok(mut net_guard) = state.network_snapshot.write() {
         *net_guard = None;
+    }
+    if let Ok(mut hub_guard) = state.hub_snapshot.write() {
+        *hub_guard = None;
     }
 
     Json(ApiEnvelope::ok(ProbeHeartbeatAck {
@@ -831,11 +922,7 @@ async fn api_probe_heartbeat_handler(
     .into_response()
 }
 
-async fn api_probe_logs_handler(
-    State(state): State<Arc<KernelState>>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
+async fn api_probe_logs_handler(State(state): State<Arc<KernelState>>, req: Request) -> Response {
     let rt = state.runtime.load();
     if !rt.config.ledger.accept_probe_logs {
         return (
@@ -849,7 +936,14 @@ async fn api_probe_logs_handler(
             .into_response();
     }
 
-    let header_node_id = match verify_probe_hmac_request(&state, &rt, &headers, &body) {
+    let (parts, body) = req.into_parts();
+    let max_body = rt.config.server.max_request_body_bytes.max(1024);
+    let body = match read_bounded_body(&parts.headers, body, max_body).await {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+
+    let header_node_id = match verify_probe_hmac_request(&state, &rt, &parts.headers, &body) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
@@ -882,13 +976,14 @@ async fn api_probe_logs_handler(
             .into_response();
     }
 
-    // Mandatory hub-side redaction defense-in-depth before persistence or LedgerSlot handoff.
+    // Mandatory hub-side redaction defense-in-depth before persistence in canonical SQLite store.
     for rec in &mut batch.records {
         rec.message = rt.modules.vault_ref().redact_text(&rec.message);
         rec.message = redact_text(&rec.message);
     }
 
-    let persisted = match state.store.insert_probe_logs(&batch) {
+    let node_id = batch.node_id.clone();
+    let persisted = match state.with_store(move |s| s.insert_probe_logs(&batch)).await {
         Ok(n) => n,
         Err(err) => {
             return (
@@ -903,11 +998,9 @@ async fn api_probe_logs_handler(
         }
     };
 
-    let _ = rt.modules.ledger().ingest_probe_logs(batch.clone());
-
     Json(ApiEnvelope::ok(ProbeLogsAck {
         ingested: persisted,
-        node_id: batch.node_id,
+        node_id,
     }))
     .into_response()
 }
@@ -923,7 +1016,7 @@ async fn oauth_delegate_handler(State(state): State<Arc<KernelState>>, req: Requ
     let query = req.uri().query().map(String::from);
     let headers_map = headers_to_btreemap(req.headers());
 
-    let max_body = rt.config.server.max_request_body_bytes.max(64 * 1024);
+    let max_body = rt.config.server.max_request_body_bytes.max(1024);
     let body = match axum::body::to_bytes(req.into_body(), max_body).await {
         Ok(b) => b,
         Err(_) => {
@@ -1011,7 +1104,7 @@ async fn handle_control_mcp(
     };
 
     let _stream_guard = state.acquire_stream_guard();
-    let max_body = rt.config.server.max_request_body_bytes.max(64 * 1024);
+    let max_body = rt.config.server.max_request_body_bytes.max(1024);
     let raw_body = match axum::body::to_bytes(req.into_body(), max_body).await {
         Ok(b) => b,
         Err(_) => {
@@ -1066,15 +1159,124 @@ async fn handle_control_mcp(
         (None, params)
     };
 
+    // Route `cardo_rollback` through the single canonical `KernelState::rollback_config`
+    // path so `allow_apply=false`, 8-slot self-check, heartbeat re-hydration, and audit pulses
+    // are enforced identically across `/cardo/mcp` and `/api/control/rollback`.
+    if method_name == "tools/call" && tool_name.as_deref() == Some("cardo_rollback") {
+        let (ok, err_class, mut payload) = match state.rollback_config("/cardo/mcp").await {
+            Ok(receipt) => {
+                let _ = state.collect_snapshots_once().await;
+                let mut structured =
+                    serde_json::to_value(&receipt).unwrap_or(serde_json::Value::Null);
+                rt.modules.vault_ref().redact_json(&mut structured);
+                let text =
+                    serde_json::to_string_pretty(&structured).unwrap_or_else(|_| "{}".to_string());
+                (
+                    true,
+                    ErrorClass::None,
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": jsonrpc_id.clone().unwrap_or(serde_json::Value::Null),
+                        "result": {
+                            "content": [{ "type": "text", "text": text }],
+                            "structuredContent": structured,
+                            "isError": false,
+                        }
+                    }),
+                )
+            }
+            Err(RollbackError::PolicyBlocked(msg)) => (
+                false,
+                ErrorClass::PolicyBlocked,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": jsonrpc_id.clone().unwrap_or(serde_json::Value::Null),
+                    "error": {
+                        "code": -32003,
+                        "message": redact_text(&msg),
+                        "data": { "err_class": ErrorClass::PolicyBlocked.as_str() }
+                    }
+                }),
+            ),
+            Err(RollbackError::Unavailable(msg) | RollbackError::SelfCheckFailed(msg)) => (
+                false,
+                ErrorClass::ConfigInvalid,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": jsonrpc_id.clone().unwrap_or(serde_json::Value::Null),
+                    "error": {
+                        "code": -32002,
+                        "message": redact_text(&msg),
+                        "data": { "err_class": ErrorClass::ConfigInvalid.as_str() }
+                    }
+                }),
+            ),
+            Err(RollbackError::Internal(msg)) => (
+                false,
+                ErrorClass::Internal,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": jsonrpc_id.clone().unwrap_or(serde_json::Value::Null),
+                    "error": {
+                        "code": -32603,
+                        "message": redact_text(&msg),
+                        "data": { "err_class": ErrorClass::Internal.as_str() }
+                    }
+                }),
+            ),
+        };
+        redact_json_value(&mut payload);
+        let encoded = serde_json::to_vec(&payload).unwrap_or_default();
+        state.emit_pulse(StreamEvent {
+            ts: Utc::now(),
+            req_id,
+            source: "control_mcp".to_string(),
+            endpoint_id: Some("cardo_rollback".to_string()),
+            kind: StreamKind::AuditEvent,
+            severity: if ok { Severity::Ok } else { Severity::Warn },
+            status: Some(StatusCode::OK.as_u16()),
+            err_class,
+            ttft_ms: None,
+            total_ms: Some(started.elapsed().as_millis() as u64),
+            bytes: Some(encoded.len() as u64),
+            redacted_summary: format!(
+                "POST {path} method={method_name} tool=cardo_rollback ok={ok}"
+            ),
+        });
+        return (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            encoded,
+        )
+            .into_response();
+    }
+
     let call = ControlMcpCall {
         jsonrpc_id: jsonrpc_id.clone(),
         method: method_name.clone(),
         tool_name: tool_name.clone(),
-        arguments,
+        arguments: arguments.clone(),
         principal,
     };
 
-    let ctx = state.build_runtime_context().await;
+    // Build tailored RuntimeContext: `cardo_logs_query` executes the real merged SQLite + Ledger
+    // query with the caller's filters (up to 500 rows), while lightweight handshake methods skip log IO.
+    let log_query_opt =
+        if method_name == "tools/call" && tool_name.as_deref() == Some("cardo_logs_query") {
+            Some(parse_control_mcp_log_query(&arguments))
+        } else if matches!(
+            method_name.as_str(),
+            "initialize" | "ping" | "notifications/initialized" | "tools/list"
+        ) {
+            None
+        } else {
+            Some(LogQuery {
+                limit: 100,
+                ..LogQuery::default()
+            })
+        };
+
+    let ctx = state.build_runtime_context_for_logs(log_query_opt).await;
     let mut result = match rt.modules.control_mcp().handle_call(&call, &ctx).await {
         Ok(res) => res,
         Err(err) => {
@@ -1107,53 +1309,82 @@ async fn handle_control_mcp(
         }
     };
 
-    // Whenever ControlMcpSlot mutates config, atomically rebuild + self-check + swap ArcSwap!
+    // Whenever ControlMcpSlot mutates config, atomically rebuild + self-check + write single backup + swap ArcSwap!
     if let Some(new_cfg) = result.mutated_config.take() {
         let action = tool_name.as_deref().unwrap_or("control_mcp_mutate");
-        if let Err(err) = state
+        let applied_plan_id = if action == "cardo_apply_plan" {
+            arguments.get("plan_id").and_then(serde_json::Value::as_str)
+        } else {
+            None
+        };
+        match state
             .apply_new_config(
                 new_cfg,
                 action,
-                None,
+                applied_plan_id,
+                Some(&rt.config_sha256),
                 &format!("config mutation via Control MCP tool '{action}'"),
             )
             .await
         {
-            state.emit_pulse(StreamEvent {
-                ts: Utc::now(),
-                req_id,
-                source: "control_mcp".to_string(),
-                endpoint_id: tool_name,
-                kind: StreamKind::AuditEvent,
-                severity: Severity::Critical,
-                status: Some(StatusCode::UNPROCESSABLE_ENTITY.as_u16()),
-                err_class: ErrorClass::ConfigInvalid,
-                ttft_ms: None,
-                total_ms: Some(started.elapsed().as_millis() as u64),
-                bytes: None,
-                redacted_summary: format!(
-                    "control_mcp self-check failed (auto-rolled back): {}",
-                    redact_text(&err.to_string())
-                ),
-            });
-            return (
-                StatusCode::OK,
-                Json(serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "id": jsonrpc_id,
-                    "error": {
-                        "code": -32001,
-                        "message": format!("config self-check failed; automatically rolled back: {}", redact_text(&err.to_string())),
-                        "data": {
-                            "err_class": ErrorClass::ConfigInvalid.as_str(),
-                            "rolled_back_on_error": true
-                        }
+            Ok((old_sha, new_sha, backup_path)) => {
+                // Populate real post-commit backup_path & hashes into MCP tool receipt payload.
+                if let Some(structured) = result
+                    .payload
+                    .get_mut("result")
+                    .and_then(|r| r.get_mut("structuredContent"))
+                    .and_then(|s| s.as_object_mut())
+                {
+                    if let Some(bp) = backup_path {
+                        structured.insert("backup_path".to_string(), serde_json::Value::String(bp));
                     }
-                })),
-            )
-                .into_response();
+                    structured.insert("old_sha256".to_string(), serde_json::Value::String(old_sha));
+                    structured.insert("new_sha256".to_string(), serde_json::Value::String(new_sha));
+                    if let Ok(pretty) = serde_json::to_string_pretty(&structured)
+                        && let Some(text_node) =
+                            result.payload.pointer_mut("/result/content/0/text")
+                    {
+                        *text_node = serde_json::Value::String(pretty);
+                    }
+                }
+                let _ = state.collect_snapshots_once().await;
+            }
+            Err(err) => {
+                state.emit_pulse(StreamEvent {
+                    ts: Utc::now(),
+                    req_id,
+                    source: "control_mcp".to_string(),
+                    endpoint_id: tool_name,
+                    kind: StreamKind::AuditEvent,
+                    severity: Severity::Critical,
+                    status: Some(StatusCode::UNPROCESSABLE_ENTITY.as_u16()),
+                    err_class: ErrorClass::ConfigInvalid,
+                    ttft_ms: None,
+                    total_ms: Some(started.elapsed().as_millis() as u64),
+                    bytes: None,
+                    redacted_summary: format!(
+                        "control_mcp self-check failed (auto-rolled back): {}",
+                        redact_text(&err.to_string())
+                    ),
+                });
+                return (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": jsonrpc_id,
+                        "error": {
+                            "code": -32001,
+                            "message": format!("config self-check failed; automatically rolled back: {}", redact_text(&err.to_string())),
+                            "data": {
+                                "err_class": ErrorClass::ConfigInvalid.as_str(),
+                                "rolled_back_on_error": true
+                            }
+                        }
+                    })),
+                )
+                    .into_response();
+            }
         }
-        let _ = state.collect_snapshots_once().await;
     }
 
     redact_json_value(&mut result.payload);
@@ -1188,6 +1419,50 @@ async fn handle_control_mcp(
         encoded,
     )
         .into_response()
+}
+
+fn parse_control_mcp_log_query(args: &serde_json::Value) -> LogQuery {
+    let limit = args
+        .get("limit")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(100)
+        .clamp(1, 500) as usize;
+    LogQuery {
+        source: args
+            .get("source")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        node_id: args
+            .get("node_id")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        service: args
+            .get("service")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        kind: args
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| s.trim().parse::<StreamKind>().ok()),
+        only_errors: args
+            .get("only_errors")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        keyword: args
+            .get("keyword")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
+        since: args
+            .get("since")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc)),
+        limit,
+    }
 }
 
 // ---------------------------------------------------------------------------

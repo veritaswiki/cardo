@@ -45,6 +45,7 @@ When staging Cardo alongside existing local services:
 `cardo-probe` runs a single-threaded Tokio runtime (`< 8 MiB` RSS) and pushes only unidirectional HMAC-SHA256 anti-replay signed heartbeats and pre-redacted allowlisted logs:
 - Supports outbound `socks5h://` proxies via `--proxy-url socks5h://127.0.0.1:7891`.
 - Uses capped exponential backoff on hub errors to prevent reconnect storms.
+- `deploy/cardo-probe.service` includes `SupplementaryGroups=systemd-journal` so the unprivileged `cardo-probe` user can read allowlisted `--systemd-unit` logs via `journalctl`.
 - Test connectivity with `--once`:
 
 ```bash
@@ -69,9 +70,12 @@ cardo-probe \
      --signing-key-file /run/secrets/cardo-release.ed25519
    ```
 2. Configure `update.publisher_pubkey_hex` in `/etc/cardo/cardo.yaml`.
-3. Enable `cardo-update.timer` to apply verified updates automatically only when `active_streams == 0` inside the configured UTC idle window.
-4. Roll back instantaneously to the preserved `.bak` binary if needed:
+3. Enable `cardo-update.timer` to run `cardo self-update --apply --config /etc/cardo/cardo.yaml`:
+   - When `--config` is passed, `cardo self-update` automatically queries the running local daemon's `/healthz` endpoint (`http://{bind_host}:{port}/healthz`) to inspect live `active_streams` and `idle_gate_ready`, deferring automatically if any stream is active or the daemon is not idle-ready (bypassable manually via `--force-idle`).
+   - Staged binaries are cryptographically verified (`SHA-256` + `Ed25519`) and must pass `--version` execution before atomically replacing the binary and preserving `.bak`.
+4. After restarting `cardo.service`, verify `GET http://127.0.0.1:18080/healthz` reports `"status": "ok"` and `"modules_healthy": true`. If the post-restart health check fails, roll back instantaneously to the preserved `.bak` binary and restart:
    ```bash
    cardo self-update --rollback --config /etc/cardo/cardo.yaml
+   sudo systemctl restart cardo.service
    cardo-probe self-update --rollback
    ```

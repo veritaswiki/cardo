@@ -7,7 +7,7 @@ use cardo_core::config::UpdateConfig;
 use cardo_core::crypto::{
     constant_time_str_eq, generate_ed25519_keypair, sha256_file, sha256_hex, sign_ed25519_hex,
 };
-use cardo_core::model::UpdateStatusView;
+use cardo_core::model::{ApiEnvelope, HealthzResponse, UpdateStatusView};
 use cardo_core::module::ModuleManifest;
 pub use cardo_core::update::{
     ComponentUpdateOptions, MANIFEST_ASSET_NAME, SHA256SUMS_ASSET_NAME, SelfUpdateOutcome,
@@ -15,14 +15,15 @@ pub use cardo_core::update::{
 };
 use cardo_core::update::{
     IdleGateConfig, IdleGateDecision, IdleGateInput, MAX_BINARY_BYTES, SignedReleaseArtifact,
-    SignedReleaseDelta, SignedReleaseManifest, apply_delta, backup_path_for, create_delta,
-    evaluate_idle_gate, parse_stable_semver, run_component_self_update,
+    SignedReleaseDelta, SignedReleaseManifest, apply_delta, backup_path_for, build_http_client,
+    create_delta, evaluate_idle_gate, parse_stable_semver, run_component_self_update,
 };
 use cardo_modules::sandbox::verify_signed_manifest;
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub struct PackReleaseParams {
@@ -313,6 +314,45 @@ pub fn verify_module_manifest_file(
     }
 
     Ok(manifest)
+}
+
+/// Live IdleGate snapshot queried from a running local `cardo` daemon's `/healthz` endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveDaemonIdleState {
+    pub active_streams: usize,
+    pub idle_gate_ready: bool,
+}
+
+/// Queries local `http://{bind_host}:{port}/healthz` with a short 2s timeout (bypassing proxies)
+/// to inspect live `active_streams` and `idle_gate_ready`. Returns `None` when no daemon is listening.
+pub async fn probe_local_daemon_health(bind_host: &str, port: u16) -> Option<LiveDaemonIdleState> {
+    let host = if bind_host.contains(':') && !bind_host.starts_with('[') {
+        format!("[{bind_host}]")
+    } else {
+        bind_host.trim().to_string()
+    };
+    if host.is_empty() || port == 0 {
+        return None;
+    }
+    let url = format!("http://{host}:{port}/healthz");
+    let client = build_http_client(
+        &format!("cardo/{CARDO_VERSION}"),
+        None,
+        Duration::from_secs(2),
+        true,
+        true,
+    )
+    .ok()?;
+    let resp = client.get(&url).send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let env: ApiEnvelope<HealthzResponse> = resp.json().await.ok()?;
+    let data = env.data?;
+    Some(LiveDaemonIdleState {
+        active_streams: data.active_streams,
+        idle_gate_ready: data.idle_gate_ready,
+    })
 }
 
 /// Runs `cardo self-update` supporting `--check`, `--apply`, and `--rollback`

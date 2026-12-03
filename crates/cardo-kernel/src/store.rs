@@ -63,6 +63,19 @@ fn parse_utc_ts(raw: &str) -> DateTime<Utc> {
         .unwrap_or_else(|_| Utc::now())
 }
 
+fn escape_like_pattern(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '%' => out.push_str("\\%"),
+            '_' => out.push_str("\\_"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 impl KernelStore {
     pub fn open(
         data_dir: &Path,
@@ -179,7 +192,17 @@ impl KernelStore {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    pub fn upsert_heartbeat(&self, hb: &ProbeHeartbeat) -> Result<()> {
+    pub fn upsert_heartbeat(&self, hb: &ProbeHeartbeat) -> Result<DateTime<Utc>> {
+        let received_at = Utc::now();
+        self.upsert_heartbeat_at(hb, received_at)?;
+        Ok(received_at)
+    }
+
+    pub fn upsert_heartbeat_at(
+        &self,
+        hb: &ProbeHeartbeat,
+        received_at: DateTime<Utc>,
+    ) -> Result<()> {
         let conn = self.lock_conn();
         let payload = serde_json::to_string(hb).context("failed serializing probe heartbeat")?;
         conn.execute(
@@ -188,24 +211,25 @@ impl KernelStore {
              ON CONFLICT(node_id) DO UPDATE SET
                  payload = excluded.payload,
                  updated_at = excluded.updated_at",
-            params![hb.node_id, payload, format_utc_ts(hb.timestamp)],
+            params![hb.node_id, payload, format_utc_ts(received_at)],
         )
         .context("failed upserting probe heartbeat")?;
         Ok(())
     }
 
-    pub fn load_heartbeats(&self) -> Result<HashMap<String, ProbeHeartbeat>> {
+    pub fn load_heartbeats(&self) -> Result<HashMap<String, (ProbeHeartbeat, DateTime<Utc>)>> {
         let conn = self.lock_conn();
-        let mut stmt = conn.prepare("SELECT node_id, payload FROM probe_heartbeats")?;
+        let mut stmt = conn.prepare("SELECT node_id, payload, updated_at FROM probe_heartbeats")?;
         let mut out = HashMap::new();
         let rows = stmt.query_map([], |row| {
             let id: String = row.get(0)?;
             let payload: String = row.get(1)?;
-            Ok((id, payload))
+            let updated_at: String = row.get(2)?;
+            Ok((id, payload, updated_at))
         })?;
         for row in rows.flatten() {
             if let Ok(hb) = serde_json::from_str::<ProbeHeartbeat>(&row.1) {
-                out.insert(row.0, hb);
+                out.insert(row.0, (hb, parse_utc_ts(&row.2)));
             }
         }
         Ok(out)
@@ -214,7 +238,6 @@ impl KernelStore {
     pub fn insert_metric_point(&self, pt: &MetricPoint) -> Result<()> {
         let conn = self.lock_conn();
         let ts = format_utc_ts(pt.ts);
-        let cutoff = format_utc_ts(pt.ts - Duration::days(self.retention_days));
 
         conn.execute(
             "INSERT INTO metrics_history
@@ -234,8 +257,18 @@ impl KernelStore {
                 pt.rss_kib.map(|v| v as i64),
             ],
         )?;
-        conn.execute("DELETE FROM metrics_history WHERE ts < ?1", params![cutoff])?;
         Ok(())
+    }
+
+    /// Periodic retention pruning executed outside per-row write hot paths.
+    pub fn prune_expired(&self, now: DateTime<Utc>) -> Result<(usize, usize)> {
+        let conn = self.lock_conn();
+        let cutoff = format_utc_ts(now - Duration::days(self.retention_days));
+        let deleted_logs =
+            conn.execute("DELETE FROM stream_logs WHERE ts < ?1", params![cutoff])?;
+        let deleted_metrics =
+            conn.execute("DELETE FROM metrics_history WHERE ts < ?1", params![cutoff])?;
+        Ok((deleted_logs, deleted_metrics))
     }
 
     pub fn recent_metrics(&self, limit: usize) -> Result<Vec<MetricPoint>> {
@@ -278,7 +311,6 @@ impl KernelStore {
     pub fn insert_log_entry(&self, entry: &LogEntry) -> Result<i64> {
         let conn = self.lock_conn();
         let ts = format_utc_ts(entry.ts);
-        let cutoff = format_utc_ts(entry.ts - Duration::days(self.retention_days));
         let clean_msg = redact_text(&entry.message);
 
         conn.execute(
@@ -303,17 +335,16 @@ impl KernelStore {
             ],
         )?;
         let id = conn.last_insert_rowid();
-        conn.execute("DELETE FROM stream_logs WHERE ts < ?1", params![cutoff])?;
         Ok(id)
     }
 
-    pub fn insert_stream_event(&self, ev: &StreamEvent) -> Result<i64> {
+    pub fn insert_stream_event(&self, ev: &StreamEvent, node_id: Option<&str>) -> Result<i64> {
         let entry = LogEntry {
             id: None,
             ts: ev.ts,
             req_id: Some(ev.req_id.clone()),
             source: ev.source.clone(),
-            node_id: None,
+            node_id: node_id.map(String::from),
             service: ev.endpoint_id.clone(),
             kind: ev.kind,
             severity: ev.severity,
@@ -330,7 +361,6 @@ impl KernelStore {
     pub fn insert_probe_logs(&self, batch: &ProbeLogBatch) -> Result<usize> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
-        let cutoff = format_utc_ts(Utc::now() - Duration::days(self.retention_days));
         let mut count = 0usize;
         {
             let mut stmt = tx.prepare(
@@ -353,7 +383,6 @@ impl KernelStore {
                 count += 1;
             }
         }
-        tx.execute("DELETE FROM stream_logs WHERE ts < ?1", params![cutoff])?;
         tx.commit()?;
         Ok(count)
     }
@@ -366,8 +395,17 @@ impl KernelStore {
         if let Some(ref source) = query.source
             && !source.trim().is_empty()
         {
-            binds.push(Value::Text(source.trim().to_string()));
-            clauses.push(format!("source = ?{}", binds.len()));
+            let trimmed = source.trim();
+            let exact_idx = binds.len() + 1;
+            binds.push(Value::Text(trimmed.to_ascii_lowercase()));
+            let prefix_idx = binds.len() + 1;
+            binds.push(Value::Text(format!(
+                "{}:%",
+                escape_like_pattern(&trimmed.to_ascii_lowercase())
+            )));
+            clauses.push(format!(
+                "(LOWER(source) = ?{exact_idx} OR LOWER(source) LIKE ?{prefix_idx} ESCAPE '\\')"
+            ));
         }
         if let Some(ref node_id) = query.node_id
             && !node_id.trim().is_empty()
@@ -394,9 +432,10 @@ impl KernelStore {
         if let Some(ref kw) = query.keyword
             && !kw.trim().is_empty()
         {
-            binds.push(Value::Text(format!("%{}%", kw.trim())));
+            let needle = format!("%{}%", escape_like_pattern(&kw.trim().to_ascii_lowercase()));
+            binds.push(Value::Text(needle));
             clauses.push(format!(
-                "(message LIKE ?{idx} OR source LIKE ?{idx} OR COALESCE(service, '') LIKE ?{idx} OR err_class LIKE ?{idx})",
+                "(LOWER(message) LIKE ?{idx} ESCAPE '\\' OR LOWER(source) LIKE ?{idx} ESCAPE '\\' OR LOWER(COALESCE(service, '')) LIKE ?{idx} ESCAPE '\\' OR LOWER(COALESCE(req_id, '')) LIKE ?{idx} ESCAPE '\\' OR LOWER(err_class) LIKE ?{idx} ESCAPE '\\')",
                 idx = binds.len()
             ));
         }
@@ -548,23 +587,43 @@ impl KernelStore {
         Ok(())
     }
 
+    /// Returns the latest unconsumed previous configuration snapshot for rollback,
+    /// maintaining stack semantics across `rollback` audit entries to eliminate
+    /// infinite `A <-> B` rollback ping-pong.
     pub fn latest_previous_config_yaml(
         &self,
         current_sha256: &str,
     ) -> Result<Option<(String, String)>> {
         let conn = self.lock_conn();
         let mut stmt = conn.prepare(
-            "SELECT sha256, yaml_content
+            "SELECT sha256, action, yaml_content
              FROM config_snapshots
-             WHERE sha256 != ?1
-             ORDER BY id DESC
-             LIMIT 1",
+             ORDER BY id ASC",
         )?;
-        let mut rows = stmt.query(params![current_sha256])?;
-        if let Some(row) = rows.next()? {
-            let sha: String = row.get(0)?;
-            let yaml: String = row.get(1)?;
-            Ok(Some((sha, yaml)))
+        let mut stack: Vec<(String, String)> = Vec::new();
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows.flatten() {
+            let (sha, action, yaml) = row;
+            if action == "rollback" {
+                if stack.len() > 1 {
+                    stack.pop();
+                }
+                if stack.last().map(|(s, _)| s.as_str()) != Some(sha.as_str()) {
+                    stack.clear();
+                    stack.push((sha, yaml));
+                }
+            } else if stack.last().map(|(s, _)| s.as_str()) != Some(sha.as_str()) {
+                stack.push((sha, yaml));
+            }
+        }
+        if stack.len() >= 2 && stack.last().map(|(s, _)| s.as_str()) == Some(current_sha256) {
+            Ok(Some(stack[stack.len() - 2].clone()))
         } else {
             Ok(None)
         }
@@ -646,6 +705,9 @@ mod tests {
             })
             .unwrap();
 
+        let (_pruned_logs, pruned_metrics) = store.prune_expired(now).unwrap();
+        assert_eq!(pruned_metrics, 1);
+
         let metrics = store.recent_metrics(10).unwrap();
         assert_eq!(metrics.len(), 1);
         assert_eq!(metrics[0].active_streams, 2);
@@ -659,16 +721,19 @@ mod tests {
                     ts: now,
                     service: "sing-box".into(),
                     severity: Severity::Warn,
-                    message: format!("upstream auth failed with {secret_token}"),
+                    message: format!("upstream 100%_retry failed with {secret_token}"),
                 }],
             })
             .unwrap();
 
+        // Source prefix matching (`probe` matches `probe:edge-1`), case-insensitive + LIKE wildcard escape
         let logs = store
             .query_logs(
                 &LogQuery {
+                    source: Some("PROBE".into()),
                     node_id: Some("edge-1".into()),
                     only_errors: true,
+                    keyword: Some("100%_retry".into()),
                     ..LogQuery::default()
                 },
                 100,
@@ -677,5 +742,81 @@ mod tests {
         assert_eq!(logs.total_matched, 1);
         assert!(!logs.entries[0].message.contains(&secret_token));
         assert!(logs.entries[0].message.contains("[REDACTED_TOKEN]"));
+
+        // Escaped LIKE: `%` and `_` are NOT wildcards
+        let non_matching = store
+            .query_logs(
+                &LogQuery {
+                    keyword: Some("100Xretry".into()),
+                    ..LogQuery::default()
+                },
+                100,
+            )
+            .unwrap();
+        assert_eq!(non_matching.total_matched, 0);
+
+        // Pulses store local node_id and are searchable by req_id
+        store
+            .insert_stream_event(
+                &StreamEvent {
+                    ts: now,
+                    req_id: "req-pulse-42".into(),
+                    source: "ai_pipe:nmem".into(),
+                    endpoint_id: Some("nmem-local".into()),
+                    kind: StreamKind::GatewayPulse,
+                    severity: Severity::Ok,
+                    status: Some(200),
+                    err_class: ErrorClass::None,
+                    ttft_ms: Some(5),
+                    total_ms: Some(10),
+                    bytes: Some(64),
+                    redacted_summary: "POST /mcp/nmem/ro -> 200".into(),
+                },
+                Some("hub-local"),
+            )
+            .unwrap();
+        let pulse_hit = store
+            .query_logs(
+                &LogQuery {
+                    source: Some("ai_pipe".into()),
+                    node_id: Some("hub-local".into()),
+                    keyword: Some("req-pulse-42".into()),
+                    ..LogQuery::default()
+                },
+                100,
+            )
+            .unwrap();
+        assert_eq!(pulse_hit.total_matched, 1);
+        assert_eq!(pulse_hit.entries[0].node_id.as_deref(), Some("hub-local"));
+
+        // Config snapshot stack prevents infinite A <-> B rollback ping-pong
+        store
+            .record_config_snapshot("sha-a", "startup", None, "boot", "version: 1")
+            .unwrap();
+        assert!(
+            store
+                .latest_previous_config_yaml("sha-a")
+                .unwrap()
+                .is_none()
+        );
+        store
+            .record_config_snapshot("sha-b", "apply_plan", Some("plan_1"), "v2", "version: 2")
+            .unwrap();
+        assert_eq!(
+            store
+                .latest_previous_config_yaml("sha-b")
+                .unwrap()
+                .map(|(s, _)| s),
+            Some("sha-a".to_string())
+        );
+        store
+            .record_config_snapshot("sha-a", "rollback", None, "rb", "version: 1")
+            .unwrap();
+        assert!(
+            store
+                .latest_previous_config_yaml("sha-a")
+                .unwrap()
+                .is_none()
+        );
     }
 }
