@@ -8,13 +8,29 @@ description = "Dual-slot hot-swappable module registry, capability sandbox guard
 [lints]
 workspace = true
 
-# Wave 2 `modules-engineer` may add any pre-declared workspace dependencies from
-# root Cargo.toml (e.g. jsonwebtoken, reqwest, rusqlite, regex, base64, etc.)
-# without modifying root Cargo.toml.
 [dependencies]
 anyhow.workspace = true
 arc-swap.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 cardo-core.workspace = true
 chrono.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+hmac.workspace = true
+jsonwebtoken.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+serde_yaml.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+tempfile.workspace = true

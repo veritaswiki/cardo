@@ -1,0 +1,693 @@
+//! 艮 (`LedgerSlot`) — Ring-buffered unified redacted log & pulse pipeline,
+//! allowlisted local file tailing & systemd journal reading via
+//! `cardo_core::exec::run_cmd`, edge `ProbeLogBatch` ingestion with mandatory
+//! redaction, full `LogQuery` filtering, and redacted `DiagnosticBundle` export.
+
+use anyhow::{Result, bail};
+use async_trait::async_trait;
+use cardo_core::CARDO_VERSION;
+use cardo_core::config::LedgerConfig;
+use cardo_core::exec::run_cmd;
+use cardo_core::model::{
+    DiagnosticBundle, ErrorClass, LogEntry, LogQuery, LogsResponse, ProbeLogBatch, Severity,
+    StreamEvent, StreamKind,
+};
+use cardo_core::module::{
+    Capability, CapabilityGuard, LedgerSlot, ModuleManifest, RuntimeContext, SandboxGuard,
+    SlotHealth, VaultRefSlot,
+};
+use cardo_core::telemetry::is_valid_unit_name;
+use chrono::Utc;
+use std::collections::{BTreeSet, VecDeque};
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
+
+const MAX_LOG_RING_ENTRIES: usize = 10_000;
+const MAX_PULSE_RING_ENTRIES: usize = 2_000;
+const TAIL_READ_BYTES: u64 = 128 * 1024;
+const MAX_TAIL_LINES_PER_FILE: usize = 200;
+
+/// Builtin 艮 (`LedgerSlot`) implementation.
+pub struct DefaultLedger {
+    manifest: ModuleManifest,
+    guard: CapabilityGuard,
+    config: LedgerConfig,
+    data_dir: PathBuf,
+    node_id: String,
+    vault: Arc<dyn VaultRefSlot>,
+    next_id: AtomicI64,
+    entries: Mutex<VecDeque<LogEntry>>,
+    pulses: Mutex<VecDeque<StreamEvent>>,
+}
+
+impl DefaultLedger {
+    pub fn new(
+        manifest: ModuleManifest,
+        config: LedgerConfig,
+        data_dir: PathBuf,
+        node_id: String,
+        vault: Arc<dyn VaultRefSlot>,
+    ) -> Self {
+        let guard = CapabilityGuard::from_manifest(&manifest);
+        Self {
+            manifest,
+            guard,
+            config,
+            data_dir,
+            node_id,
+            vault,
+            next_id: AtomicI64::new(1),
+            entries: Mutex::new(VecDeque::with_capacity(256)),
+            pulses: Mutex::new(VecDeque::with_capacity(256)),
+        }
+    }
+
+    fn alloc_id(&self) -> i64 {
+        self.next_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn push_entry(&self, entry: LogEntry) -> Result<()> {
+        let mut ring = self
+            .entries
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ledger entries lock poisoned"))?;
+        if ring.len() >= MAX_LOG_RING_ENTRIES {
+            ring.pop_front();
+        }
+        ring.push_back(entry);
+        Ok(())
+    }
+
+    fn resolve_tail_path(&self, raw: &Path) -> PathBuf {
+        if raw.is_absolute() {
+            return raw.to_path_buf();
+        }
+        if let Ok(stripped) = raw.strip_prefix("./data") {
+            return self.data_dir.join(stripped);
+        }
+        if let Ok(stripped) = raw.strip_prefix("data") {
+            return self.data_dir.join(stripped);
+        }
+        raw.to_path_buf()
+    }
+
+    fn collect_tail_file_entries(&self) -> Vec<LogEntry> {
+        let mut out = Vec::new();
+        for src in &self.config.tail_files {
+            let path = self.resolve_tail_path(&src.path);
+            let Ok(lines) = tail_file_lines(&path, TAIL_READ_BYTES, MAX_TAIL_LINES_PER_FILE) else {
+                continue;
+            };
+            let ts = std::fs::metadata(&path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .map(chrono::DateTime::<Utc>::from)
+                .unwrap_or_else(Utc::now);
+            for line in lines {
+                let redacted = self.vault.redact_text(&line);
+                let severity = infer_line_severity(&redacted);
+                out.push(LogEntry {
+                    id: None,
+                    ts,
+                    req_id: None,
+                    source: format!("file:{}", src.id),
+                    node_id: Some(self.node_id.clone()),
+                    service: Some(src.service.clone()),
+                    kind: StreamKind::FileLog,
+                    severity,
+                    status: None,
+                    err_class: ErrorClass::None,
+                    ttft_ms: None,
+                    total_ms: None,
+                    bytes: None,
+                    message: redacted,
+                });
+            }
+        }
+        out
+    }
+
+    async fn collect_systemd_entries(&self, query: &LogQuery) -> Vec<LogEntry> {
+        if self.config.allowed_systemd_units.is_empty() {
+            return Vec::new();
+        }
+        let explicitly_requested = query.kind == Some(StreamKind::SystemdLog)
+            || query
+                .service
+                .as_deref()
+                .is_some_and(|svc| self.config.allowed_systemd_units.iter().any(|u| u == svc))
+            || query
+                .source
+                .as_deref()
+                .is_some_and(|src| src == "systemd" || src.starts_with("systemd:"));
+        if !explicitly_requested {
+            return Vec::new();
+        }
+
+        let units: Vec<&String> = self
+            .config
+            .allowed_systemd_units
+            .iter()
+            .filter(|u| is_valid_unit_name(u))
+            .filter(|u| query.service.as_deref().is_none_or(|svc| svc == u.as_str()))
+            .collect();
+
+        let count_str = query.limit.clamp(10, 200).to_string();
+        let mut out = Vec::new();
+        let now = Utc::now();
+        for unit in units {
+            let args = ["--no-pager", "-n", &count_str, "-u", unit.as_str()];
+            let Ok(res) = run_cmd("journalctl", &args, None, 3).await else {
+                continue;
+            };
+            if res.status_code != 0 {
+                continue;
+            }
+            for line in res.stdout.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let redacted = self.vault.redact_text(trimmed);
+                let severity = infer_line_severity(&redacted);
+                out.push(LogEntry {
+                    id: None,
+                    ts: now,
+                    req_id: None,
+                    source: format!("systemd:{unit}"),
+                    node_id: Some(self.node_id.clone()),
+                    service: Some(unit.clone()),
+                    kind: StreamKind::SystemdLog,
+                    severity,
+                    status: None,
+                    err_class: ErrorClass::None,
+                    ttft_ms: None,
+                    total_ms: None,
+                    bytes: None,
+                    message: redacted,
+                });
+            }
+        }
+        out
+    }
+}
+
+fn tail_file_lines(path: &Path, max_bytes: u64, max_lines: usize) -> Result<Vec<String>> {
+    let mut file = File::open(path)?;
+    let len = file.metadata()?.len();
+    if len > max_bytes {
+        file.seek(SeekFrom::Start(len - max_bytes))?;
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect();
+    if lines.len() > max_lines {
+        let start = lines.len() - max_lines;
+        lines = lines.split_off(start);
+    }
+    Ok(lines)
+}
+
+fn infer_line_severity(line: &str) -> Severity {
+    let upper = line.to_ascii_uppercase();
+    if upper.contains("ERROR")
+        || upper.contains("FATAL")
+        || upper.contains("CRITICAL")
+        || upper.contains("PANIC")
+    {
+        Severity::Critical
+    } else if upper.contains("WARN") {
+        Severity::Warn
+    } else {
+        Severity::Ok
+    }
+}
+
+fn entry_is_error(e: &LogEntry) -> bool {
+    matches!(e.severity, Severity::Warn | Severity::Critical)
+        || e.err_class != ErrorClass::None
+        || e.status.is_some_and(|s| s >= 400)
+}
+
+fn matches_query(entry: &LogEntry, q: &LogQuery) -> bool {
+    if let Some(ref src) = q.source
+        && !src.trim().is_empty()
+    {
+        let s = src.trim();
+        let exact = entry.source.eq_ignore_ascii_case(s);
+        let prefix = entry
+            .source
+            .to_ascii_lowercase()
+            .starts_with(&format!("{}:", s.to_ascii_lowercase()));
+        if !exact && !prefix {
+            return false;
+        }
+    }
+    if let Some(ref node_id) = q.node_id
+        && !node_id.trim().is_empty()
+        && entry.node_id.as_deref() != Some(node_id.trim())
+    {
+        return false;
+    }
+    if let Some(ref service) = q.service
+        && !service.trim().is_empty()
+        && entry.service.as_deref() != Some(service.trim())
+    {
+        return false;
+    }
+    if let Some(kind) = q.kind
+        && entry.kind != kind
+    {
+        return false;
+    }
+    if q.only_errors && !entry_is_error(entry) {
+        return false;
+    }
+    if let Some(since) = q.since
+        && entry.ts < since
+    {
+        return false;
+    }
+    if let Some(ref kw) = q.keyword
+        && !kw.trim().is_empty()
+    {
+        let needle = kw.trim().to_ascii_lowercase();
+        let in_msg = entry.message.to_ascii_lowercase().contains(&needle);
+        let in_src = entry.source.to_ascii_lowercase().contains(&needle);
+        let in_svc = entry
+            .service
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains(&needle));
+        let in_req = entry
+            .req_id
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains(&needle));
+        let in_err = serde_json::to_string(&entry.err_class)
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains(&needle);
+        if !in_msg && !in_src && !in_svc && !in_req && !in_err {
+            return false;
+        }
+    }
+    true
+}
+
+fn severity_rank(s: Severity) -> u8 {
+    match s {
+        Severity::Ok => 0,
+        Severity::Unknown => 1,
+        Severity::Warn => 2,
+        Severity::Critical => 3,
+    }
+}
+
+#[async_trait]
+impl LedgerSlot for DefaultLedger {
+    fn manifest(&self) -> &ModuleManifest {
+        &self.manifest
+    }
+
+    fn health(&self) -> SlotHealth {
+        if self.guard.check_capability(Capability::ReadLogs).is_err() {
+            return SlotHealth::Degraded {
+                reason: "missing ReadLogs capability".to_string(),
+            };
+        }
+        SlotHealth::Healthy
+    }
+
+    fn record_pulse(&self, mut event: StreamEvent) -> Result<()> {
+        self.guard
+            .check_capability(Capability::WriteLogs)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        event.redacted_summary = self.vault.redact_text(&event.redacted_summary);
+
+        let entry = LogEntry {
+            id: Some(self.alloc_id()),
+            ts: event.ts,
+            req_id: Some(event.req_id.clone()),
+            source: event.source.clone(),
+            node_id: Some(self.node_id.clone()),
+            service: event.endpoint_id.clone(),
+            kind: event.kind,
+            severity: event.severity,
+            status: event.status,
+            err_class: event.err_class,
+            ttft_ms: event.ttft_ms,
+            total_ms: event.total_ms,
+            bytes: event.bytes,
+            message: event.redacted_summary.clone(),
+        };
+
+        {
+            let mut pulses = self
+                .pulses
+                .lock()
+                .map_err(|_| anyhow::anyhow!("ledger pulses lock poisoned"))?;
+            if pulses.len() >= MAX_PULSE_RING_ENTRIES {
+                pulses.pop_front();
+            }
+            pulses.push_back(event);
+        }
+
+        self.push_entry(entry)
+    }
+
+    fn ingest_probe_logs(&self, batch: ProbeLogBatch) -> Result<usize> {
+        self.guard
+            .check_capability(Capability::WriteLogs)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        if !self.config.accept_probe_logs {
+            bail!("probe log ingestion is disabled in ledger configuration");
+        }
+        let node_id = batch.node_id.trim();
+        if node_id.is_empty() {
+            bail!("probe log batch node_id must not be empty");
+        }
+
+        let mut ingested = 0usize;
+        for rec in batch.records {
+            let redacted = self.vault.redact_text(&rec.message);
+            self.push_entry(LogEntry {
+                id: Some(self.alloc_id()),
+                ts: rec.ts,
+                req_id: None,
+                source: format!("probe:{node_id}"),
+                node_id: Some(node_id.to_string()),
+                service: Some(rec.service),
+                kind: StreamKind::ProbeLog,
+                severity: rec.severity,
+                status: None,
+                err_class: ErrorClass::None,
+                ttft_ms: None,
+                total_ms: None,
+                bytes: None,
+                message: redacted,
+            })?;
+            ingested += 1;
+        }
+        Ok(ingested)
+    }
+
+    async fn query_logs(&self, query: &LogQuery) -> Result<LogsResponse> {
+        self.guard
+            .check_capability(Capability::ReadLogs)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let mut all: Vec<LogEntry> = self
+            .entries
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ledger entries lock poisoned"))?
+            .iter()
+            .cloned()
+            .collect();
+
+        all.extend(self.collect_tail_file_entries());
+        all.extend(self.collect_systemd_entries(query).await);
+
+        let mut sources: BTreeSet<String> = BTreeSet::new();
+        for entry in &all {
+            sources.insert(entry.source.clone());
+        }
+
+        let mut matched: Vec<LogEntry> = all
+            .into_iter()
+            .filter(|e| matches_query(e, query))
+            .collect();
+
+        matched.sort_by(|a, b| b.ts.cmp(&a.ts).then_with(|| b.id.cmp(&a.id)));
+
+        let max_limit = self.config.max_query_limit.max(1);
+        let limit = query.limit.min(max_limit).max(1);
+        let total_matched = matched.len();
+        let truncated = total_matched > limit;
+        matched.truncate(limit);
+
+        Ok(LogsResponse {
+            generated_at: Utc::now(),
+            total_matched,
+            truncated,
+            available_sources: sources.into_iter().collect(),
+            entries: matched,
+        })
+    }
+
+    async fn export_diagnostics(&self, ctx: &RuntimeContext) -> Result<DiagnosticBundle> {
+        self.guard
+            .check_capability(Capability::ReadLogs)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let err_query = LogQuery {
+            only_errors: true,
+            limit: 100,
+            ..Default::default()
+        };
+        let mut recent_errors = self.query_logs(&err_query).await?.entries;
+        for log in &ctx.recent_logs {
+            if entry_is_error(log) {
+                let mut clean = log.clone();
+                clean.message = self.vault.redact_text(&clean.message);
+                recent_errors.push(clean);
+            }
+        }
+        recent_errors.sort_by_key(|a| std::cmp::Reverse(a.ts));
+        recent_errors.truncate(100);
+
+        let mut recent_pulses: Vec<StreamEvent> = self
+            .pulses
+            .lock()
+            .map_err(|_| anyhow::anyhow!("ledger pulses lock poisoned"))?
+            .iter()
+            .cloned()
+            .collect();
+        for p in &ctx.recent_pulses {
+            let mut clean = p.clone();
+            clean.redacted_summary = self.vault.redact_text(&clean.redacted_summary);
+            recent_pulses.push(clean);
+        }
+        recent_pulses.sort_by_key(|a| std::cmp::Reverse(a.ts));
+        recent_pulses.truncate(100);
+
+        let mut alerts = ctx
+            .hub_snapshot
+            .as_ref()
+            .map(|h| h.alerts.clone())
+            .unwrap_or_default();
+        for a in &mut alerts {
+            a.title = self.vault.redact_text(&a.title);
+            a.detail = self.vault.redact_text(&a.detail);
+        }
+
+        let mut nodes = ctx
+            .network_snapshot
+            .as_ref()
+            .map(|n| n.nodes.clone())
+            .unwrap_or_default();
+        for n in &mut nodes {
+            if let Some(ref err) = n.error {
+                n.error = Some(self.vault.redact_text(err));
+            }
+        }
+
+        let mut overall = ctx
+            .hub_snapshot
+            .as_ref()
+            .map(|h| h.overall)
+            .unwrap_or(Severity::Ok);
+        for e in &recent_errors {
+            if severity_rank(e.severity) > severity_rank(overall) {
+                overall = e.severity;
+            }
+        }
+
+        Ok(DiagnosticBundle {
+            generated_at: Utc::now(),
+            cardo_version: CARDO_VERSION.to_string(),
+            overall,
+            active_streams: ctx.active_streams,
+            dropped_events: ctx.dropped_events,
+            config_sha256: ctx.config.canonical_sha256().unwrap_or_default(),
+            alerts,
+            nodes,
+            modules: ctx.modules.clone(),
+            recent_errors,
+            recent_pulses,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault_ref::DefaultVaultRef;
+    use cardo_core::config::{CardoConfig, LogFileSource, VaultConfig};
+    use cardo_core::crypto::{sha256_hex, write_file_0600};
+    use cardo_core::model::ProbeLogRecord;
+    use cardo_core::module::SlotKind;
+
+    fn test_manifest(slot: SlotKind, caps: Vec<Capability>) -> ModuleManifest {
+        ModuleManifest {
+            id: format!("cardo.test.{}", slot.as_str()),
+            version: "0.1.0".to_string(),
+            slot,
+            sha256: sha256_hex(slot.as_str().as_bytes()),
+            ed25519_sig: String::new(),
+            capabilities: caps,
+            description: "test".to_string(),
+            builtin: true,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn redacts_probe_logs_pulses_tailed_files_filters_queries_and_exports_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_file = dir.path().join("audit.log");
+        let leaked_tok = ["sk", "-", "supersecretkey12345678"].concat();
+        let leaked_email = ["ops", "cardo.example"].join("@");
+        write_file_0600(
+            &log_file,
+            format!("INFO started\nERROR failed auth for {leaked_email} token={leaked_tok}\n")
+                .as_bytes(),
+        )
+        .unwrap();
+
+        let vault: Arc<dyn VaultRefSlot> = Arc::new(DefaultVaultRef::new(
+            test_manifest(
+                SlotKind::VaultRef,
+                vec![Capability::ReadConfig, Capability::ReadSecretsRef],
+            ),
+            VaultConfig {
+                enforce_mode_0600: true,
+                extra_redact_patterns: vec!["PROBE_SECRET_[0-9]{6}".to_string()],
+                named_secrets: Default::default(),
+            },
+        ));
+
+        let cfg = LedgerConfig {
+            sqlite_path: None,
+            retention_days: 7,
+            max_query_limit: 50,
+            allowed_systemd_units: Vec::new(),
+            tail_files: vec![LogFileSource {
+                id: "audit".to_string(),
+                service: "cardo".to_string(),
+                path: log_file,
+            }],
+            accept_probe_logs: true,
+        };
+
+        let ledger = DefaultLedger::new(
+            test_manifest(
+                SlotKind::Ledger,
+                vec![
+                    Capability::ReadConfig,
+                    Capability::ReadLogs,
+                    Capability::WriteLogs,
+                ],
+            ),
+            cfg,
+            dir.path().to_path_buf(),
+            "hub-local".to_string(),
+            vault,
+        );
+
+        let now = Utc::now();
+        ledger
+            .record_pulse(StreamEvent {
+                ts: now,
+                req_id: "req-403".to_string(),
+                source: "ai_pipe".to_string(),
+                endpoint_id: Some("nmem-local".to_string()),
+                kind: StreamKind::GatewayPulse,
+                severity: Severity::Warn,
+                status: Some(403),
+                err_class: ErrorClass::PolicyBlocked,
+                ttft_ms: Some(4),
+                total_ms: Some(5),
+                bytes: Some(128),
+                redacted_summary: format!("blocked Bearer {leaked_tok} on memory_delete"),
+            })
+            .unwrap();
+
+        let count = ledger
+            .ingest_probe_logs(ProbeLogBatch {
+                node_id: "edge-1".to_string(),
+                sent_at: now,
+                records: vec![
+                    ProbeLogRecord {
+                        ts: now,
+                        service: "sing-box".to_string(),
+                        severity: Severity::Critical,
+                        message: "upstream timeout with PROBE_SECRET_987654".to_string(),
+                    },
+                    ProbeLogRecord {
+                        ts: now,
+                        service: "sing-box".to_string(),
+                        severity: Severity::Ok,
+                        message: "tunnel healthy".to_string(),
+                    },
+                ],
+            })
+            .unwrap();
+        assert_eq!(count, 2);
+
+        // Query only_errors
+        let errs = ledger
+            .query_logs(&LogQuery {
+                only_errors: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(errs.total_matched, 3); // 1 pulse + 1 probe critical + 1 file ERROR
+        for e in &errs.entries {
+            assert!(!e.message.contains(&leaked_tok));
+            assert!(!e.message.contains(&leaked_email));
+            assert!(!e.message.contains("987654"));
+        }
+
+        // Filter by node_id + keyword
+        let edge_only = ledger
+            .query_logs(&LogQuery {
+                node_id: Some("edge-1".to_string()),
+                keyword: Some("timeout".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(edge_only.total_matched, 1);
+        assert!(edge_only.entries[0].message.contains("[REDACTED_CUSTOM]"));
+
+        // Export fully redacted diagnostic bundle
+        let ctx = RuntimeContext {
+            config: CardoConfig::default(),
+            active_streams: 1,
+            dropped_events: 0,
+            hub_snapshot: None,
+            network_snapshot: None,
+            ai_connect_snapshot: None,
+            recent_logs: Vec::new(),
+            recent_pulses: Vec::new(),
+            modules: Vec::new(),
+        };
+        let bundle = ledger.export_diagnostics(&ctx).await.unwrap();
+        assert_eq!(bundle.overall, Severity::Critical);
+        assert_eq!(bundle.recent_errors.len(), 3);
+        assert_eq!(bundle.recent_pulses.len(), 1);
+        let serialized = serde_json::to_string(&bundle).unwrap();
+        assert!(!serialized.contains(&leaked_tok));
+        assert!(!serialized.contains(&leaked_email));
+        assert!(!serialized.contains("987654"));
+    }
+}
