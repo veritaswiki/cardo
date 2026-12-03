@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use std::sync::LazyLock;
 
-static SENSITIVE_JSON_KEYS: &[&str] = &[
+pub const SENSITIVE_JSON_KEYS: &[&str] = &[
     "api_key",
     "apikey",
     "access_token",
@@ -31,7 +31,24 @@ static SENSITIVE_JSON_KEYS: &[&str] = &[
     "session_secret",
 ];
 
+fn build_sensitive_key_alternation(extra: &[&str]) -> String {
+    let mut keys: Vec<&str> = SENSITIVE_JSON_KEYS
+        .iter()
+        .copied()
+        .chain(extra.iter().copied())
+        .collect();
+    keys.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    keys.dedup();
+    keys.into_iter()
+        .map(|k| k.replace('_', "[_-]?"))
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
 static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
+    let quoted_keys = build_sensitive_key_alternation(&[]);
+    let unquoted_keys = build_sensitive_key_alternation(&["auth"]);
+
     vec![
         // 1. Private key PEM blocks (PKCS#8 `BEGIN PRIVATE KEY` and algorithm-tagged variants)
         (
@@ -67,19 +84,19 @@ static PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
                 .expect("valid url userinfo redaction regex"),
             "${1}[REDACTED]${3}",
         ),
-        // 6. Quoted secret fields (JSON/YAML/JS)
+        // 6. Quoted secret fields (JSON/YAML/JS) — generated from SENSITIVE_JSON_KEYS SSOT
         (
-            Regex::new(
-                r#"(?i)(["']?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|probe[_-]?token|auth[_-]?token|client[_-]?secret|jwt[_-]?secret|csrf[_-]?secret|code[_-]?verifier|passphrase|token|secret|password|passwd|cookie|authorization)["']?\s*[:=]\s*["'])([^"']+)(["'])"#,
-            )
+            Regex::new(&format!(
+                r#"(?i)(["']?\b(?:{quoted_keys})["']?\s*[:=]\s*["'])([^"']+)(["'])"#
+            ))
             .expect("valid quoted secret redaction regex"),
             "${1}[REDACTED]${3}",
         ),
-        // 7. Unquoted & query-string secret parameters
+        // 7. Unquoted & query-string secret parameters — generated from SENSITIVE_JSON_KEYS SSOT
         (
-            Regex::new(
-                r#"(?i)(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|probe[_-]?token|auth[_-]?token|client[_-]?secret|jwt[_-]?secret|csrf[_-]?secret|code[_-]?verifier|passphrase|token|secret|password|passwd|auth|cookie)\s*[:=]\s*)([^\s,&;'"`\}]+)"#,
-            )
+            Regex::new(&format!(
+                r#"(?i)(\b(?:{unquoted_keys})\s*[:=]\s*)([^\s,&;'"`\}}]+)"#
+            ))
             .expect("valid unquoted secret redaction regex"),
             "${1}[REDACTED]",
         ),
@@ -219,5 +236,48 @@ mod tests {
         assert_eq!(val["api_key"], "[REDACTED]");
         assert_eq!(val["token"], "env:CARDO_ADMIN_TOKEN");
         assert_eq!(val["note"], "contact [REDACTED_EMAIL]");
+    }
+
+    #[test]
+    fn every_sensitive_json_key_is_redacted_in_json_and_unquoted_and_quoted_text() {
+        let secret = "supersecretvalue123";
+        for key in SENSITIVE_JSON_KEYS {
+            // 1. JSON value redaction
+            let mut val = serde_json::json!({ (*key): secret });
+            redact_json_value(&mut val);
+            assert_eq!(
+                val[*key], "[REDACTED]",
+                "redact_json_value missed SENSITIVE_JSON_KEYS entry '{key}'"
+            );
+
+            // 2. Unquoted key=value text redaction
+            let unquoted = format!("ctx {key}={secret} ok=1");
+            let clean_unquoted = redact_text(&unquoted);
+            assert!(
+                !clean_unquoted.contains(secret),
+                "redact_text leaked unquoted '{key}={secret}' -> '{clean_unquoted}'"
+            );
+            assert!(
+                clean_unquoted.contains("[REDACTED]") && clean_unquoted.contains("ok=1"),
+                "unexpected redaction output for '{key}': '{clean_unquoted}'"
+            );
+
+            // 3. Hyphenated unquoted variant (e.g. hmac-secret=...)
+            let hyphen_key = key.replace('_', "-");
+            let hyphen_text = format!("ctx {hyphen_key}={secret}&ok=1");
+            let clean_hyphen = redact_text(&hyphen_text);
+            assert!(
+                !clean_hyphen.contains(secret),
+                "redact_text leaked hyphenated '{hyphen_key}={secret}' -> '{clean_hyphen}'"
+            );
+
+            // 4. Quoted JSON/YAML text redaction
+            let quoted = format!(r#"{{"{key}": "{secret}"}}"#);
+            let clean_quoted = redact_text(&quoted);
+            assert!(
+                !clean_quoted.contains(secret),
+                "redact_text leaked quoted '{key}' -> '{clean_quoted}'"
+            );
+        }
     }
 }

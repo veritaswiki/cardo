@@ -1,22 +1,27 @@
-//! Constant-time comparisons, SHA-256 helpers, HMAC-SHA256 anti-replay probe
-//! signing/verification, and strict `0700`/`0600` file permission utilities.
+//! Constant-time comparisons, SHA-256 & Ed25519 helpers, HMAC-SHA256 anti-replay
+//! probe signing/verification, and strict `0700`/`0600` atomic file IO utilities.
 
 use anyhow::{Context, Result, bail};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use hmac::{Hmac, Mac};
+use rand::RngCore;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use subtle::ConstantTimeEq;
 
 type HmacSha256 = Hmac<Sha256>;
 
 /// Default allowed timestamp skew window (in seconds) for probe HMAC payloads.
 pub const DEFAULT_PROBE_REPLAY_WINDOW_SECS: u64 = 300;
+/// Upper bound on in-memory entries retained by `ReplayGuard`.
+pub const MAX_REPLAY_ENTRIES: usize = 16_384;
 const IO_BUF_BYTES: usize = 64 * 1024;
 
 /// Constant-time equality over byte slices.
@@ -57,6 +62,63 @@ pub fn base64url_decode(raw: &str) -> Result<Vec<u8>> {
 pub fn pkce_s256_challenge(code_verifier: &str) -> String {
     let digest = Sha256::digest(code_verifier.as_bytes());
     base64url_encode(&digest)
+}
+
+/// Generates `num_bytes` cryptographically secure random bytes encoded as unpadded base64url.
+pub fn random_base64url(num_bytes: usize) -> String {
+    let mut buf = vec![0u8; num_bytes];
+    rand::rngs::OsRng.fill_bytes(&mut buf);
+    base64url_encode(&buf)
+}
+
+/// Computes HMAC-SHA256 over `data` using `key` and encodes the digest as unpadded base64url.
+pub fn hmac_sha256_b64url(key: &[u8], data: &[u8]) -> String {
+    let mut mac =
+        HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts keys of any byte length");
+    mac.update(data);
+    base64url_encode(&mac.finalize().into_bytes())
+}
+
+// ---------------------------------------------------------------------------
+// Ed25519 Signing & Verification Helpers
+// ---------------------------------------------------------------------------
+
+/// Generates a fresh Ed25519 signing key and its lowercase hex-encoded 32-byte public key.
+pub fn generate_ed25519_keypair() -> (SigningKey, String) {
+    let mut seed = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut seed);
+    let signing_key = SigningKey::from_bytes(&seed);
+    let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
+    (signing_key, pubkey_hex)
+}
+
+/// Validates and decodes a 32-byte lowercase/uppercase hex Ed25519 public key.
+pub fn verify_ed25519_pubkey_hex(pubkey_hex: &str) -> Result<VerifyingKey> {
+    let raw = hex::decode(pubkey_hex.trim())
+        .with_context(|| "invalid hex encoding in Ed25519 public key")?;
+    let bytes: [u8; 32] = raw.try_into().map_err(|_| {
+        anyhow::anyhow!("Ed25519 public key must be exactly 32 bytes (64 hex chars)")
+    })?;
+    VerifyingKey::from_bytes(&bytes).context("invalid Ed25519 public key point")
+}
+
+/// Signs arbitrary bytes with an Ed25519 `SigningKey` and returns the 64-byte hex signature.
+pub fn sign_ed25519_hex(signing_key: &SigningKey, payload: &[u8]) -> String {
+    let sig = signing_key.sign(payload);
+    hex::encode(sig.to_bytes())
+}
+
+/// Verifies a hex-encoded 64-byte Ed25519 signature strictly (`verify_strict`) over `payload`.
+pub fn verify_ed25519_hex(pubkey_hex: &str, payload: &[u8], sig_hex: &str) -> Result<()> {
+    let vk = verify_ed25519_pubkey_hex(pubkey_hex)?;
+    let sig_raw =
+        hex::decode(sig_hex.trim()).with_context(|| "invalid hex encoding in Ed25519 signature")?;
+    let sig_bytes: [u8; 64] = sig_raw.try_into().map_err(|_| {
+        anyhow::anyhow!("Ed25519 signature must be exactly 64 bytes (128 hex chars)")
+    })?;
+    let sig = Signature::from_bytes(&sig_bytes);
+    vk.verify_strict(payload, &sig)
+        .context("Ed25519 signature verification failed")
 }
 
 /// Computes lowercase hex SHA-256 and byte size of a file using bounded buffers.
@@ -130,20 +192,36 @@ pub fn verify_probe_payload(
     Ok(())
 }
 
-/// Thread-safe anti-replay cache tracking seen `(timestamp, nonce)` tokens within
-/// a sliding replay window.
+/// Thread-safe, memory-bounded anti-replay cache tracking seen `(timestamp, nonce)`
+/// tokens within a dynamically updatable sliding replay window.
 #[derive(Debug)]
 pub struct ReplayGuard {
-    window_secs: u64,
+    window_secs: AtomicU64,
+    max_entries: usize,
     seen: Mutex<HashMap<String, i64>>,
 }
 
 impl ReplayGuard {
     pub fn new(window_secs: u64) -> Self {
+        Self::with_max_entries(window_secs, MAX_REPLAY_ENTRIES)
+    }
+
+    pub fn with_max_entries(window_secs: u64, max_entries: usize) -> Self {
         Self {
-            window_secs: window_secs.max(1),
+            window_secs: AtomicU64::new(window_secs.max(1)),
+            max_entries: max_entries.max(1),
             seen: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn window_secs(&self) -> u64 {
+        self.window_secs.load(Ordering::Acquire)
+    }
+
+    /// Dynamically updates the allowed replay timestamp window (e.g. on config hot-reload).
+    pub fn set_window_secs(&self, window_secs: u64) {
+        self.window_secs
+            .store(window_secs.max(1), Ordering::Release);
     }
 
     /// Verifies both HMAC signature freshness and single-use nonce uniqueness.
@@ -156,6 +234,7 @@ impl ReplayGuard {
         signature_hex: &str,
         now_ts: i64,
     ) -> Result<()> {
+        let window = self.window_secs();
         verify_probe_payload(
             secret,
             timestamp,
@@ -163,7 +242,7 @@ impl ReplayGuard {
             body,
             signature_hex,
             now_ts,
-            self.window_secs,
+            window,
         )?;
 
         let key = format!("{timestamp}:{nonce}");
@@ -171,10 +250,19 @@ impl ReplayGuard {
             .seen
             .lock()
             .map_err(|_| anyhow::anyhow!("replay guard mutex poisoned"))?;
-        let window = self.window_secs;
         guard.retain(|_, ts| now_ts.abs_diff(*ts) <= window);
         if guard.contains_key(&key) {
             bail!("replayed probe payload detected for nonce '{nonce}'");
+        }
+        while guard.len() >= self.max_entries {
+            let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            guard.remove(&oldest_key);
         }
         guard.insert(key, timestamp);
         Ok(())
@@ -194,20 +282,46 @@ pub fn ensure_dir_0700(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Atomically writes `data` to `path` with strict `0600` permissions on Unix.
-pub fn write_file_0600(path: &Path, data: &[u8]) -> Result<()> {
+/// Enforces `0600` permissions on an existing non-symlink file on Unix (no-op on non-Unix).
+pub fn set_file_0600(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::symlink_metadata(path)
+            .with_context(|| format!("failed reading metadata for {}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            bail!("refusing to enforce 0600 on symlink {}", path.display());
+        }
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed enforcing 0600 on {}", path.display()))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// Atomically writes `bytes` to `path` via a sibling temp file, fsyncing and
+/// enforcing Unix file `mode` (e.g. `0o600` or `0o755`) before rename.
+pub fn atomic_write_file_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("file path '{}' has no parent directory", path.display()))?;
-    if !parent.exists() {
-        ensure_dir_0700(parent)?;
-    }
+    let effective_parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        if !parent.exists() {
+            ensure_dir_0700(parent)?;
+        }
+        parent
+    };
 
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
         .ok_or_else(|| anyhow::anyhow!("invalid file name in '{}'", path.display()))?;
-    let tmp_path = parent.join(format!(
+    let tmp_path = effective_parent.join(format!(
         ".{file_name}.tmp.{}.{}",
         std::process::id(),
         uuid::Uuid::new_v4().simple()
@@ -219,7 +333,7 @@ pub fn write_file_0600(path: &Path, data: &[u8]) -> Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(mode & 0o777);
         }
         let mut file = opts
             .open(&tmp_path)
@@ -227,10 +341,20 @@ pub fn write_file_0600(path: &Path, data: &[u8]) -> Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("failed enforcing 0600 on {}", tmp_path.display()))?;
+            file.set_permissions(std::fs::Permissions::from_mode(mode & 0o777))
+                .with_context(|| {
+                    format!(
+                        "failed enforcing mode {:04o} on {}",
+                        mode & 0o777,
+                        tmp_path.display()
+                    )
+                })?;
         }
-        file.write_all(data)
+        #[cfg(not(unix))]
+        {
+            let _ = mode;
+        }
+        file.write_all(bytes)
             .with_context(|| format!("failed writing {}", tmp_path.display()))?;
         file.sync_all()
             .with_context(|| format!("failed fsyncing {}", tmp_path.display()))?;
@@ -243,6 +367,11 @@ pub fn write_file_0600(path: &Path, data: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(&tmp_path);
     }
     write_res
+}
+
+/// Atomically writes `data` to `path` with strict `0600` permissions on Unix.
+pub fn write_file_0600(path: &Path, data: &[u8]) -> Result<()> {
+    atomic_write_file_mode(path, data, 0o600)
 }
 
 /// Verifies on Unix that `path` has no group or world permission bits (`mode & 0o077 == 0`).
@@ -305,6 +434,78 @@ mod tests {
             assert_eq!(dmode, 0o700);
             std::fs::set_permissions(&secret_file, std::fs::Permissions::from_mode(0o644)).unwrap();
             assert!(verify_mode_0600(&secret_file).is_err());
+            set_file_0600(&secret_file).unwrap();
+            verify_mode_0600(&secret_file).unwrap();
+
+            let exec_file = secure_dir.join("bin.out");
+            atomic_write_file_mode(&exec_file, b"exec", 0o755).unwrap();
+            let emode = std::fs::metadata(&exec_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(emode, 0o755);
+
+            // Symlink refusal: set_file_0600 must reject symlinks and not chmod the target
+            let link_target = secure_dir.join("target.txt");
+            std::fs::write(&link_target, b"target").unwrap();
+            std::fs::set_permissions(&link_target, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let link_path = secure_dir.join("cred.link");
+            std::os::unix::fs::symlink(&link_target, &link_path).unwrap();
+            assert!(set_file_0600(&link_path).is_err());
+            let tmode = std::fs::metadata(&link_target)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(tmode, 0o644);
         }
+    }
+
+    #[test]
+    fn ed25519_random_hmac_and_bounded_replay_guard_work() {
+        let (sk, pk_hex) = generate_ed25519_keypair();
+        let sig = sign_ed25519_hex(&sk, b"cardo-crypto-payload");
+        verify_ed25519_hex(&pk_hex, b"cardo-crypto-payload", &sig).unwrap();
+        assert!(verify_ed25519_hex(&pk_hex, b"tampered", &sig).is_err());
+
+        let r1 = random_base64url(24);
+        let r2 = random_base64url(24);
+        assert_eq!(base64url_decode(&r1).unwrap().len(), 24);
+        assert_ne!(r1, r2);
+
+        let mac1 = hmac_sha256_b64url(b"k1", b"msg");
+        let mac2 = hmac_sha256_b64url(b"k1", b"msg");
+        let mac3 = hmac_sha256_b64url(b"k2", b"msg");
+        assert_eq!(mac1, mac2);
+        assert_ne!(mac1, mac3);
+
+        // ReplayGuard: dynamic window update + bounded memory cap evicting oldest timestamp
+        let guard = ReplayGuard::with_max_entries(300, 3);
+        let secret = b"probe-secret";
+        let body = b"{}";
+        let now = 1_760_000_000i64;
+        for i in 0..5i64 {
+            let ts = now + i;
+            let nonce = format!("n-{i}");
+            let s = sign_probe_payload(secret, ts, &nonce, body).unwrap();
+            guard
+                .verify_and_record(secret, ts, &nonce, body, &s, now + 4)
+                .unwrap();
+        }
+        assert_eq!(guard.seen.lock().unwrap().len(), 3);
+        // Most recent entries remain protected against replay
+        let recent_sig = sign_probe_payload(secret, now + 4, "n-4", body).unwrap();
+        assert!(
+            guard
+                .verify_and_record(secret, now + 4, "n-4", body, &recent_sig, now + 4)
+                .is_err()
+        );
+
+        // Dynamic window shrinkage rejects previously acceptable skew
+        guard.set_window_secs(10);
+        assert_eq!(guard.window_secs(), 10);
+        let old_sig = sign_probe_payload(secret, now - 30, "n-skew", body).unwrap();
+        assert!(
+            guard
+                .verify_and_record(secret, now - 30, "n-skew", body, &old_sig, now)
+                .is_err()
+        );
     }
 }

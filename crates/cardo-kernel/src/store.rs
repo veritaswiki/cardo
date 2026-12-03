@@ -6,7 +6,7 @@
 //! - Declarative configuration audit snapshots
 
 use anyhow::{Context, Result};
-use cardo_core::crypto::ensure_dir_0700;
+use cardo_core::crypto::{ensure_dir_0700, set_file_0600};
 use cardo_core::model::{
     ErrorClass, LogEntry, LogQuery, LogsResponse, ProbeHeartbeat, ProbeLogBatch, Severity,
     StreamEvent, StreamKind,
@@ -61,92 +61,6 @@ fn parse_utc_ts(raw: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(raw)
         .map(|dt| dt.with_timezone(&Utc))
         .unwrap_or_else(|_| Utc::now())
-}
-
-fn set_file_0600(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if path.exists() {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("failed enforcing 0600 on {}", path.display()))?;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
-    Ok(())
-}
-
-fn stream_kind_to_str(kind: StreamKind) -> &'static str {
-    match kind {
-        StreamKind::SystemdLog => "systemd_log",
-        StreamKind::FileLog => "file_log",
-        StreamKind::ProbeLog => "probe_log",
-        StreamKind::GatewayPulse => "gateway_pulse",
-        StreamKind::AuditEvent => "audit_event",
-    }
-}
-
-fn str_to_stream_kind(raw: &str) -> StreamKind {
-    match raw {
-        "systemd_log" => StreamKind::SystemdLog,
-        "file_log" => StreamKind::FileLog,
-        "probe_log" => StreamKind::ProbeLog,
-        "audit_event" => StreamKind::AuditEvent,
-        _ => StreamKind::GatewayPulse,
-    }
-}
-
-fn severity_to_str(sev: Severity) -> &'static str {
-    match sev {
-        Severity::Ok => "ok",
-        Severity::Warn => "warn",
-        Severity::Critical => "critical",
-        Severity::Unknown => "unknown",
-    }
-}
-
-fn str_to_severity(raw: &str) -> Severity {
-    match raw {
-        "ok" => Severity::Ok,
-        "warn" => Severity::Warn,
-        "critical" => Severity::Critical,
-        _ => Severity::Unknown,
-    }
-}
-
-fn err_class_to_str(ec: ErrorClass) -> &'static str {
-    match ec {
-        ErrorClass::None => "none",
-        ErrorClass::AuthDenied => "auth_denied",
-        ErrorClass::PolicyBlocked => "policy_blocked",
-        ErrorClass::BadHeader => "bad_header",
-        ErrorClass::UpstreamTimeout => "upstream_timeout",
-        ErrorClass::UpstreamError => "upstream_error",
-        ErrorClass::RateLimited => "rate_limited",
-        ErrorClass::BudgetExceeded => "budget_exceeded",
-        ErrorClass::Truncated => "truncated",
-        ErrorClass::ConfigInvalid => "config_invalid",
-        ErrorClass::Internal => "internal",
-    }
-}
-
-fn str_to_err_class(raw: &str) -> ErrorClass {
-    match raw {
-        "auth_denied" => ErrorClass::AuthDenied,
-        "policy_blocked" => ErrorClass::PolicyBlocked,
-        "bad_header" => ErrorClass::BadHeader,
-        "upstream_timeout" => ErrorClass::UpstreamTimeout,
-        "upstream_error" => ErrorClass::UpstreamError,
-        "rate_limited" => ErrorClass::RateLimited,
-        "budget_exceeded" => ErrorClass::BudgetExceeded,
-        "truncated" => ErrorClass::Truncated,
-        "config_invalid" => ErrorClass::ConfigInvalid,
-        "internal" => ErrorClass::Internal,
-        _ => ErrorClass::None,
-    }
 }
 
 impl KernelStore {
@@ -378,10 +292,10 @@ impl KernelStore {
                 entry.source,
                 entry.node_id,
                 entry.service,
-                stream_kind_to_str(entry.kind),
-                severity_to_str(entry.severity),
+                entry.kind.as_str(),
+                entry.severity.as_str(),
                 entry.status.map(i64::from),
-                err_class_to_str(entry.err_class),
+                entry.err_class.as_str(),
                 entry.ttft_ms.map(|v| v as i64),
                 entry.total_ms.map(|v| v as i64),
                 entry.bytes.map(|v| v as i64),
@@ -433,7 +347,7 @@ impl KernelStore {
                     &source,
                     &batch.node_id,
                     &rec.service,
-                    severity_to_str(rec.severity),
+                    rec.severity.as_str(),
                     clean,
                 ])?;
                 count += 1;
@@ -468,7 +382,7 @@ impl KernelStore {
             clauses.push(format!("service = ?{}", binds.len()));
         }
         if let Some(kind) = query.kind {
-            binds.push(Value::Text(stream_kind_to_str(kind).to_string()));
+            binds.push(Value::Text(kind.as_str().to_string()));
             clauses.push(format!("kind = ?{}", binds.len()));
         }
         if query.only_errors {
@@ -537,10 +451,10 @@ impl KernelStore {
                     source: r.get(3)?,
                     node_id: r.get(4)?,
                     service: r.get(5)?,
-                    kind: str_to_stream_kind(&kind_raw),
-                    severity: str_to_severity(&sev_raw),
+                    kind: kind_raw.parse().unwrap_or(StreamKind::GatewayPulse),
+                    severity: sev_raw.parse().unwrap_or(Severity::Unknown),
                     status: status.and_then(|v| u16::try_from(v).ok()),
-                    err_class: str_to_err_class(&err_raw),
+                    err_class: err_raw.parse().unwrap_or(ErrorClass::None),
                     ttft_ms: ttft.and_then(|v| u64::try_from(v).ok()),
                     total_ms: total.and_then(|v| u64::try_from(v).ok()),
                     bytes: bytes.and_then(|v| u64::try_from(v).ok()),
@@ -595,10 +509,10 @@ impl KernelStore {
                     req_id: req_id.unwrap_or_default(),
                     source: r.get(2)?,
                     endpoint_id: r.get(3)?,
-                    kind: str_to_stream_kind(&kind_raw),
-                    severity: str_to_severity(&sev_raw),
+                    kind: kind_raw.parse().unwrap_or(StreamKind::GatewayPulse),
+                    severity: sev_raw.parse().unwrap_or(Severity::Unknown),
                     status: status.and_then(|v| u16::try_from(v).ok()),
-                    err_class: str_to_err_class(&err_raw),
+                    err_class: err_raw.parse().unwrap_or(ErrorClass::None),
                     ttft_ms: ttft.and_then(|v| u64::try_from(v).ok()),
                     total_ms: total.and_then(|v| u64::try_from(v).ok()),
                     bytes: bytes.and_then(|v| u64::try_from(v).ok()),

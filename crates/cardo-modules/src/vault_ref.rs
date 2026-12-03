@@ -5,7 +5,7 @@
 //! contents, or raw credential file paths.
 
 use anyhow::{Result, bail};
-use cardo_core::config::{SecretFileExtractor, SecretRef, SecretRefKind, VaultConfig};
+use cardo_core::config::{SecretRef, SecretRefKind, VaultConfig};
 use cardo_core::crypto::verify_mode_0600;
 use cardo_core::module::{
     Capability, CapabilityGuard, ModuleManifest, SandboxGuard, SlotHealth, VaultRefSlot,
@@ -57,19 +57,7 @@ impl DefaultVaultRef {
         }
     }
 
-    /// Clears the in-memory secret cache (useful after secret rotation).
-    pub fn clear_cache(&self) {
-        if let Ok(mut map) = self.cache.write() {
-            map.clear();
-        }
-    }
-
-    fn resolve_file_secret(
-        &self,
-        cache_key: &str,
-        raw_path: &str,
-        extractor: SecretFileExtractor<'_>,
-    ) -> Result<String> {
+    fn resolve_file_secret(&self, secret_ref: &SecretRef, raw_path: &str) -> Result<String> {
         let path = Path::new(raw_path);
         let meta = std::fs::metadata(path)
             .map_err(|_| anyhow::anyhow!("secret file reference is unavailable"))?;
@@ -84,6 +72,7 @@ impl DefaultVaultRef {
             );
         }
 
+        let cache_key = secret_ref.as_str();
         let mtime = meta.modified().ok();
         if let Ok(cache) = self.cache.read()
             && let Some(hit) = cache.get(cache_key)
@@ -93,12 +82,7 @@ impl DefaultVaultRef {
             return Ok(hit.value.clone());
         }
 
-        let content = std::fs::read_to_string(path)
-            .map_err(|_| anyhow::anyhow!("failed reading secret file reference"))?;
-        let extracted = extract_from_content(&content, extractor)?;
-        if extracted.is_empty() {
-            bail!("resolved secret value is empty");
-        }
+        let extracted = secret_ref.resolve(self.config.enforce_mode_0600)?;
 
         if let Ok(mut cache) = self.cache.write() {
             cache.insert(
@@ -111,64 +95,6 @@ impl DefaultVaultRef {
         }
 
         Ok(extracted)
-    }
-}
-
-fn extract_from_content(content: &str, extractor: SecretFileExtractor<'_>) -> Result<String> {
-    match extractor {
-        SecretFileExtractor::RawTrimmed => Ok(content.trim().to_string()),
-        SecretFileExtractor::JsonKey(key) => {
-            let parsed: serde_json::Value = serde_json::from_str(content)
-                .map_err(|_| anyhow::anyhow!("secret file is not valid JSON"))?;
-            // Try direct top-level lookup first, then dot-separated path.
-            let target = parsed.get(key).or_else(|| {
-                let mut cur = &parsed;
-                for segment in key.split('.') {
-                    cur = cur.get(segment)?;
-                }
-                Some(cur)
-            });
-            let val = target
-                .and_then(serde_json::Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| anyhow::anyhow!("requested JSON secret key is missing or empty"))?;
-            Ok(val.to_string())
-        }
-        SecretFileExtractor::EnvKey(key) => {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
-                    continue;
-                }
-                let stripped = trimmed
-                    .strip_prefix("export ")
-                    .map(str::trim_start)
-                    .unwrap_or(trimmed);
-                let Some((k, raw_val)) = stripped.split_once('=') else {
-                    continue;
-                };
-                if k.trim() != key {
-                    continue;
-                }
-                let v = strip_matching_quotes(raw_val.trim()).trim();
-                if !v.is_empty() {
-                    return Ok(v.to_string());
-                }
-            }
-            bail!("requested env key in secret file is missing or empty")
-        }
-    }
-}
-
-fn strip_matching_quotes(val: &str) -> &str {
-    if val.len() >= 2
-        && ((val.starts_with('"') && val.ends_with('"'))
-            || (val.starts_with('\'') && val.ends_with('\'')))
-    {
-        &val[1..val.len() - 1]
-    } else {
-        val
     }
 }
 
@@ -187,18 +113,8 @@ impl VaultRefSlot for DefaultVaultRef {
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
         match secret_ref.parse_kind()? {
-            SecretRefKind::Env(var) => {
-                let val = std::env::var(var)
-                    .map_err(|_| anyhow::anyhow!("environment secret reference is unset"))?;
-                let trimmed = val.trim().to_string();
-                if trimmed.is_empty() {
-                    bail!("environment secret reference is empty");
-                }
-                Ok(trimmed)
-            }
-            SecretRefKind::File { path, extractor } => {
-                self.resolve_file_secret(secret_ref.as_str(), path, extractor)
-            }
+            SecretRefKind::Env(_) => secret_ref.resolve(self.config.enforce_mode_0600),
+            SecretRefKind::File { path, .. } => self.resolve_file_secret(secret_ref, path),
         }
     }
 

@@ -8,6 +8,8 @@ use crate::module::{Capability, SlotHealth, SlotKind, SlotLifecycleState};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
+use std::str::FromStr;
 
 // ---------------------------------------------------------------------------
 // Core Classification Enums
@@ -17,10 +19,71 @@ use std::collections::BTreeMap;
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
     Ok,
-    Warn,
-    Critical,
     #[default]
     Unknown,
+    Warn,
+    Critical,
+}
+
+impl Severity {
+    /// Numeric severity rank strictly ordered `Ok(0) < Unknown(1) < Warn(2) < Critical(3)`.
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Ok => 0,
+            Self::Unknown => 1,
+            Self::Warn => 2,
+            Self::Critical => 3,
+        }
+    }
+
+    pub const fn max_severity(a: Self, b: Self) -> Self {
+        if b.rank() > a.rank() { b } else { a }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Unknown => "unknown",
+            Self::Warn => "warn",
+            Self::Critical => "critical",
+        }
+    }
+
+    /// Infers log line severity uniformly across local file tailers, journald, and edge probes.
+    pub fn infer_from_log_line(line: &str) -> Self {
+        let upper = line.to_ascii_uppercase();
+        if upper.contains("ERROR")
+            || upper.contains("FATAL")
+            || upper.contains("CRIT")
+            || upper.contains("PANIC")
+        {
+            Self::Critical
+        } else if upper.contains("WARN") {
+            Self::Warn
+        } else {
+            Self::Ok
+        }
+    }
+}
+
+impl fmt::Display for Severity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Severity {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ok" => Ok(Self::Ok),
+            "unknown" => Ok(Self::Unknown),
+            "warn" => Ok(Self::Warn),
+            "critical" => Ok(Self::Critical),
+            other => anyhow::bail!("unknown severity '{other}'"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +142,39 @@ pub enum StreamKind {
     AuditEvent,
 }
 
+impl StreamKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SystemdLog => "systemd_log",
+            Self::FileLog => "file_log",
+            Self::ProbeLog => "probe_log",
+            Self::GatewayPulse => "gateway_pulse",
+            Self::AuditEvent => "audit_event",
+        }
+    }
+}
+
+impl fmt::Display for StreamKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for StreamKind {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "systemd_log" => Ok(Self::SystemdLog),
+            "file_log" => Ok(Self::FileLog),
+            "probe_log" => Ok(Self::ProbeLog),
+            "gateway_pulse" => Ok(Self::GatewayPulse),
+            "audit_event" => Ok(Self::AuditEvent),
+            other => anyhow::bail!("unknown stream kind '{other}'"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorClass {
@@ -94,6 +190,51 @@ pub enum ErrorClass {
     Truncated,
     ConfigInvalid,
     Internal,
+}
+
+impl ErrorClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::AuthDenied => "auth_denied",
+            Self::PolicyBlocked => "policy_blocked",
+            Self::BadHeader => "bad_header",
+            Self::UpstreamTimeout => "upstream_timeout",
+            Self::UpstreamError => "upstream_error",
+            Self::RateLimited => "rate_limited",
+            Self::BudgetExceeded => "budget_exceeded",
+            Self::Truncated => "truncated",
+            Self::ConfigInvalid => "config_invalid",
+            Self::Internal => "internal",
+        }
+    }
+}
+
+impl fmt::Display for ErrorClass {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ErrorClass {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "auth_denied" => Ok(Self::AuthDenied),
+            "policy_blocked" => Ok(Self::PolicyBlocked),
+            "bad_header" => Ok(Self::BadHeader),
+            "upstream_timeout" => Ok(Self::UpstreamTimeout),
+            "upstream_error" => Ok(Self::UpstreamError),
+            "rate_limited" => Ok(Self::RateLimited),
+            "budget_exceeded" => Ok(Self::BudgetExceeded),
+            "truncated" => Ok(Self::Truncated),
+            "config_invalid" => Ok(Self::ConfigInvalid),
+            "internal" => Ok(Self::Internal),
+            other => anyhow::bail!("unknown error class '{other}'"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -223,16 +364,6 @@ impl<T> ApiEnvelope<T> {
             data: Some(data),
             error: None,
             warnings: Vec::new(),
-        }
-    }
-
-    pub fn ok_with_warnings(data: T, warnings: Vec<String>) -> Self {
-        Self {
-            ok: true,
-            ts: Utc::now(),
-            data: Some(data),
-            error: None,
-            warnings,
         }
     }
 
@@ -665,6 +796,32 @@ pub struct ProbeLogBatch {
     pub records: Vec<ProbeLogRecord>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct HealthzResponse {
+    pub status: String,
+    pub version: String,
+    pub active_streams: usize,
+    pub dropped_events: u64,
+    pub rss_kib: Option<u64>,
+    pub modules_healthy: bool,
+    pub idle_gate_ready: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ProbeHeartbeatAck {
+    pub accepted: bool,
+    pub node_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ProbeLogsAck {
+    pub ingested: usize,
+    pub node_id: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,5 +855,78 @@ mod tests {
         assert_eq!(ev_json["kind"], "gateway_pulse");
         assert_eq!(ev_json["err_class"], "none");
         assert_eq!(ev_json["severity"], "ok");
+    }
+
+    #[test]
+    fn severity_order_rank_inference_and_enum_str_roundtrip() {
+        assert!(Severity::Ok < Severity::Unknown);
+        assert!(Severity::Unknown < Severity::Warn);
+        assert!(Severity::Warn < Severity::Critical);
+        assert_eq!(
+            Severity::max_severity(Severity::Unknown, Severity::Critical),
+            Severity::Critical
+        );
+        assert_eq!(
+            Severity::max_severity(Severity::Warn, Severity::Unknown),
+            Severity::Warn
+        );
+        assert_eq!(
+            Severity::infer_from_log_line("ERROR upstream failed"),
+            Severity::Critical
+        );
+        assert_eq!(
+            Severity::infer_from_log_line("FATAL panic in worker"),
+            Severity::Critical
+        );
+        assert_eq!(
+            Severity::infer_from_log_line("CRIT disk full"),
+            Severity::Critical
+        );
+        assert_eq!(
+            Severity::infer_from_log_line("WARN slow response"),
+            Severity::Warn
+        );
+        assert_eq!(
+            Severity::infer_from_log_line("INFO started cleanly"),
+            Severity::Ok
+        );
+
+        for sev in [
+            Severity::Ok,
+            Severity::Unknown,
+            Severity::Warn,
+            Severity::Critical,
+        ] {
+            assert_eq!(serde_json::to_value(sev).unwrap(), sev.as_str());
+            assert_eq!(sev.as_str().parse::<Severity>().unwrap(), sev);
+        }
+
+        for kind in [
+            StreamKind::SystemdLog,
+            StreamKind::FileLog,
+            StreamKind::ProbeLog,
+            StreamKind::GatewayPulse,
+            StreamKind::AuditEvent,
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), kind.as_str());
+            assert_eq!(kind.as_str().parse::<StreamKind>().unwrap(), kind);
+        }
+
+        for ec in [
+            ErrorClass::None,
+            ErrorClass::AuthDenied,
+            ErrorClass::PolicyBlocked,
+            ErrorClass::BadHeader,
+            ErrorClass::UpstreamTimeout,
+            ErrorClass::UpstreamError,
+            ErrorClass::RateLimited,
+            ErrorClass::BudgetExceeded,
+            ErrorClass::Truncated,
+            ErrorClass::ConfigInvalid,
+            ErrorClass::Internal,
+        ] {
+            assert_eq!(serde_json::to_value(ec).unwrap(), ec.as_str());
+            assert_eq!(ec.as_str().parse::<ErrorClass>().unwrap(), ec);
+        }
     }
 }

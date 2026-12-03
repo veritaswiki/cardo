@@ -6,20 +6,27 @@
 //! - `IdleGate` state machine (zero active streams + idle window + min idle secs + no config tx)
 //! - Atomic staging + `.bak` backup + `rollback_from_bak`
 
-use crate::crypto::{constant_time_str_eq, sha256_hex};
-use crate::module::verify_ed25519_hex;
+use crate::crypto::{
+    atomic_write_file_mode, constant_time_str_eq, sha256_file, sha256_hex, verify_ed25519_hex,
+    verify_ed25519_pubkey_hex,
+};
+use crate::exec::run_cmd_with_allowlist;
+use crate::redact::redact_text;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use qbsdiff::{Bsdiff, Bspatch};
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use std::fs::OpenOptions;
-use std::io::{Cursor, Write};
+use std::io::Cursor;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use url::Url;
 
 pub const MAX_BINARY_BYTES: u64 = 64 * 1024 * 1024;
+pub const MANIFEST_ASSET_NAME: &str = "release-manifest.json";
+pub const SHA256SUMS_ASSET_NAME: &str = "SHA256SUMS";
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const IO_BUF_BYTES: usize = 64 * 1024;
 const DELTA_MIN_BYTES: usize = 16 * 1024;
 
@@ -237,8 +244,64 @@ pub fn apply_delta_to_staged_file(
 }
 
 // ---------------------------------------------------------------------------
-// HTTP Client Builder (with socks5h:// and http:// proxy support)
+// Shared HTTP Client Builder & Loopback Host Guard
 // ---------------------------------------------------------------------------
+
+/// Returns `true` when `host` refers to a loopback address (`localhost`, `127.x.x.x`, `::1`).
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let clean = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if clean.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    clean.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Canonical `reqwest::Client` builder shared across Cardo core, modules, kernel,
+/// and edge probe. Validates proxy schemes (`http`, `https`, `socks5`, `socks5h`)
+/// and redacts proxy URLs in errors.
+pub fn build_http_client(
+    user_agent: &str,
+    proxy_url: Option<&str>,
+    timeout: Duration,
+    no_proxy_when_unset: bool,
+    disable_keepalive: bool,
+) -> Result<reqwest::Client> {
+    let connect_timeout = timeout.min(Duration::from_secs(10));
+    let mut builder = reqwest::Client::builder()
+        .user_agent(user_agent)
+        .connect_timeout(connect_timeout)
+        .timeout(timeout);
+
+    if disable_keepalive {
+        builder = builder.pool_max_idle_per_host(0);
+    }
+
+    if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let parsed = Url::parse(raw_proxy)
+            .with_context(|| format!("invalid proxy URL '{}'", redact_text(raw_proxy)))?;
+        if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
+            bail!(
+                "unsupported proxy scheme '{}' (expected http, https, socks5, or socks5h)",
+                parsed.scheme()
+            );
+        }
+        let proxy = reqwest::Proxy::all(raw_proxy).with_context(|| {
+            format!(
+                "failed configuring reqwest proxy '{}'",
+                redact_text(raw_proxy)
+            )
+        })?;
+        builder = builder.proxy(proxy);
+    } else if no_proxy_when_unset {
+        builder = builder.no_proxy();
+    }
+
+    builder.build().context("failed building HTTP client")
+}
 
 /// Builds a `reqwest::Client` configured for self-updates, supporting optional
 /// `socks5h://`, `socks5://`, `http://`, or `https://` proxy URLs.
@@ -246,28 +309,13 @@ pub fn build_update_http_client(
     user_agent: &str,
     proxy_url: Option<&str>,
 ) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .user_agent(user_agent)
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(120));
-
-    if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
-        let parsed = Url::parse(raw_proxy)
-            .with_context(|| format!("invalid update proxy URL '{raw_proxy}'"))?;
-        if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
-            bail!(
-                "unsupported update proxy scheme '{}' (expected http, https, socks5, or socks5h)",
-                parsed.scheme()
-            );
-        }
-        let proxy = reqwest::Proxy::all(raw_proxy)
-            .with_context(|| format!("failed configuring reqwest proxy '{raw_proxy}'"))?;
-        builder = builder.proxy(proxy);
-    }
-
-    builder
-        .build()
-        .context("failed building update HTTP client")
+    build_http_client(
+        user_agent,
+        proxy_url,
+        Duration::from_secs(120),
+        false,
+        false,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -413,68 +461,22 @@ fn temp_sibling_for(target: &Path, label: &str) -> Result<PathBuf> {
 }
 
 fn write_staged_executable(dest: &Path, bytes: &[u8]) -> Result<()> {
-    let tmp = temp_sibling_for(dest, "stage")?;
-    let res = (|| -> Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o700);
-        }
-        let mut file = opts
-            .open(&tmp)
-            .with_context(|| format!("failed creating staged file {}", tmp.display()))?;
-        file.write_all(bytes)
-            .with_context(|| format!("failed writing staged file {}", tmp.display()))?;
-        file.sync_all()
-            .with_context(|| format!("failed fsyncing staged file {}", tmp.display()))?;
-        std::fs::rename(&tmp, dest)
-            .with_context(|| format!("failed finalizing staged file {}", dest.display()))?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
+    atomic_write_file_mode(dest, bytes, 0o700)
 }
 
 fn atomic_replace_from(src: &Path, dst: &Path) -> Result<()> {
-    let tmp = temp_sibling_for(dst, "swap")?;
-    let res = (|| -> Result<()> {
-        let bytes = std::fs::read(src)
-            .with_context(|| format!("failed reading source binary {}", src.display()))?;
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o755);
-        }
-        let mut file = opts
-            .open(&tmp)
-            .with_context(|| format!("failed creating swap temp {}", tmp.display()))?;
-        file.write_all(&bytes)
-            .with_context(|| format!("failed writing swap temp {}", tmp.display()))?;
-        file.sync_all()
-            .with_context(|| format!("failed fsyncing swap temp {}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dst)
-                .map(|m| m.permissions().mode() | 0o700)
-                .unwrap_or(0o755);
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
-                .with_context(|| format!("failed setting executable mode on {}", tmp.display()))?;
-        }
-        std::fs::rename(&tmp, dst)
-            .with_context(|| format!("failed atomically replacing {}", dst.display()))?;
-        Ok(())
-    })();
-    if res.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    res
+    let bytes = std::fs::read(src)
+        .with_context(|| format!("failed reading source binary {}", src.display()))?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(dst)
+            .map(|m| (m.permissions().mode() & 0o777) | 0o700)
+            .unwrap_or(0o755)
+    };
+    #[cfg(not(unix))]
+    let mode = 0o755;
+    atomic_write_file_mode(dst, &bytes, mode)
 }
 
 /// Atomically backs up `target_path` to `<target>.bak` and replaces `target_path`
@@ -499,6 +501,382 @@ pub fn rollback_from_bak(target_path: &Path) -> Result<PathBuf> {
     }
     atomic_replace_from(&bak_path, target_path)?;
     Ok(target_path.to_path_buf())
+}
+
+// ---------------------------------------------------------------------------
+// Unified Component Self-Updater (Shared by `cardo` & `cardo-probe`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct ComponentUpdateOptions {
+    pub component: String,
+    pub current_version: String,
+    pub repo: String,
+    pub api_base: String,
+    pub publisher_pubkey_hex: Option<String>,
+    pub proxy_url: Option<String>,
+    pub idle_gate: IdleGateConfig,
+    pub target_version: Option<String>,
+    pub check_only: bool,
+    pub rollback: bool,
+    pub bin_path: Option<PathBuf>,
+    pub force_idle: bool,
+    pub active_streams: usize,
+    pub idle_for_secs: u64,
+    pub config_tx_active: bool,
+    pub github_token: Option<String>,
+    /// Executes `<staged> --version` before swapping onto `target_bin` (MUST be
+    /// `true` in production; fails closed on ENOEXEC or non-zero exit).
+    pub verify_staged_binary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SelfUpdateOutcome {
+    UpToDate {
+        current_version: String,
+        latest_version: String,
+    },
+    Available {
+        current_version: String,
+        target_version: String,
+        transfer_mode: String,
+        idle_gate_allowed: bool,
+        defer_reasons: Vec<String>,
+    },
+    Deferred {
+        current_version: String,
+        target_version: String,
+        defer_reasons: Vec<String>,
+    },
+    Updated {
+        from_version: String,
+        to_version: String,
+        transfer_mode: String,
+        binary_path: PathBuf,
+        backup_path: PathBuf,
+    },
+    RolledBack {
+        binary_path: PathBuf,
+    },
+}
+
+/// Returns the canonical Cardo release platform string for the current build target.
+pub fn current_platform() -> Result<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Ok("linux-x86_64"),
+        ("linux", "aarch64") => Ok("linux-aarch64"),
+        ("macos", "aarch64") => Ok("darwin-aarch64"),
+        ("macos", "x86_64") => Ok("darwin-x86_64"),
+        (os, arch) => bail!("unsupported platform '{os}-{arch}'"),
+    }
+}
+
+/// Validates that an update API or asset URL uses HTTPS (or loopback HTTP for offline tests).
+pub fn validate_update_url(url: &str) -> Result<()> {
+    let safe_url = redact_text(url);
+    let parsed = Url::parse(url).with_context(|| format!("invalid update URL '{safe_url}'"))?;
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" => {
+            if parsed.host_str().is_some_and(is_loopback_host) {
+                Ok(())
+            } else {
+                bail!("refusing insecure non-loopback HTTP update URL '{safe_url}'")
+            }
+        }
+        other => bail!("unsupported update URL scheme '{other}'"),
+    }
+}
+
+/// Downloads a payload bounded to `max_bytes` from a validated update URL, redacting
+/// credentials/tokens from URLs in any error output.
+pub async fn download_bounded(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    validate_update_url(url)?;
+    let safe_url = redact_text(url);
+    let mut resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("failed downloading {safe_url}: {}", e.without_url()))?
+        .error_for_status()
+        .map_err(|e| anyhow::anyhow!("HTTP error downloading {safe_url}: {}", e.without_url()))?;
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| {
+        anyhow::anyhow!(
+            "failed reading response chunk from {safe_url}: {}",
+            e.without_url()
+        )
+    })? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            bail!("downloaded payload from {safe_url} exceeded {max_bytes} bytes limit");
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn resolve_target_bin(explicit: Option<&Path>) -> Result<PathBuf> {
+    let raw = match explicit {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_exe().context("failed resolving current executable path")?,
+    };
+    if raw.is_absolute() {
+        Ok(raw)
+    } else {
+        Ok(std::env::current_dir()?.join(raw))
+    }
+}
+
+struct StagedCleanupGuard(PathBuf);
+
+impl Drop for StagedCleanupGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Runs idle-aware, Ed25519 + SHA-256 verified incremental self-update for any Cardo
+/// component (`cardo` or `cardo-probe`) using same-filesystem sibling staging files.
+pub async fn run_component_self_update(opts: &ComponentUpdateOptions) -> Result<SelfUpdateOutcome> {
+    let target_bin = resolve_target_bin(opts.bin_path.as_deref())?;
+
+    if opts.rollback {
+        let restored = rollback_from_bak(&target_bin)?;
+        return Ok(SelfUpdateOutcome::RolledBack {
+            binary_path: restored,
+        });
+    }
+
+    let current_ver = parse_stable_semver(&opts.current_version)?;
+    let platform = current_platform()?;
+    let client = build_update_http_client(
+        &format!("{}/{}", opts.component, opts.current_version),
+        opts.proxy_url.as_deref(),
+    )?;
+
+    let releases_url = format!(
+        "{}/repos/{}/releases?per_page=30",
+        opts.api_base.trim_end_matches('/'),
+        opts.repo.trim()
+    );
+    validate_update_url(&releases_url)?;
+
+    let mut req = client
+        .get(&releases_url)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28");
+    if let Some(ref tok) = opts.github_token
+        && !tok.trim().is_empty()
+    {
+        req = req.bearer_auth(tok.trim());
+    }
+    let releases: Vec<ReleaseInfo> = req
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("failed querying releases endpoint: {}", e.without_url()))?
+        .error_for_status()
+        .map_err(|e| anyhow::anyhow!("releases endpoint returned error: {}", e.without_url()))?
+        .json()
+        .await
+        .map_err(|e| anyhow::anyhow!("failed parsing releases JSON: {}", e.without_url()))?;
+
+    let (release, target_ver) =
+        select_latest_stable_release(&releases, opts.target_version.as_deref())?;
+    if target_ver <= current_ver && opts.target_version.is_none() {
+        return Ok(SelfUpdateOutcome::UpToDate {
+            current_version: current_ver.to_string(),
+            latest_version: target_ver.to_string(),
+        });
+    }
+
+    let manifest_asset = release
+        .assets
+        .iter()
+        .find(|a| a.name == MANIFEST_ASSET_NAME)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "release {} missing {}",
+                release.tag_name,
+                MANIFEST_ASSET_NAME
+            )
+        })?;
+    let manifest_bytes = download_bounded(
+        &client,
+        &manifest_asset.browser_download_url,
+        MAX_MANIFEST_BYTES,
+    )
+    .await?;
+    let manifest: SignedReleaseManifest =
+        serde_json::from_slice(&manifest_bytes).context("failed parsing release-manifest.json")?;
+
+    let artifact = manifest
+        .artifacts
+        .iter()
+        .find(|a| a.component == opts.component && a.platform == platform)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "manifest {} has no artifact for {}/{platform}",
+                manifest.version,
+                opts.component
+            )
+        })?;
+
+    let cur_sha = sha256_file(&target_bin).ok().map(|(h, _)| h);
+    let matching_delta = cur_sha.as_deref().and_then(|sha| {
+        manifest.deltas.iter().find(|d| {
+            d.component == opts.component
+                && d.platform == platform
+                && d.from_sha256.eq_ignore_ascii_case(sha)
+        })
+    });
+    let transfer_mode = if matching_delta.is_some() {
+        "delta"
+    } else {
+        "full"
+    };
+
+    let gate = evaluate_idle_gate(
+        &opts.idle_gate,
+        &IdleGateInput {
+            active_streams: opts.active_streams,
+            idle_for_secs: opts.idle_for_secs,
+            config_tx_active: opts.config_tx_active,
+            now_hhmm: Utc::now().format("%H:%M").to_string(),
+        },
+    );
+    let (idle_gate_allowed, defer_reasons) = match gate {
+        Ok(IdleGateDecision::Allowed) => (true, Vec::new()),
+        Ok(IdleGateDecision::Deferred { reasons }) => (false, reasons),
+        Err(err) => (false, vec![format!("idle_gate_error: {err}")]),
+    };
+
+    if opts.check_only {
+        return Ok(SelfUpdateOutcome::Available {
+            current_version: current_ver.to_string(),
+            target_version: target_ver.to_string(),
+            transfer_mode: transfer_mode.to_string(),
+            idle_gate_allowed,
+            defer_reasons,
+        });
+    }
+
+    if !opts.force_idle && !idle_gate_allowed {
+        return Ok(SelfUpdateOutcome::Deferred {
+            current_version: current_ver.to_string(),
+            target_version: target_ver.to_string(),
+            defer_reasons,
+        });
+    }
+
+    let pubkey_hex = opts
+        .publisher_pubkey_hex
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("publisher_pubkey_hex is required to verify signed updates")
+        })?;
+    verify_ed25519_pubkey_hex(pubkey_hex)?;
+
+    let staged_path = temp_sibling_for(&target_bin, "staged")?;
+    let _cleanup = StagedCleanupGuard(staged_path.clone());
+
+    let mut applied_via = "full";
+    if let Some(delta) = matching_delta
+        && let Some(delta_asset) = release.assets.iter().find(|a| a.name == delta.asset_name)
+    {
+        let old_bytes = std::fs::read(&target_bin)
+            .with_context(|| format!("failed reading current binary {}", target_bin.display()))?;
+        let delta_bytes = download_bounded(
+            &client,
+            &delta_asset.browser_download_url,
+            MAX_BINARY_BYTES as usize,
+        )
+        .await?;
+        let patch_sha = sha256_hex(&delta_bytes);
+        if constant_time_str_eq(&patch_sha, &delta.patch_sha256.to_ascii_lowercase())
+            && apply_delta_to_staged_file(
+                &old_bytes,
+                &delta_bytes,
+                &staged_path,
+                delta.to_size,
+                &delta.to_sha256,
+                pubkey_hex,
+                &delta.to_ed25519_sig,
+                Some(&delta.patch_ed25519_sig),
+            )
+            .is_ok()
+        {
+            applied_via = "delta";
+        }
+    }
+
+    if !staged_path.exists() {
+        let full_asset = release
+            .assets
+            .iter()
+            .find(|a| a.name == artifact.asset_name)
+            .ok_or_else(|| anyhow::anyhow!("release missing asset {}", artifact.asset_name))?;
+        let full_bytes = download_bounded(
+            &client,
+            &full_asset.browser_download_url,
+            MAX_BINARY_BYTES as usize,
+        )
+        .await?;
+        if full_bytes.len() as u64 != artifact.size {
+            bail!(
+                "downloaded binary size mismatch: expected {}, got {}",
+                artifact.size,
+                full_bytes.len()
+            );
+        }
+        let actual_sha = sha256_hex(&full_bytes);
+        if !constant_time_str_eq(&actual_sha, &artifact.sha256.to_ascii_lowercase()) {
+            bail!(
+                "downloaded binary sha256 mismatch: expected {}, got {}",
+                artifact.sha256,
+                actual_sha
+            );
+        }
+        verify_ed25519_hex(pubkey_hex, &full_bytes, &artifact.ed25519_sig)
+            .context("full binary Ed25519 signature verification failed")?;
+
+        write_staged_executable(&staged_path, &full_bytes)?;
+        applied_via = if matching_delta.is_some() {
+            "fallback_full"
+        } else {
+            "full"
+        };
+    }
+
+    if opts.verify_staged_binary {
+        let staged_str = staged_path
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("staged binary path is not valid UTF-8"))?;
+        let out = run_cmd_with_allowlist(staged_str, &["--version"], None, 5, &[staged_str])
+            .await
+            .context("staged binary --version self-check failed to execute")?;
+        if out.status_code != 0 {
+            bail!(
+                "staged binary --version check exited with status {}",
+                out.status_code
+            );
+        }
+    }
+
+    let backup_path = stage_and_swap_binary(&staged_path, &target_bin)?;
+    Ok(SelfUpdateOutcome::Updated {
+        from_version: current_ver.to_string(),
+        to_version: target_ver.to_string(),
+        transfer_mode: applied_via.to_string(),
+        binary_path: target_bin,
+        backup_path,
+    })
 }
 
 #[cfg(test)]
@@ -545,6 +923,20 @@ mod tests {
         assert!(build_update_http_client("cardo/0.1.0", Some("socks5h://127.0.0.1:7891")).is_ok());
         assert!(build_update_http_client("cardo/0.1.0", Some("http://127.0.0.1:7891")).is_ok());
         assert!(build_update_http_client("cardo/0.1.0", Some("ftp://127.0.0.1:21")).is_err());
+
+        assert!(is_loopback_host("localhost"));
+        assert!(is_loopback_host("127.0.0.1"));
+        assert!(is_loopback_host("::1"));
+        assert!(is_loopback_host("[::1]"));
+        assert!(!is_loopback_host("example.com"));
+        assert!(!is_loopback_host("100.64.0.10"));
+
+        assert!(
+            validate_update_url("https://api.github.com/repos/example-org/cardo/releases").is_ok()
+        );
+        assert!(validate_update_url("http://127.0.0.1:18080/releases").is_ok());
+        let bad_err = validate_update_url("http://example.com/dl?token=secretval999").unwrap_err();
+        assert!(!bad_err.to_string().contains("secretval999"));
     }
 
     #[test]

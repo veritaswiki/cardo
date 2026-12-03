@@ -294,9 +294,12 @@ fn handle_validate(args: ValidateArgs) -> Result<()> {
 }
 
 async fn handle_self_update(args: SelfUpdateArgs) -> Result<()> {
-    let mut update_cfg = match args.config.as_ref() {
-        Some(path) => CardoConfig::load_from_file(path)?.update,
-        None => UpdateConfig::default(),
+    let (mut update_cfg, enforce_0600) = match args.config.as_ref() {
+        Some(path) => {
+            let cfg = CardoConfig::load_from_file(path)?;
+            (cfg.update, cfg.vault.enforce_mode_0600)
+        }
+        None => (UpdateConfig::default(), true),
     };
     if let Some(repo) = args.repo {
         update_cfg.repo = repo;
@@ -314,12 +317,7 @@ async fn handle_self_update(args: SelfUpdateArgs) -> Result<()> {
     let github_token = update_cfg
         .github_token_ref
         .as_ref()
-        .and_then(|sref| match sref.parse_kind().ok()? {
-            cardo_core::config::SecretRefKind::Env(var) => std::env::var(var).ok(),
-            cardo_core::config::SecretRefKind::File { path, .. } => std::fs::read_to_string(path)
-                .ok()
-                .map(|s| s.trim().to_string()),
-        })
+        .and_then(|sref| sref.resolve(enforce_0600).ok())
         .or_else(|| std::env::var("CARDO_GITHUB_TOKEN").ok())
         .or_else(|| std::env::var("GITHUB_TOKEN").ok());
 
@@ -337,6 +335,7 @@ async fn handle_self_update(args: SelfUpdateArgs) -> Result<()> {
         idle_for_secs: u64::MAX,
         config_tx_active: false,
         github_token,
+        verify_staged_binary: true,
     })
     .await?;
 

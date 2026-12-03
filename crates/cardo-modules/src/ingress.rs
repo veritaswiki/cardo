@@ -3,31 +3,22 @@
 
 use anyhow::Result;
 use async_trait::async_trait;
-use cardo_core::config::{IngressConfig, normalize_route_path};
+use cardo_core::config::{IngressConfig, normalize_route_path, path_matches_prefix};
 use cardo_core::model::{HealthStatus, IngressRouteView};
 use cardo_core::module::{
     Capability, CapabilityGuard, IngressSlot, ModuleManifest, SandboxGuard, SlotHealth,
 };
+use cardo_core::update::build_http_client;
 use futures_util::future::join_all;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
 const PROBE_TIMEOUT_SECS: u64 = 2;
 
-/// Summary of primary and dual-track ingress domains.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DualTrackSummary {
-    pub primary_domain: String,
-    pub dual_track_domains: Vec<String>,
-    pub primary_route_count: usize,
-    pub dual_track_route_count: usize,
-}
-
 /// Builtin 震 (`IngressSlot`) implementation.
 pub struct DefaultIngress {
     manifest: ModuleManifest,
     guard: CapabilityGuard,
-    config: IngressConfig,
     routes: RwLock<Vec<IngressRouteView>>,
     http_client: Option<reqwest::Client>,
 }
@@ -43,7 +34,7 @@ impl DefaultIngress {
                 public_host: r.host.trim().to_ascii_lowercase(),
                 path_prefix: normalize_route_path(&r.path_prefix),
                 exposure: r.exposure,
-                auth_mode: r.auth_mode.clone(),
+                auth_mode: r.auth_mode.as_str().to_string(),
                 target: r.target_url.clone(),
                 health: HealthStatus::Unknown,
                 latency_ms: None,
@@ -52,32 +43,20 @@ impl DefaultIngress {
             .collect();
 
         // Bypass environment proxies so local loopback upstreams are probed directly.
-        let http_client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(PROBE_TIMEOUT_SECS))
-            .user_agent(format!("cardo-ingress/{}", cardo_core::CARDO_VERSION))
-            .build()
-            .ok();
+        let http_client = build_http_client(
+            &format!("cardo-ingress/{}", cardo_core::CARDO_VERSION),
+            None,
+            Duration::from_secs(PROBE_TIMEOUT_SECS),
+            true,
+            false,
+        )
+        .ok();
 
         Self {
             manifest,
             guard,
-            config,
             routes: RwLock::new(initial_routes),
             http_client,
-        }
-    }
-
-    /// Returns a summary of primary and dual-track domain coverage.
-    pub fn dual_track_summary(&self) -> DualTrackSummary {
-        let routes = self.list_routes();
-        let primary_route_count = routes.iter().filter(|r| r.track == "primary").count();
-        let dual_track_route_count = routes.len().saturating_sub(primary_route_count);
-        DualTrackSummary {
-            primary_domain: self.config.primary_domain.clone(),
-            dual_track_domains: self.config.dual_track_domains.clone(),
-            primary_route_count,
-            dual_track_route_count,
         }
     }
 }
@@ -94,17 +73,6 @@ fn strip_host_port(raw_host: &str) -> String {
         .split_once(':')
         .map(|(h, _)| h.to_string())
         .unwrap_or(trimmed)
-}
-
-fn path_matches_prefix(normalized_path: &str, normalized_prefix: &str) -> bool {
-    if normalized_prefix == "/" {
-        return normalized_path.starts_with('/');
-    }
-    if normalized_path == normalized_prefix {
-        return true;
-    }
-    normalized_path.starts_with(normalized_prefix)
-        && normalized_path.as_bytes().get(normalized_prefix.len()) == Some(&b'/')
 }
 
 async fn probe_route_health(
@@ -206,7 +174,7 @@ impl IngressSlot for DefaultIngress {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cardo_core::config::IngressRouteConfig;
+    use cardo_core::config::{AuthSchemeRequirement, IngressRouteConfig};
     use cardo_core::crypto::sha256_hex;
     use cardo_core::model::ExposureKind;
     use cardo_core::module::SlotKind;
@@ -249,7 +217,7 @@ mod tests {
                     host: "mem.cardo.example".to_string(),
                     path_prefix: "/".to_string(),
                     exposure: ExposureKind::CloudflarePublic,
-                    auth_mode: "admin_session".to_string(),
+                    auth_mode: AuthSchemeRequirement::AdminSession,
                     target_url: format!("http://{addr}/"),
                     endpoint_id: None,
                     track: "primary".to_string(),
@@ -259,7 +227,7 @@ mod tests {
                     host: "mem.cardo.example".to_string(),
                     path_prefix: "/mcp".to_string(),
                     exposure: ExposureKind::CloudflarePublic,
-                    auth_mode: "amp_jwt".to_string(),
+                    auth_mode: AuthSchemeRequirement::AmpJwt,
                     target_url: "http://127.0.0.1:1".to_string(),
                     endpoint_id: None,
                     track: "primary".to_string(),
@@ -269,7 +237,7 @@ mod tests {
                     host: "mem.cardo.example".to_string(),
                     path_prefix: "/mcp/nmem/ro".to_string(),
                     exposure: ExposureKind::CloudflarePublic,
-                    auth_mode: "amp_jwt".to_string(),
+                    auth_mode: AuthSchemeRequirement::AmpJwt,
                     target_url: "http://127.0.0.1:1".to_string(),
                     endpoint_id: None,
                     track: "primary".to_string(),
@@ -279,7 +247,7 @@ mod tests {
                     host: "legacy.cardo.example".to_string(),
                     path_prefix: "/mcp".to_string(),
                     exposure: ExposureKind::CloudflarePublic,
-                    auth_mode: "amp_jwt".to_string(),
+                    auth_mode: AuthSchemeRequirement::AmpJwt,
                     target_url: "http://127.0.0.1:1".to_string(),
                     endpoint_id: None,
                     track: "dual_track".to_string(),
@@ -288,9 +256,9 @@ mod tests {
         };
 
         let ingress = DefaultIngress::new(test_manifest(), cfg);
-        let summary = ingress.dual_track_summary();
-        assert_eq!(summary.primary_route_count, 3);
-        assert_eq!(summary.dual_track_route_count, 1);
+        let listed = ingress.list_routes();
+        assert_eq!(listed.iter().filter(|r| r.track == "primary").count(), 3);
+        assert_eq!(listed.iter().filter(|r| r.track == "dual_track").count(), 1);
 
         // Longest prefix match with port stripping
         let r1 = ingress

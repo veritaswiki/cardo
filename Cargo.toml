@@ -21,11 +21,6 @@ disallowed_methods = "deny"
 todo = "deny"
 unwrap_used = "deny"
 
-[workspace.lints.cargo]
-# Wave 1 pre-declares all Wave 2 workspace dependencies so parallel Wave 2
-# workers never edit root Cargo.toml.
-unused_workspace_dependencies = "allow"
-
 [workspace.dependencies]
 cardo-core = { path = "crates/cardo-core" }
 cardo-modules = { path = "crates/cardo-modules" }
@@ -43,7 +38,6 @@ futures-util = "0.3"
 hex = "0.4"
 hmac = "0.12"
 http = "1"
-http-body-util = "0.1"
 jsonwebtoken = "9"
 mime_guess = "2"
 qbsdiff = "1.4"
@@ -60,12 +54,10 @@ sha2 = "0.10"
 subtle = "2"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "net", "sync", "time", "process", "signal", "fs", "macros", "io-util"] }
+tokio = { version = "1", features = ["rt", "net", "sync", "time", "process", "signal", "fs", "macros", "io-util"] }
 tokio-stream = "0.1"
-tower = "0.5"
-tower-http = { version = "0.6", features = ["cors", "trace"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = { version = "2", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 

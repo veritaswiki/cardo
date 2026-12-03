@@ -7,7 +7,7 @@ use arc_swap::ArcSwap;
 use cardo_core::model::ModuleStatusView;
 use cardo_core::module::{
     AiPipeSlot, ControlMcpSlot, IdentitySlot, IngressSlot, LedgerSlot, MeshSlot, ModuleManifest,
-    PortalSlot, SlotHealth, SlotKind, SlotLifecycleState, VaultRefSlot, verify_manifest_signature,
+    PortalSlot, SlotHealth, SlotKind, SlotLifecycleState, VaultRefSlot,
 };
 use chrono::{DateTime, Utc};
 use std::ops::Deref;
@@ -306,9 +306,10 @@ impl ModuleRegistry {
         ]
     }
 
-    /// Verifies a third-party/external module manifest signature before staging.
+    /// Verifies a third-party/external module manifest signature AND slot capability ceiling.
     pub fn verify_manifest(pubkey_hex: &str, manifest: &ModuleManifest) -> Result<()> {
-        verify_manifest_signature(pubkey_hex, manifest)
+        let _guard = verify_signed_manifest(pubkey_hex, manifest, manifest.slot)?;
+        Ok(())
     }
 }
 
@@ -369,8 +370,8 @@ impl CardoModules {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cardo_core::crypto::sha256_hex;
-    use cardo_core::module::{Capability, generate_ed25519_keypair, sign_manifest_hex};
+    use cardo_core::crypto::{generate_ed25519_keypair, sha256_hex};
+    use cardo_core::module::{Capability, sign_manifest_hex};
 
     struct DummySlot(&'static str);
 
@@ -462,5 +463,23 @@ mod tests {
             slot.status_view(SlotHealth::Healthy).state,
             SlotLifecycleState::RolledBack
         );
+    }
+
+    #[test]
+    fn registry_verify_manifest_rejects_signed_capability_escalation() {
+        let (sk, pk_hex) = generate_ed25519_keypair();
+        let mut escalated = manifest_for("portal.escalated", "0.3.0");
+        escalated.capabilities.push(Capability::ApplyConfig);
+        escalated.ed25519_sig = sign_manifest_hex(&sk, &escalated);
+
+        let err = ModuleRegistry::verify_manifest(&pk_hex, &escalated).unwrap_err();
+        assert!(
+            err.to_string().contains("least-privilege"),
+            "unexpected error: {err}"
+        );
+
+        let mut valid = manifest_for("portal.valid", "0.3.0");
+        valid.ed25519_sig = sign_manifest_hex(&sk, &valid);
+        ModuleRegistry::verify_manifest(&pk_hex, &valid).unwrap();
     }
 }

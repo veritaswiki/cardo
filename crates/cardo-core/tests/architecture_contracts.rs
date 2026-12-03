@@ -2,13 +2,13 @@
 
 use cardo_core::config::{CardoConfig, SecretRef, diff_configs};
 use cardo_core::crypto::{
-    DEFAULT_PROBE_REPLAY_WINDOW_SECS, ReplayGuard, sha256_hex, sign_probe_payload,
-    verify_probe_payload,
+    DEFAULT_PROBE_REPLAY_WINDOW_SECS, ReplayGuard, generate_ed25519_keypair, sha256_hex,
+    sign_ed25519_hex, sign_probe_payload, verify_ed25519_hex, verify_probe_payload,
 };
 use cardo_core::exec::{run_cmd, run_cmd_with_allowlist};
 use cardo_core::module::{
-    Capability, CapabilityGuard, ModuleManifest, SandboxGuard, SlotKind, generate_ed25519_keypair,
-    sign_ed25519_hex, sign_manifest_hex, verify_ed25519_hex, verify_manifest_signature,
+    Capability, CapabilityGuard, ModuleManifest, SandboxGuard, SlotKind, sign_manifest_hex,
+    verify_manifest_signature,
 };
 use cardo_core::redact::{
     compile_extra_patterns, redact_json_value, redact_text, redact_text_with_extra,

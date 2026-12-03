@@ -9,8 +9,7 @@
 
 use anyhow::{Result, bail};
 use cardo_core::module::{
-    Capability, CapabilityGuard, ModuleManifest, SandboxGuard, SandboxViolation, SlotKind,
-    verify_manifest_signature,
+    Capability, CapabilityGuard, ModuleManifest, SlotKind, verify_manifest_signature,
 };
 
 /// Least-privilege capability ceiling permitted for each Bagua slot.
@@ -100,31 +99,11 @@ pub fn verify_signed_manifest(
     Ok(CapabilityGuard::from_manifest(manifest))
 }
 
-/// Enforces a single required capability against a `SandboxGuard`.
-pub fn enforce_capability(
-    guard: &dyn SandboxGuard,
-    required: Capability,
-) -> std::result::Result<(), SandboxViolation> {
-    guard.check_capability(required)
-}
-
-/// Enforces all required capabilities against a `SandboxGuard`, failing on the
-/// first missing grant.
-pub fn enforce_all_capabilities(
-    guard: &dyn SandboxGuard,
-    required: &[Capability],
-) -> std::result::Result<(), SandboxViolation> {
-    for cap in required {
-        guard.check_capability(*cap)?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cardo_core::crypto::sha256_hex;
-    use cardo_core::module::{generate_ed25519_keypair, sign_manifest_hex};
+    use cardo_core::crypto::{generate_ed25519_keypair, sha256_hex};
+    use cardo_core::module::{SandboxGuard, sign_manifest_hex};
 
     fn sample_manifest(slot: SlotKind, caps: Vec<Capability>) -> ModuleManifest {
         ModuleManifest {
@@ -149,16 +128,14 @@ mod tests {
         manifest.ed25519_sig = sign_manifest_hex(&sk, &manifest);
 
         let guard = verify_signed_manifest(&pk_hex, &manifest, SlotKind::AiPipe).unwrap();
-        assert!(enforce_capability(&guard, Capability::InspectTraffic).is_ok());
+        assert!(guard.check_capability(Capability::InspectTraffic).is_ok());
         assert!(
-            enforce_all_capabilities(
-                &guard,
-                &[Capability::InspectTraffic, Capability::EnforceToolPolicy]
-            )
-            .is_ok()
+            guard
+                .check_capability(Capability::EnforceToolPolicy)
+                .is_ok()
         );
         // Unrequested capability is denied by default
-        let violation = enforce_capability(&guard, Capability::RouteModels).unwrap_err();
+        let violation = guard.check_capability(Capability::RouteModels).unwrap_err();
         assert_eq!(violation.required, Capability::RouteModels);
         assert_eq!(violation.slot, SlotKind::AiPipe);
     }

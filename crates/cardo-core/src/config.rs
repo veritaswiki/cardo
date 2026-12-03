@@ -1,20 +1,161 @@
 //! Declarative YAML configuration for Cardo, zero-plaintext secret guard,
 //! bind/conflict validation, and structured configuration diffing.
 
-use crate::crypto::sha256_hex;
+use crate::crypto::{sha256_hex, verify_ed25519_pubkey_hex, verify_mode_0600};
 use crate::model::{
     Endpoint, EndpointKind, ExposureKind, HealthStatus, Plane, Policy, TransportKind,
 };
-use crate::module::verify_ed25519_pubkey_hex;
 use crate::redact::{compile_extra_patterns, redact_json_value};
 use crate::telemetry::is_valid_unit_name;
 use crate::update::parse_hhmm;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use url::Url;
+
+// ---------------------------------------------------------------------------
+// Typed Auth & Upstream Auth Enums (Zero Silent String Typo Downgrades)
+// ---------------------------------------------------------------------------
+
+/// Authentication requirement for an ingress route, virtual MCP profile, or Control MCP endpoint.
+///
+/// Unknown strings are strictly rejected at YAML/JSON parse time instead of silently
+/// falling back to weaker authentication schemes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthSchemeRequirement {
+    #[default]
+    #[serde(alias = "anonymous")]
+    None,
+    #[serde(alias = "bearer")]
+    StaticBearer,
+    AdminBearer,
+    #[serde(alias = "admin")]
+    AdminSession,
+    AmpJwt,
+    #[serde(rename = "oauth21", alias = "oauth")]
+    OAuth21,
+    #[serde(rename = "oauth21_or_bearer")]
+    OAuth21OrBearer,
+}
+
+impl AuthSchemeRequirement {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::StaticBearer => "static_bearer",
+            Self::AdminBearer => "admin_bearer",
+            Self::AdminSession => "admin_session",
+            Self::AmpJwt => "amp_jwt",
+            Self::OAuth21 => "oauth21",
+            Self::OAuth21OrBearer => "oauth21_or_bearer",
+        }
+    }
+
+    pub const fn is_anonymous(self) -> bool {
+        matches!(self, Self::None)
+    }
+}
+
+impl fmt::Display for AuthSchemeRequirement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for AuthSchemeRequirement {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "anonymous" => Ok(Self::None),
+            "static_bearer" | "bearer" => Ok(Self::StaticBearer),
+            "admin_bearer" => Ok(Self::AdminBearer),
+            "admin_session" | "admin" => Ok(Self::AdminSession),
+            "amp_jwt" => Ok(Self::AmpJwt),
+            "oauth21" | "oauth" => Ok(Self::OAuth21),
+            "oauth21_or_bearer" => Ok(Self::OAuth21OrBearer),
+            other => bail!("unknown auth_scheme '{other}'"),
+        }
+    }
+}
+
+/// Outbound credential handling mode for an AI Pipe upstream.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamAuthMode {
+    #[default]
+    #[serde(alias = "strip")]
+    None,
+    BearerInject,
+    HeaderInject,
+    Passthrough,
+}
+
+impl UpstreamAuthMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::BearerInject => "bearer_inject",
+            Self::HeaderInject => "header_inject",
+            Self::Passthrough => "passthrough",
+        }
+    }
+}
+
+impl fmt::Display for UpstreamAuthMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for UpstreamAuthMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" | "strip" => Ok(Self::None),
+            "bearer_inject" => Ok(Self::BearerInject),
+            "header_inject" => Ok(Self::HeaderInject),
+            "passthrough" => Ok(Self::Passthrough),
+            other => bail!("unknown upstream auth_mode '{other}'"),
+        }
+    }
+}
+
+/// Builds the outbound upstream authentication header `(name, value)` for `BearerInject`
+/// or `HeaderInject` modes. Always prefixes `Bearer ` for `BearerInject` regardless of
+/// custom header name.
+pub fn build_upstream_auth_header(
+    auth_mode: UpstreamAuthMode,
+    auth_header: Option<&str>,
+    secret: Option<&str>,
+) -> Option<(String, String)> {
+    let secret = secret.map(str::trim).filter(|s| !s.is_empty())?;
+    match auth_mode {
+        UpstreamAuthMode::BearerInject => {
+            let header_name = auth_header
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Authorization")
+                .to_string();
+            Some((header_name, format!("Bearer {secret}")))
+        }
+        UpstreamAuthMode::HeaderInject => {
+            let header_name = auth_header
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("X-Api-Key")
+                .to_string();
+            Some((header_name, secret.to_string()))
+        }
+        UpstreamAuthMode::None | UpstreamAuthMode::Passthrough => None,
+    }
+}
 
 // ---------------------------------------------------------------------------
 // SecretRef: Zero-Plaintext Guard
@@ -108,6 +249,97 @@ impl SecretRef {
         self.parse_kind()
             .with_context(|| format!("invalid secret reference at '{field_path}'"))?;
         Ok(())
+    }
+
+    /// Resolves this `env:` or `file:` reference without ever leaking raw file paths,
+    /// file contents, or secret values in error messages.
+    pub fn resolve(&self, enforce_0600: bool) -> Result<String> {
+        match self.parse_kind()? {
+            SecretRefKind::Env(var) => {
+                let val = std::env::var(var)
+                    .map_err(|_| anyhow::anyhow!("environment secret reference is unset"))?;
+                let trimmed = val.trim().to_string();
+                if trimmed.is_empty() {
+                    bail!("environment secret reference is empty");
+                }
+                Ok(trimmed)
+            }
+            SecretRefKind::File { path, extractor } => {
+                let file_path = Path::new(path);
+                let _meta = std::fs::metadata(file_path)
+                    .map_err(|_| anyhow::anyhow!("secret file reference is unavailable"))?;
+                if enforce_0600 && verify_mode_0600(file_path).is_err() {
+                    bail!("secret file reference failed strict 0600 permission policy");
+                }
+                let content = std::fs::read_to_string(file_path)
+                    .map_err(|_| anyhow::anyhow!("failed reading secret file reference"))?;
+                let extracted = extract_secret_from_content(&content, extractor)?;
+                if extracted.is_empty() {
+                    bail!("resolved secret value is empty");
+                }
+                Ok(extracted)
+            }
+        }
+    }
+}
+
+fn extract_secret_from_content(
+    content: &str,
+    extractor: SecretFileExtractor<'_>,
+) -> Result<String> {
+    match extractor {
+        SecretFileExtractor::RawTrimmed => Ok(content.trim().to_string()),
+        SecretFileExtractor::JsonKey(key) => {
+            let parsed: serde_json::Value = serde_json::from_str(content)
+                .map_err(|_| anyhow::anyhow!("secret file is not valid JSON"))?;
+            let target = parsed.get(key).or_else(|| {
+                let mut cur = &parsed;
+                for segment in key.split('.') {
+                    cur = cur.get(segment)?;
+                }
+                Some(cur)
+            });
+            let val = target
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("requested JSON secret key is missing or empty"))?;
+            Ok(val.to_string())
+        }
+        SecretFileExtractor::EnvKey(key) => {
+            for line in content.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    continue;
+                }
+                let stripped = trimmed
+                    .strip_prefix("export ")
+                    .map(str::trim_start)
+                    .unwrap_or(trimmed);
+                let Some((k, raw_val)) = stripped.split_once('=') else {
+                    continue;
+                };
+                if k.trim() != key {
+                    continue;
+                }
+                let v = strip_matching_quotes(raw_val.trim()).trim();
+                if !v.is_empty() {
+                    return Ok(v.to_string());
+                }
+            }
+            bail!("requested env key in secret file is missing or empty")
+        }
+    }
+}
+
+fn strip_matching_quotes(val: &str) -> &str {
+    if val.len() >= 2
+        && ((val.starts_with('"') && val.ends_with('"'))
+            || (val.starts_with('\'') && val.ends_with('\'')))
+    {
+        &val[1..val.len() - 1]
+    } else {
+        val
     }
 }
 
@@ -330,8 +562,8 @@ pub struct IngressRouteConfig {
     pub path_prefix: String,
     #[serde(default)]
     pub exposure: ExposureKind,
-    #[serde(default = "default_auth_mode_none")]
-    pub auth_mode: String,
+    #[serde(default)]
+    pub auth_mode: AuthSchemeRequirement,
     pub target_url: String,
     #[serde(default)]
     pub endpoint_id: Option<String>,
@@ -341,10 +573,6 @@ pub struct IngressRouteConfig {
 
 fn default_root_path() -> String {
     "/".to_string()
-}
-
-fn default_auth_mode_none() -> String {
-    "none".to_string()
 }
 
 fn default_track_primary() -> String {
@@ -419,8 +647,8 @@ pub struct AiUpstreamConfig {
     #[serde(default = "default_mcp_upstream_kind")]
     pub kind: EndpointKind,
     pub url: String,
-    #[serde(default = "default_upstream_auth_strip")]
-    pub auth_mode: String,
+    #[serde(default)]
+    pub auth_mode: UpstreamAuthMode,
     #[serde(default)]
     pub auth_header: Option<String>,
     #[serde(default)]
@@ -433,10 +661,6 @@ pub struct AiUpstreamConfig {
 
 fn default_mcp_upstream_kind() -> EndpointKind {
     EndpointKind::McpUpstream
-}
-
-fn default_upstream_auth_strip() -> String {
-    "strip".to_string()
 }
 
 fn default_true() -> bool {
@@ -454,7 +678,7 @@ pub struct McpProfileConfig {
     pub path: String,
     pub upstream_id: String,
     #[serde(default = "default_mcp_auth_scheme")]
-    pub auth_scheme: String,
+    pub auth_scheme: AuthSchemeRequirement,
     #[serde(default)]
     pub read_only: bool,
     #[serde(default)]
@@ -477,8 +701,8 @@ pub struct McpProfileConfig {
     pub scopes: Vec<String>,
 }
 
-fn default_mcp_auth_scheme() -> String {
-    "amp_jwt".to_string()
+fn default_mcp_auth_scheme() -> AuthSchemeRequirement {
+    AuthSchemeRequirement::AmpJwt
 }
 
 fn default_write_tool_prefixes() -> Vec<String> {
@@ -603,7 +827,7 @@ pub struct LogFileSource {
 pub struct ControlMcpConfig {
     pub enabled: bool,
     pub path: String,
-    pub auth_scheme: String,
+    pub auth_scheme: AuthSchemeRequirement,
     pub plan_ttl_secs: u64,
     pub allow_apply: bool,
     pub max_backups: usize,
@@ -614,7 +838,7 @@ impl Default for ControlMcpConfig {
         Self {
             enabled: true,
             path: "/cardo/mcp".to_string(),
-            auth_scheme: "admin_bearer".to_string(),
+            auth_scheme: AuthSchemeRequirement::AdminBearer,
             plan_ttl_secs: 600,
             allow_apply: true,
             max_backups: 20,
@@ -730,6 +954,45 @@ pub fn normalize_route_path(raw: &str) -> String {
     } else {
         trimmed.to_string()
     }
+}
+
+/// Segment-boundary prefix matcher shared by Ingress, Identity ACL, AiPipe, and Kernel.
+pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
+    let norm_path = normalize_route_path(path);
+    let norm_prefix = normalize_route_path(prefix);
+    if norm_prefix.is_empty() {
+        return false;
+    }
+    if norm_prefix == "/" {
+        return norm_path.starts_with('/');
+    }
+    norm_path == norm_prefix
+        || (norm_path.starts_with(&norm_prefix)
+            && norm_path.as_bytes().get(norm_prefix.len()) == Some(&b'/'))
+}
+
+/// Resolves a configured path relative to `data_dir`, mapping `./data/...` and `data/...`
+/// into `data_dir` while preserving absolute paths unchanged.
+pub fn resolve_data_path(data_dir: &Path, configured: &str) -> PathBuf {
+    let raw = Path::new(configured.trim());
+    if raw.is_absolute() {
+        return raw.to_path_buf();
+    }
+    if let Ok(stripped) = raw.strip_prefix("./data") {
+        return if stripped.as_os_str().is_empty() {
+            data_dir.to_path_buf()
+        } else {
+            data_dir.join(stripped)
+        };
+    }
+    if let Ok(stripped) = raw.strip_prefix("data") {
+        return if stripped.as_os_str().is_empty() {
+            data_dir.to_path_buf()
+        } else {
+            data_dir.join(stripped)
+        };
+    }
+    data_dir.join(raw.strip_prefix("./").unwrap_or(raw))
 }
 
 fn validate_url_field(raw: &str, field: &str, allowed_schemes: &[&str]) -> Result<()> {
@@ -1175,7 +1438,7 @@ impl CardoConfig {
                 address: format!("https://{}{}", route.host, route.path_prefix),
                 transport: TransportKind::Https,
                 tls: true,
-                auth_ref: Some(route.auth_mode.clone()),
+                auth_ref: Some(route.auth_mode.as_str().to_string()),
                 health: HealthStatus::Unknown,
                 labels: BTreeMap::from([
                     ("track".to_string(), route.track.clone()),
@@ -1200,7 +1463,10 @@ impl CardoConfig {
                 tls,
                 auth_ref: up.auth_secret_ref.as_ref().map(|s| s.as_str().to_string()),
                 health: HealthStatus::Unknown,
-                labels: BTreeMap::from([("auth_mode".to_string(), up.auth_mode.clone())]),
+                labels: BTreeMap::from([(
+                    "auth_mode".to_string(),
+                    up.auth_mode.as_str().to_string(),
+                )]),
             });
         }
         for node in &self.mesh.nodes {
@@ -1515,5 +1781,131 @@ mod tests {
         assert!(validate_bind_host("[::]").is_err());
         assert!(validate_bind_host("*").is_err());
         assert!(validate_bind_host("8.8.8.8").is_err());
+    }
+
+    #[test]
+    fn typed_auth_enums_preserve_aliases_and_reject_unknown_typos() {
+        assert_eq!(
+            serde_yaml::from_str::<AuthSchemeRequirement>("\"anonymous\"").unwrap(),
+            AuthSchemeRequirement::None
+        );
+        assert_eq!(
+            serde_yaml::from_str::<AuthSchemeRequirement>("\"bearer\"").unwrap(),
+            AuthSchemeRequirement::StaticBearer
+        );
+        assert_eq!(
+            serde_yaml::from_str::<AuthSchemeRequirement>("\"admin\"").unwrap(),
+            AuthSchemeRequirement::AdminSession
+        );
+        assert_eq!(
+            serde_yaml::from_str::<AuthSchemeRequirement>("\"admin_bearer\"").unwrap(),
+            AuthSchemeRequirement::AdminBearer
+        );
+        assert_eq!(
+            serde_yaml::from_str::<AuthSchemeRequirement>("\"oauth\"").unwrap(),
+            AuthSchemeRequirement::OAuth21
+        );
+        assert_eq!(
+            serde_yaml::from_str::<AuthSchemeRequirement>("\"oauth21\"").unwrap(),
+            AuthSchemeRequirement::OAuth21
+        );
+        assert_eq!(
+            serde_yaml::from_str::<AuthSchemeRequirement>("\"oauth21_or_bearer\"").unwrap(),
+            AuthSchemeRequirement::OAuth21OrBearer
+        );
+        // Typo MUST fail parse cleanly instead of silently downgrading
+        assert!(serde_yaml::from_str::<AuthSchemeRequirement>("\"amp_jtw\"").is_err());
+        assert!(serde_yaml::from_str::<AuthSchemeRequirement>("\"oath21\"").is_err());
+
+        // UpstreamAuthMode aliases & header builder consistency
+        assert_eq!(
+            serde_yaml::from_str::<UpstreamAuthMode>("\"strip\"").unwrap(),
+            UpstreamAuthMode::None
+        );
+        assert_eq!(
+            serde_yaml::from_str::<UpstreamAuthMode>("\"none\"").unwrap(),
+            UpstreamAuthMode::None
+        );
+        assert!(serde_yaml::from_str::<UpstreamAuthMode>("\"unknown_mode\"").is_err());
+
+        assert_eq!(
+            build_upstream_auth_header(
+                UpstreamAuthMode::BearerInject,
+                Some("X-Custom-Auth"),
+                Some("tok123")
+            ),
+            Some(("X-Custom-Auth".to_string(), "Bearer tok123".to_string()))
+        );
+        assert_eq!(
+            build_upstream_auth_header(UpstreamAuthMode::HeaderInject, None, Some("api123")),
+            Some(("X-Api-Key".to_string(), "api123".to_string()))
+        );
+        assert_eq!(
+            build_upstream_auth_header(UpstreamAuthMode::None, None, Some("tok")),
+            None
+        );
+    }
+
+    #[test]
+    fn canonical_secret_resolve_path_prefix_and_data_path_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_path = dir.path().join("raw.key");
+        let json_path = dir.path().join("cfg.json");
+        let env_path = dir.path().join("svc.env");
+
+        crate::crypto::write_file_0600(&raw_path, b"  raw-val-01 \n").unwrap();
+        crate::crypto::write_file_0600(&json_path, br#"{"nested":{"api_key":"json-val-02"}}"#)
+            .unwrap();
+        crate::crypto::write_file_0600(&env_path, b"# cmt\nexport TOK='env-val-03'\n").unwrap();
+
+        assert_eq!(
+            SecretRef::new(format!("file:{}", raw_path.display()))
+                .resolve(true)
+                .unwrap(),
+            "raw-val-01"
+        );
+        assert_eq!(
+            SecretRef::new(format!("file:{}#json:nested.api_key", json_path.display()))
+                .resolve(true)
+                .unwrap(),
+            "json-val-02"
+        );
+        assert_eq!(
+            SecretRef::new(format!("file:{}#env:TOK", env_path.display()))
+                .resolve(true)
+                .unwrap(),
+            "env-val-03"
+        );
+
+        // Missing file error must NEVER leak raw file path
+        let missing = dir.path().join("secret-missing-file.key");
+        let err = SecretRef::new(format!("file:{}", missing.display()))
+            .resolve(true)
+            .unwrap_err();
+        assert!(!err.to_string().contains("secret-missing-file.key"));
+
+        // Path prefix matching & data path resolution
+        assert!(path_matches_prefix("/mcp/nmem/ro", "/mcp/nmem/ro"));
+        assert!(path_matches_prefix("/mcp/nmem/ro/sse", "/mcp/nmem/ro"));
+        assert!(!path_matches_prefix("/mcp/nmem/ro2", "/mcp/nmem/ro"));
+        assert!(path_matches_prefix("/anything", "/"));
+
+        let data = Path::new("/var/lib/cardo");
+        assert_eq!(
+            resolve_data_path(data, "./data/oauth-state.json"),
+            PathBuf::from("/var/lib/cardo/oauth-state.json")
+        );
+        assert_eq!(
+            resolve_data_path(data, "data/audit.log"),
+            PathBuf::from("/var/lib/cardo/audit.log")
+        );
+        assert_eq!(
+            resolve_data_path(data, "/etc/cardo/custom.json"),
+            PathBuf::from("/etc/cardo/custom.json")
+        );
+        assert_eq!(
+            resolve_data_path(data, "oauth-state.json"),
+            PathBuf::from("/var/lib/cardo/oauth-state.json")
+        );
     }
 }

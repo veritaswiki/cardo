@@ -111,17 +111,6 @@ pub fn round1(v: f64) -> f64 {
     }
 }
 
-pub fn format_uptime(secs: u64) -> String {
-    let days = secs / 86_400;
-    let hours = (secs % 86_400) / 3_600;
-    if days > 0 {
-        format!("{days}d {hours}h")
-    } else {
-        let mins = (secs % 3_600) / 60;
-        format!("{hours}h {mins}m")
-    }
-}
-
 pub fn parse_hostname_or(raw: Option<&str>, fallback: &str) -> String {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
@@ -307,11 +296,6 @@ pub fn compute_cpu_pcts(prev: CpuSample, curr: CpuSample) -> (f64, f64, f64, f64
     (round1(user), round1(sys), round1(steal), round1(idle))
 }
 
-/// Parses POSIX `df -PB1` output into the first matching `DfStat`.
-pub fn parse_df_output(stdout: &str) -> Option<DfStat> {
-    parse_df_all_mounts(stdout).into_iter().next()
-}
-
 /// Parses all mount rows from POSIX `df -PB1` output.
 pub fn parse_df_all_mounts(stdout: &str) -> Vec<DfStat> {
     let mut rows = Vec::new();
@@ -398,15 +382,6 @@ pub fn parse_systemctl_list_units(stdout: &str) -> Vec<SystemctlUnitRow> {
     rows
 }
 
-pub fn parse_running_services(systemctl_stdout: &str) -> Vec<String> {
-    parse_systemctl_list_units(systemctl_stdout)
-        .into_iter()
-        .filter(|row| row.active_state == "active" && !is_noise_service(&row.unit))
-        .map(|row| row.unit)
-        .take(MAX_REPORTED_SERVICES)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,12 +413,17 @@ mod tests {
         assert_eq!(ms.mem_used_mib, 512);
 
         let df_raw = "Filesystem 1B-blocks Used Available Capacity Mounted on\n/dev/vda1 42949672960 21474836480 21474836480 50% /\n";
-        let df = parse_df_output(df_raw).unwrap();
+        let df = parse_df_all_mounts(df_raw).into_iter().next().unwrap();
         assert_eq!(df.used_pct, 50);
         assert_eq!(df.total_gib, 40.0);
 
         let units = "systemd-journald.service loaded active running Journal\ncardo.service loaded active running Cardo Hub\n";
-        assert_eq!(parse_running_services(units), vec!["cardo"]);
+        let active: Vec<String> = parse_systemctl_list_units(units)
+            .into_iter()
+            .filter(|r| r.active_state == "active" && !is_noise_service(&r.unit))
+            .map(|r| r.unit)
+            .collect();
+        assert_eq!(active, vec!["cardo"]);
         assert!(is_valid_unit_name("cardo.service"));
         assert!(!is_valid_unit_name("--user"));
     }

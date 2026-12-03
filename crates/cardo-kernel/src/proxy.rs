@@ -15,7 +15,10 @@ use axum::http::header::{HeaderName, HeaderValue};
 use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
-use cardo_core::config::{AiUpstreamConfig, CardoConfig, McpProfileConfig, normalize_route_path};
+use cardo_core::config::{
+    AiUpstreamConfig, McpProfileConfig, UpstreamAuthMode, build_upstream_auth_header,
+    normalize_route_path,
+};
 use cardo_core::model::{ApiEnvelope, ErrorClass, Severity, StreamEvent, StreamKind};
 use cardo_core::module::{
     AuthError, AuthPrincipal, AuthRequest, AuthScheme, McpInspectDecision, ModelRouteDecision,
@@ -106,21 +109,6 @@ pub fn auth_error_response(err: &AuthError) -> Response {
     resp
 }
 
-pub fn match_profile_in_config(cfg: &CardoConfig, norm_path: &str) -> Option<McpProfileConfig> {
-    let mut best: Option<(usize, &McpProfileConfig)> = None;
-    for p in &cfg.ai_pipe.mcp_profiles {
-        let p_norm = normalize_route_path(&p.path);
-        if p_norm == norm_path {
-            return Some(p.clone());
-        }
-        let prefix = format!("{p_norm}/");
-        if norm_path.starts_with(&prefix) && best.is_none_or(|(len, _)| p_norm.len() > len) {
-            best = Some((p_norm.len(), p));
-        }
-    }
-    best.map(|(_, p)| p.clone())
-}
-
 /// Handles a dynamically matched Virtual MCP Data-Plane request (Streamable HTTP + SSE).
 pub async fn handle_mcp_proxy(
     state: Arc<KernelState>,
@@ -151,15 +139,13 @@ pub async fn handle_mcp_proxy(
     let req_headers_map = headers_to_btreemap(req.headers());
 
     // 1. Mandatory authentication via IdentitySlot (unless profile explicitly declares anonymous/none).
-    let skip_auth = profile.auth_scheme.eq_ignore_ascii_case("none")
-        || profile.auth_scheme.eq_ignore_ascii_case("anonymous");
-    if !skip_auth {
+    if !profile.auth_scheme.is_anonymous() {
         let auth_req = AuthRequest {
             method: method.as_str().to_string(),
             path: norm_path.clone(),
             authorization: req_headers_map.get("authorization").cloned(),
             headers: req_headers_map.clone(),
-            required_scheme: Some(profile.auth_scheme.clone()),
+            required_scheme: Some(profile.auth_scheme),
             resource_uri: Some(build_resource_uri(&rt, req.headers(), &norm_path)),
         };
         if let Err(auth_err) = rt.modules.identity().authenticate(&auth_req).await {
@@ -1053,48 +1039,31 @@ fn build_upstream_headers(
     }
 
     // Apply upstream auth mode (never forward client JWT unless explicitly passthrough).
-    match upstream.auth_mode.to_ascii_lowercase().as_str() {
-        "strip" | "none" => {
+    match upstream.auth_mode {
+        UpstreamAuthMode::None => {
             out.remove(header::AUTHORIZATION);
         }
-        "passthrough" => {
+        UpstreamAuthMode::Passthrough => {
             if let Some(auth_val) = incoming.get(header::AUTHORIZATION) {
                 out.insert(header::AUTHORIZATION, auth_val.clone());
             }
         }
-        "bearer_inject" => {
+        UpstreamAuthMode::BearerInject | UpstreamAuthMode::HeaderInject => {
             let secret_ref = upstream
                 .auth_secret_ref
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("missing auth_secret_ref"))?;
             let secret = resolve_secret_value(rt, secret_ref)?;
-            let header_name = upstream
-                .auth_header
-                .as_deref()
-                .map(|n| HeaderName::from_bytes(n.as_bytes()))
-                .transpose()?
-                .unwrap_or(header::AUTHORIZATION);
-            let value = if header_name == header::AUTHORIZATION {
-                HeaderValue::from_str(&format!("Bearer {secret}"))?
-            } else {
-                HeaderValue::from_str(&secret)?
-            };
-            out.insert(header_name, value);
-        }
-        "header_inject" => {
-            let secret_ref = upstream
-                .auth_secret_ref
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("missing auth_secret_ref"))?;
-            let secret = resolve_secret_value(rt, secret_ref)?;
-            let header_name = upstream.auth_header.as_deref().unwrap_or("x-api-key");
-            out.insert(
-                HeaderName::from_bytes(header_name.as_bytes())?,
-                HeaderValue::from_str(&secret)?,
-            );
-        }
-        _ => {
-            out.remove(header::AUTHORIZATION);
+            if let Some((header_name, header_val)) = build_upstream_auth_header(
+                upstream.auth_mode,
+                upstream.auth_header.as_deref(),
+                Some(&secret),
+            ) {
+                out.insert(
+                    HeaderName::from_bytes(header_name.as_bytes())?,
+                    HeaderValue::from_str(&header_val)?,
+                );
+            }
         }
     }
 

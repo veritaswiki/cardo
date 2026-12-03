@@ -4,7 +4,10 @@
 //! truncation, logical model alias routing (effort caps + RPM + daily USD budget),
 //! and sanitized 30-second client setup snippets.
 
-use cardo_core::config::{CardoConfig, McpProfileConfig, ModelAliasConfig, normalize_route_path};
+use cardo_core::config::{
+    CardoConfig, McpProfileConfig, ModelAliasConfig, UpstreamAuthMode, build_upstream_auth_header,
+    normalize_route_path, path_matches_prefix,
+};
 use cardo_core::model::{
     AiConnectSnapshot, AiPipeProfileView, ClientSnippetBundle, ControlPlanSummary, ErrorClass,
     HealthStatus, ModelContractView,
@@ -491,10 +494,7 @@ impl AiPipeSlot for DefaultAiPipe {
             .ai_pipe
             .mcp_profiles
             .iter()
-            .filter(|p| {
-                let pn = normalize_route_path(&p.path);
-                pn == "/" || (norm.starts_with(&pn) && norm.as_bytes().get(pn.len()) == Some(&b'/'))
-            })
+            .filter(|p| path_matches_prefix(&norm, &p.path))
             .max_by_key(|p| normalize_route_path(&p.path).len())
             .cloned()
     }
@@ -515,7 +515,7 @@ impl AiPipeSlot for DefaultAiPipe {
                     "error": {
                         "code": -32003,
                         "message": format!("sandbox_violation: {v}"),
-                        "data": { "err_class": "policy_blocked" }
+                        "data": { "err_class": ErrorClass::PolicyBlocked.as_str() }
                     }
                 }),
                 reason: v.to_string(),
@@ -532,7 +532,7 @@ impl AiPipeSlot for DefaultAiPipe {
                     "error": {
                         "code": -32003,
                         "message": format!("policy_blocked: unknown MCP profile '{profile_id}'"),
-                        "data": { "err_class": "policy_blocked", "profile": profile_id }
+                        "data": { "err_class": ErrorClass::PolicyBlocked.as_str(), "profile": profile_id }
                     }
                 }),
                 reason: format!("unknown MCP profile '{profile_id}'"),
@@ -582,7 +582,7 @@ impl AiPipeSlot for DefaultAiPipe {
                                     "code": -32003,
                                     "message": format!("policy_blocked: {reason}"),
                                     "data": {
-                                        "err_class": "policy_blocked",
+                                        "err_class": ErrorClass::PolicyBlocked.as_str(),
                                         "tool": tool_name,
                                         "profile": profile.id,
                                         "reason": reason,
@@ -742,24 +742,24 @@ impl AiPipeSlot for DefaultAiPipe {
             };
         };
 
-        let auth_header = match upstream.auth_mode.as_str() {
-            "bearer_inject" => {
+        let auth_header = match upstream.auth_mode {
+            UpstreamAuthMode::BearerInject | UpstreamAuthMode::HeaderInject => {
                 let Some(ref sref) = upstream.auth_secret_ref else {
                     return ModelRouteDecision::Deny {
                         err_class: ErrorClass::ConfigInvalid,
                         http_status: 503,
-                        reason: "upstream bearer_inject configured without auth_secret_ref"
-                            .to_string(),
+                        reason: format!(
+                            "upstream {} configured without auth_secret_ref",
+                            upstream.auth_mode
+                        ),
                     };
                 };
                 match self.vault.resolve_secret(sref) {
-                    Ok(secret) => {
-                        let header_name = upstream
-                            .auth_header
-                            .clone()
-                            .unwrap_or_else(|| "Authorization".to_string());
-                        Some((header_name, format!("Bearer {secret}")))
-                    }
+                    Ok(secret) => build_upstream_auth_header(
+                        upstream.auth_mode,
+                        upstream.auth_header.as_deref(),
+                        Some(&secret),
+                    ),
                     Err(_) => {
                         return ModelRouteDecision::Deny {
                             err_class: ErrorClass::Internal,
@@ -769,33 +769,7 @@ impl AiPipeSlot for DefaultAiPipe {
                     }
                 }
             }
-            "header_inject" => {
-                let Some(ref sref) = upstream.auth_secret_ref else {
-                    return ModelRouteDecision::Deny {
-                        err_class: ErrorClass::ConfigInvalid,
-                        http_status: 503,
-                        reason: "upstream header_inject configured without auth_secret_ref"
-                            .to_string(),
-                    };
-                };
-                match self.vault.resolve_secret(sref) {
-                    Ok(secret) => {
-                        let header_name = upstream
-                            .auth_header
-                            .clone()
-                            .unwrap_or_else(|| "X-Api-Key".to_string());
-                        Some((header_name, secret))
-                    }
-                    Err(_) => {
-                        return ModelRouteDecision::Deny {
-                            err_class: ErrorClass::Internal,
-                            http_status: 503,
-                            reason: "upstream credential unavailable".to_string(),
-                        };
-                    }
-                }
-            }
-            _ => None,
+            UpstreamAuthMode::None | UpstreamAuthMode::Passthrough => None,
         };
 
         // Sliding-window RPM check
@@ -890,7 +864,7 @@ impl AiPipeSlot for DefaultAiPipe {
                     id: p.id.clone(),
                     path: p.path.clone(),
                     upstream_id: p.upstream_id.clone(),
-                    auth_scheme: p.auth_scheme.clone(),
+                    auth_scheme: p.auth_scheme.as_str().to_string(),
                     read_only: p.read_only,
                     upstream_tool_count,
                     exposed_tool_count,
@@ -940,7 +914,7 @@ impl AiPipeSlot for DefaultAiPipe {
 mod tests {
     use super::*;
     use crate::vault_ref::DefaultVaultRef;
-    use cardo_core::config::{SecretRef, VaultConfig};
+    use cardo_core::config::{AuthSchemeRequirement, SecretRef, VaultConfig};
     use cardo_core::crypto::{sha256_hex, write_file_0600};
     use cardo_core::module::SlotKind;
 
@@ -982,7 +956,7 @@ mod tests {
             id: "generic-ro".to_string(),
             path: "/mcp/generic/ro".to_string(),
             upstream_id: "nmem-local".to_string(),
-            auth_scheme: "amp_jwt".to_string(),
+            auth_scheme: AuthSchemeRequirement::AmpJwt,
             read_only: true,
             allow_tools: Vec::new(),
             deny_tools: Vec::new(),

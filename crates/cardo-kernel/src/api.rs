@@ -9,7 +9,7 @@
 
 use crate::proxy::{
     auth_error_response, build_resource_uri, handle_mcp_proxy, handle_v1_model_proxy,
-    handle_v1_models, headers_to_btreemap, match_profile_in_config,
+    handle_v1_models, headers_to_btreemap,
 };
 use crate::state::{KernelState, RuntimeState, resolve_secret_value};
 use crate::updater::{build_update_status_view, evaluate_current_idle_gate};
@@ -23,12 +23,13 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
 use cardo_core::CARDO_VERSION;
-use cardo_core::config::normalize_route_path;
+use cardo_core::config::{normalize_route_path, path_matches_prefix};
 use cardo_core::model::{
     AiConnectSnapshot, ApiEnvelope, DiagnosticBundle, ErrorClass, HubSnapshot, LogQuery,
     LogsResponse, ModuleStatusView, NetworkSnapshot, ProbeHeartbeat, ProbeLogBatch, Severity,
     StreamEvent, StreamKind, UpdateStatusView,
 };
+pub use cardo_core::model::{HealthzResponse, ProbeHeartbeatAck, ProbeLogsAck};
 use cardo_core::module::{
     ApplyReceipt, AuthPrincipal, AuthRequest, AuthScheme, ControlMcpCall, PlanReceipt,
     RollbackReceipt,
@@ -37,7 +38,7 @@ use cardo_core::redact::{redact_json_value, redact_text};
 use cardo_core::telemetry::read_self_rss_kib;
 use chrono::Utc;
 use rust_embed::Embed;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -45,32 +46,6 @@ use std::time::Instant;
 #[derive(Embed)]
 #[folder = "$OUT_DIR/web-dist"]
 struct WebAssets;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct HealthzResponse {
-    pub status: String,
-    pub version: String,
-    pub active_streams: usize,
-    pub dropped_events: u64,
-    pub rss_kib: Option<u64>,
-    pub modules_healthy: bool,
-    pub idle_gate_ready: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct ProbeHeartbeatAck {
-    pub accepted: bool,
-    pub node_id: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct ProbeLogsAck {
-    pub ingested: usize,
-    pub node_id: String,
-}
 
 #[derive(Debug, Deserialize)]
 struct PlanRequest {
@@ -81,9 +56,6 @@ struct PlanRequest {
 struct ApplyRequest {
     plan_id: String,
 }
-
-#[derive(Debug, Default, Deserialize)]
-struct RollbackRequest {}
 
 /// Builds the complete Cardo Axum router backed by lock-free `ArcSwap<RuntimeState>`.
 pub fn build_router(state: Arc<KernelState>) -> Router {
@@ -143,9 +115,22 @@ pub fn build_router(state: Arc<KernelState>) -> Router {
         .route("/oauth", any(fail_closed_not_found))
         .route("/oauth/{*rest}", any(fail_closed_not_found))
         // Logical Model Northbound routes
-        .route("/v1/models", get(v1_models_route))
-        .route("/v1/chat/completions", post(v1_chat_completions_route))
-        .route("/v1/responses", post(v1_responses_route))
+        .route(
+            "/v1/models",
+            get(|State(state): State<Arc<KernelState>>, req: Request| handle_v1_models(state, req)),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(|State(state): State<Arc<KernelState>>, req: Request| {
+                handle_v1_model_proxy(state, "chat/completions", req)
+            }),
+        )
+        .route(
+            "/v1/responses",
+            post(|State(state): State<Arc<KernelState>>, req: Request| {
+                handle_v1_model_proxy(state, "responses", req)
+            }),
+        )
         .route("/v1", any(fail_closed_not_found))
         .route("/v1/{*rest}", any(fail_closed_not_found))
         // Dynamic dispatch (control_mcp.path + hot-reloaded Virtual MCP profiles + embedded UI)
@@ -176,13 +161,9 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
 }
 
 fn is_reserved_non_ui_prefix(path: &str) -> bool {
-    let norm = normalize_route_path(path);
-    for prefix in ["/api", "/mcp", "/oauth", "/v1", "/cardo", "/.well-known"] {
-        if norm == prefix || norm.starts_with(&format!("{prefix}/")) {
-            return true;
-        }
-    }
-    false
+    ["/api", "/mcp", "/oauth", "/v1", "/cardo", "/.well-known"]
+        .iter()
+        .any(|prefix| path_matches_prefix(path, prefix))
 }
 
 async fn fail_closed_not_found() -> impl IntoResponse {
@@ -227,7 +208,7 @@ async fn require_admin_auth(
         path: path.to_string(),
         authorization: hdr_map.get("authorization").cloned(),
         headers: hdr_map,
-        required_scheme: Some(rt.config.control_mcp.auth_scheme.clone()),
+        required_scheme: Some(rt.config.control_mcp.auth_scheme),
         resource_uri: Some(build_resource_uri(rt, headers, path)),
     };
     match rt.modules.identity().authenticate(&auth_req).await {
@@ -343,17 +324,6 @@ async fn api_ai_connect_handler(
     Json(ApiEnvelope::ok(snap)).into_response()
 }
 
-fn parse_stream_kind(raw: &str) -> Option<StreamKind> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "systemd_log" => Some(StreamKind::SystemdLog),
-        "file_log" => Some(StreamKind::FileLog),
-        "probe_log" => Some(StreamKind::ProbeLog),
-        "gateway_pulse" => Some(StreamKind::GatewayPulse),
-        "audit_event" => Some(StreamKind::AuditEvent),
-        _ => None,
-    }
-}
-
 fn non_empty_param(params: &HashMap<String, String>, key: &str) -> Option<String> {
     params
         .get(key)
@@ -387,7 +357,7 @@ async fn api_logs_handler(
         source: non_empty_param(&params, "source"),
         node_id: non_empty_param(&params, "node_id"),
         service: non_empty_param(&params, "service"),
-        kind: non_empty_param(&params, "kind").and_then(|s| parse_stream_kind(&s)),
+        kind: non_empty_param(&params, "kind").and_then(|s| s.parse::<StreamKind>().ok()),
         only_errors,
         keyword: non_empty_param(&params, "keyword"),
         since,
@@ -596,7 +566,6 @@ async fn api_control_apply_handler(
 async fn api_control_rollback_handler(
     State(state): State<Arc<KernelState>>,
     headers: HeaderMap,
-    _body: Option<Json<RollbackRequest>>,
 ) -> Response {
     let rt = state.runtime.load();
     if let Err(resp) = require_admin_auth(
@@ -1007,21 +976,6 @@ async fn oauth_delegate_handler(State(state): State<Arc<KernelState>>, req: Requ
     }
 }
 
-async fn v1_models_route(State(state): State<Arc<KernelState>>, req: Request) -> Response {
-    handle_v1_models(state, req).await
-}
-
-async fn v1_chat_completions_route(
-    State(state): State<Arc<KernelState>>,
-    req: Request,
-) -> Response {
-    handle_v1_model_proxy(state, "chat/completions", req).await
-}
-
-async fn v1_responses_route(State(state): State<Arc<KernelState>>, req: Request) -> Response {
-    handle_v1_model_proxy(state, "responses", req).await
-}
-
 // ---------------------------------------------------------------------------
 // Control MCP Handler (`/cardo/mcp` or configured `control_mcp.path`)
 // ---------------------------------------------------------------------------
@@ -1191,7 +1145,7 @@ async fn handle_control_mcp(
                         "code": -32001,
                         "message": format!("config self-check failed; automatically rolled back: {}", redact_text(&err.to_string())),
                         "data": {
-                            "err_class": "config_invalid",
+                            "err_class": ErrorClass::ConfigInvalid.as_str(),
                             "rolled_back_on_error": true
                         }
                     }
@@ -1252,12 +1206,7 @@ async fn dynamic_dispatch_or_ui(State(state): State<Arc<KernelState>>, req: Requ
     }
 
     // 2. Dynamic Virtual MCP Data-Plane profiles (hot-reloaded via ArcSwap!)
-    let matched_profile = rt
-        .modules
-        .ai_pipe()
-        .match_profile(&norm_path)
-        .or_else(|| match_profile_in_config(&rt.config, &norm_path));
-    if let Some(profile) = matched_profile {
+    if let Some(profile) = rt.modules.ai_pipe().match_profile(&norm_path) {
         return handle_mcp_proxy(state, rt, profile, req).await;
     }
 

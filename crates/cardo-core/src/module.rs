@@ -1,7 +1,8 @@
 //! Bagua 8 orthogonal capability slots, Ed25519 manifest signing/verification,
 //! default Deny-All capability sandbox guard, and frozen slot traits.
 
-use crate::config::{CardoConfig, ConfigDiff, McpProfileConfig, SecretRef};
+use crate::config::{AuthSchemeRequirement, CardoConfig, ConfigDiff, McpProfileConfig, SecretRef};
+use crate::crypto::{sign_ed25519_hex, verify_ed25519_hex};
 use crate::model::{
     AiConnectSnapshot, AlertBannerItem, ControlPlanSummary, DiagnosticBundle, ErrorClass,
     HubSnapshot, IngressRouteView, LogEntry, LogQuery, LogsResponse, ModuleStatusView,
@@ -11,8 +12,7 @@ use crate::model::{
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
-use rand::RngCore;
+use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
@@ -66,19 +66,6 @@ impl SlotKind {
             Self::Portal => "portal",
             Self::Ledger => "ledger",
             Self::ControlMcp => "control_mcp",
-        }
-    }
-
-    pub const fn trigram_zh(self) -> &'static str {
-        match self {
-            Self::Identity => "乾",
-            Self::VaultRef => "坤",
-            Self::Ingress => "震",
-            Self::Mesh => "巽",
-            Self::AiPipe => "坎",
-            Self::Portal => "离",
-            Self::Ledger => "艮",
-            Self::ControlMcp => "兑",
         }
     }
 
@@ -160,14 +147,6 @@ pub enum SlotLifecycleState {
     Disabled,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub struct ModuleMetadata {
-    pub manifest: ModuleManifest,
-    pub state: SlotLifecycleState,
-    pub health: SlotHealth,
-}
-
 // ---------------------------------------------------------------------------
 // Sandbox Guard (Default Deny-All Capability Enforcement)
 // ---------------------------------------------------------------------------
@@ -245,46 +224,8 @@ impl SandboxGuard for CapabilityGuard {
 }
 
 // ---------------------------------------------------------------------------
-// Ed25519 Manifest & Artifact Signing / Verification Helpers
+// Module Manifest Canonicalization & Signature Helpers
 // ---------------------------------------------------------------------------
-
-/// Generates a fresh Ed25519 signing key and its lowercase hex-encoded 32-byte public key.
-pub fn generate_ed25519_keypair() -> (SigningKey, String) {
-    let mut seed = [0u8; 32];
-    rand::rngs::OsRng.fill_bytes(&mut seed);
-    let signing_key = SigningKey::from_bytes(&seed);
-    let pubkey_hex = hex::encode(signing_key.verifying_key().to_bytes());
-    (signing_key, pubkey_hex)
-}
-
-/// Validates and decodes a 32-byte lowercase/uppercase hex Ed25519 public key.
-pub fn verify_ed25519_pubkey_hex(pubkey_hex: &str) -> Result<VerifyingKey> {
-    let raw = hex::decode(pubkey_hex.trim())
-        .with_context(|| "invalid hex encoding in Ed25519 public key")?;
-    let bytes: [u8; 32] = raw.try_into().map_err(|_| {
-        anyhow::anyhow!("Ed25519 public key must be exactly 32 bytes (64 hex chars)")
-    })?;
-    VerifyingKey::from_bytes(&bytes).context("invalid Ed25519 public key point")
-}
-
-/// Signs arbitrary bytes with an Ed25519 `SigningKey` and returns the 64-byte hex signature.
-pub fn sign_ed25519_hex(signing_key: &SigningKey, payload: &[u8]) -> String {
-    let sig = signing_key.sign(payload);
-    hex::encode(sig.to_bytes())
-}
-
-/// Verifies a hex-encoded 64-byte Ed25519 signature strictly (`verify_strict`) over `payload`.
-pub fn verify_ed25519_hex(pubkey_hex: &str, payload: &[u8], sig_hex: &str) -> Result<()> {
-    let vk = verify_ed25519_pubkey_hex(pubkey_hex)?;
-    let sig_raw =
-        hex::decode(sig_hex.trim()).with_context(|| "invalid hex encoding in Ed25519 signature")?;
-    let sig_bytes: [u8; 64] = sig_raw.try_into().map_err(|_| {
-        anyhow::anyhow!("Ed25519 signature must be exactly 64 bytes (128 hex chars)")
-    })?;
-    let sig = Signature::from_bytes(&sig_bytes);
-    vk.verify_strict(payload, &sig)
-        .context("Ed25519 signature verification failed")
-}
 
 /// Deterministic canonical signing payload for a `ModuleManifest` (excludes `ed25519_sig`).
 pub fn canonical_manifest_bytes(manifest: &ModuleManifest) -> Vec<u8> {
@@ -370,7 +311,7 @@ pub struct AuthRequest {
     pub authorization: Option<String>,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
-    pub required_scheme: Option<String>,
+    pub required_scheme: Option<AuthSchemeRequirement>,
     pub resource_uri: Option<String>,
 }
 

@@ -6,7 +6,7 @@
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use cardo_core::CARDO_VERSION;
-use cardo_core::config::LedgerConfig;
+use cardo_core::config::{LedgerConfig, resolve_data_path};
 use cardo_core::exec::run_cmd;
 use cardo_core::model::{
     DiagnosticBundle, ErrorClass, LogEntry, LogQuery, LogsResponse, ProbeLogBatch, Severity,
@@ -81,23 +81,10 @@ impl DefaultLedger {
         Ok(())
     }
 
-    fn resolve_tail_path(&self, raw: &Path) -> PathBuf {
-        if raw.is_absolute() {
-            return raw.to_path_buf();
-        }
-        if let Ok(stripped) = raw.strip_prefix("./data") {
-            return self.data_dir.join(stripped);
-        }
-        if let Ok(stripped) = raw.strip_prefix("data") {
-            return self.data_dir.join(stripped);
-        }
-        raw.to_path_buf()
-    }
-
     fn collect_tail_file_entries(&self) -> Vec<LogEntry> {
         let mut out = Vec::new();
         for src in &self.config.tail_files {
-            let path = self.resolve_tail_path(&src.path);
+            let path = resolve_data_path(&self.data_dir, &src.path.to_string_lossy());
             let Ok(lines) = tail_file_lines(&path, TAIL_READ_BYTES, MAX_TAIL_LINES_PER_FILE) else {
                 continue;
             };
@@ -108,7 +95,7 @@ impl DefaultLedger {
                 .unwrap_or_else(Utc::now);
             for line in lines {
                 let redacted = self.vault.redact_text(&line);
-                let severity = infer_line_severity(&redacted);
+                let severity = Severity::infer_from_log_line(&redacted);
                 out.push(LogEntry {
                     id: None,
                     ts,
@@ -172,7 +159,7 @@ impl DefaultLedger {
                     continue;
                 }
                 let redacted = self.vault.redact_text(trimmed);
-                let severity = infer_line_severity(&redacted);
+                let severity = Severity::infer_from_log_line(&redacted);
                 out.push(LogEntry {
                     id: None,
                     ts: now,
@@ -215,21 +202,6 @@ fn tail_file_lines(path: &Path, max_bytes: u64, max_lines: usize) -> Result<Vec<
         lines = lines.split_off(start);
     }
     Ok(lines)
-}
-
-fn infer_line_severity(line: &str) -> Severity {
-    let upper = line.to_ascii_uppercase();
-    if upper.contains("ERROR")
-        || upper.contains("FATAL")
-        || upper.contains("CRITICAL")
-        || upper.contains("PANIC")
-    {
-        Severity::Critical
-    } else if upper.contains("WARN") {
-        Severity::Warn
-    } else {
-        Severity::Ok
-    }
 }
 
 fn entry_is_error(e: &LogEntry) -> bool {
@@ -291,24 +263,12 @@ fn matches_query(entry: &LogEntry, q: &LogQuery) -> bool {
             .req_id
             .as_deref()
             .is_some_and(|s| s.to_ascii_lowercase().contains(&needle));
-        let in_err = serde_json::to_string(&entry.err_class)
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .contains(&needle);
+        let in_err = entry.err_class.as_str().contains(&needle);
         if !in_msg && !in_src && !in_svc && !in_req && !in_err {
             return false;
         }
     }
     true
-}
-
-fn severity_rank(s: Severity) -> u8 {
-    match s {
-        Severity::Ok => 0,
-        Severity::Unknown => 1,
-        Severity::Warn => 2,
-        Severity::Critical => 3,
-    }
 }
 
 #[async_trait]
@@ -506,9 +466,7 @@ impl LedgerSlot for DefaultLedger {
             .map(|h| h.overall)
             .unwrap_or(Severity::Ok);
         for e in &recent_errors {
-            if severity_rank(e.severity) > severity_rank(overall) {
-                overall = e.severity;
-            }
+            overall = Severity::max_severity(overall, e.severity);
         }
 
         Ok(DiagnosticBundle {

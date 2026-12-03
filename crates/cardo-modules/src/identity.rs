@@ -10,7 +10,7 @@
 //!   - OAuth 2.1 + PKCE S256 + RFC 8707 + RFC 9207 `iss` `GET/POST /oauth/authorize`
 //!   - `POST /oauth/token` (`authorization_code` + single-use `refresh_token` rotation)
 //!   - Strict RFC 8707 resource audience isolation & dual 401 isolation
-//!   - Safe `0600` persistence under `data_dir/oauth_state.json`
+//!   - Safe `0600` persistence under `data_dir/oauth-state.json`
 //!
 //! Security invariant: NEVER log passphrases, tokens, authorization codes,
 //! code_verifiers, client_secrets, or raw claims.
@@ -20,29 +20,26 @@ use async_trait::async_trait;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use cardo_core::config::{
-    AmpJwtConfig, IdentityConfig, McpProfileConfig, OAuth21Config, normalize_route_path,
+    AmpJwtConfig, AuthSchemeRequirement, IdentityConfig, McpProfileConfig, OAuth21Config,
+    normalize_route_path, path_matches_prefix, resolve_data_path,
 };
 use cardo_core::crypto::{
-    base64url_decode, base64url_encode, constant_time_str_eq, pkce_s256_challenge, sha256_hex,
-    write_file_0600,
+    base64url_decode, base64url_encode, constant_time_str_eq, hmac_sha256_b64url,
+    pkce_s256_challenge, random_base64url, sha256_hex, write_file_0600,
 };
 use cardo_core::module::{
     AuthError, AuthPrincipal, AuthRequest, AuthScheme, Capability, CapabilityGuard, IdentitySlot,
     ModuleManifest, OAuthHttpResponse, SandboxGuard, SlotHealth, VaultRefSlot,
 };
+use cardo_core::update::{build_http_client, is_loopback_host};
 use chrono::Utc;
-use hmac::{Hmac, Mac};
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
-use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant, SystemTime};
 use url::Url;
-
-type HmacSha256 = Hmac<Sha256>;
 
 const AUTH_CODE_TTL_MS: i64 = 120 * 1000; // 120s one-time auth code
 const CSRF_TTL_MS: i64 = 10 * 60 * 1000; // 10m consent form CSRF window
@@ -378,10 +375,16 @@ impl DefaultIdentity {
         }
 
         let state_file = resolve_oauth_state_path(config.oauth21.as_ref(), &data_dir);
-        let http_client = config
-            .amp_jwt
-            .as_ref()
-            .and_then(|amp| build_jwks_http_client(amp.proxy_url.as_deref()).ok());
+        let http_client = config.amp_jwt.as_ref().and_then(|amp| {
+            build_http_client(
+                &format!("cardo/{}", cardo_core::CARDO_VERSION),
+                amp.proxy_url.as_deref(),
+                Duration::from_secs(15),
+                false,
+                false,
+            )
+            .ok()
+        });
 
         Self {
             manifest,
@@ -593,7 +596,7 @@ impl DefaultIdentity {
                 && !client
                     .allowed_routes
                     .iter()
-                    .any(|allowed| route_matches_prefix(&norm_path, allowed))
+                    .any(|allowed| path_matches_prefix(&norm_path, allowed))
             {
                 return Err(AuthError::Forbidden {
                     reason: format!(
@@ -1314,7 +1317,7 @@ impl DefaultIdentity {
             "h": binding.binding_hash(),
         });
         let encoded = base64url_encode(&serde_json::to_vec(&payload)?);
-        let sig = hmac_sha256_b64url(secret.as_bytes(), encoded.as_bytes())?;
+        let sig = hmac_sha256_b64url(secret.as_bytes(), encoded.as_bytes());
         Ok(format!("{encoded}.{sig}"))
     }
 
@@ -1331,9 +1334,7 @@ impl DefaultIdentity {
         if encoded.is_empty() || sig.is_empty() || sig.contains('.') {
             return false;
         }
-        let Ok(expected_sig) = hmac_sha256_b64url(secret.as_bytes(), encoded.as_bytes()) else {
-            return false;
-        };
+        let expected_sig = hmac_sha256_b64url(secret.as_bytes(), encoded.as_bytes());
         if !constant_time_str_eq(sig, &expected_sig) {
             return false;
         }
@@ -2023,32 +2024,27 @@ impl IdentitySlot for DefaultIdentity {
         &self,
         req: &AuthRequest,
     ) -> std::result::Result<AuthPrincipal, AuthError> {
-        let scheme = req
-            .required_scheme
-            .as_deref()
-            .unwrap_or("any")
-            .trim()
-            .to_ascii_lowercase();
-
-        match scheme.as_str() {
-            "none" | "anonymous" => Ok(AuthPrincipal {
+        match req.required_scheme {
+            Some(AuthSchemeRequirement::None) => Ok(AuthPrincipal {
                 subject: "anonymous".to_string(),
                 scheme: AuthScheme::Anonymous,
                 scopes: Vec::new(),
                 audience: req.resource_uri.clone(),
                 client_id: None,
             }),
-            "admin_bearer" => self.authenticate_admin(req, false),
-            "admin_session" | "admin" => self.authenticate_admin(req, true),
-            "static_bearer" | "bearer" => self.authenticate_static_bearer(req),
-            "amp_jwt" => self.authenticate_amp_jwt(req).await,
-            "oauth21" | "oauth" => self.authenticate_oauth21(req),
-            "oauth21_or_bearer" => match self.authenticate_static_bearer(req) {
-                Ok(p) => Ok(p),
-                Err(AuthError::Forbidden { reason }) => Err(AuthError::Forbidden { reason }),
-                Err(_) => self.authenticate_oauth21(req),
-            },
-            _ => {
+            Some(AuthSchemeRequirement::AdminBearer) => self.authenticate_admin(req, false),
+            Some(AuthSchemeRequirement::AdminSession) => self.authenticate_admin(req, true),
+            Some(AuthSchemeRequirement::StaticBearer) => self.authenticate_static_bearer(req),
+            Some(AuthSchemeRequirement::AmpJwt) => self.authenticate_amp_jwt(req).await,
+            Some(AuthSchemeRequirement::OAuth21) => self.authenticate_oauth21(req),
+            Some(AuthSchemeRequirement::OAuth21OrBearer) => {
+                match self.authenticate_static_bearer(req) {
+                    Ok(p) => Ok(p),
+                    Err(AuthError::Forbidden { reason }) => Err(AuthError::Forbidden { reason }),
+                    Err(_) => self.authenticate_oauth21(req),
+                }
+            }
+            None => {
                 // Auto-detect when required_scheme is omitted:
                 // check admin -> static bearer -> oauth21 -> amp_jwt (never mixing error leaks).
                 if let Ok(p) = self.authenticate_admin(req, true) {
@@ -2166,34 +2162,10 @@ enum AuthorizeValidation {
 }
 
 fn resolve_oauth_state_path(oauth: Option<&OAuth21Config>, data_dir: &Path) -> PathBuf {
-    let Some(cfg) = oauth else {
-        return data_dir.join("oauth_state.json");
-    };
-    let raw = &cfg.state_file;
-    if raw.is_absolute() {
-        return raw.clone();
+    match oauth {
+        Some(cfg) => resolve_data_path(data_dir, &cfg.state_file.to_string_lossy()),
+        None => data_dir.join("oauth-state.json"),
     }
-    let normalized_str = raw.to_string_lossy();
-    if normalized_str == "./data/oauth-state.json" || normalized_str == "data/oauth-state.json" {
-        return data_dir.join("oauth_state.json");
-    }
-    if let Ok(stripped) = raw.strip_prefix("./data") {
-        return data_dir.join(stripped);
-    }
-    if let Ok(stripped) = raw.strip_prefix("data") {
-        return data_dir.join(stripped);
-    }
-    data_dir.join(raw)
-}
-
-fn build_jwks_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent(format!("cardo/{}", cardo_core::CARDO_VERSION));
-    if let Some(proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
-        builder = builder.proxy(reqwest::Proxy::all(proxy).context("invalid amp_jwt proxy_url")?);
-    }
-    builder.build().context("failed building JWKS HTTP client")
 }
 
 fn parse_jwks_json(jwks_json: &str) -> Result<Vec<CachedJwkKey>> {
@@ -2261,16 +2233,6 @@ fn parse_bearer_token(header: &str) -> Option<String> {
     }
 }
 
-fn route_matches_prefix(path: &str, allowed: &str) -> bool {
-    let norm_allowed = normalize_route_path(allowed);
-    if norm_allowed == "/" {
-        return true;
-    }
-    path == norm_allowed
-        || (path.starts_with(&norm_allowed)
-            && path.as_bytes().get(norm_allowed.len()) == Some(&b'/'))
-}
-
 fn resource_matches_audience(
     token_resource: &str,
     expected_resource: &str,
@@ -2285,10 +2247,6 @@ fn resource_matches_audience(
     // A token minted without a narrower RFC 8707 resource defaults to `base_url`.
     // A token explicitly bound to Resource A (`base/mcp/a`) NEVER matches Resource B (`base/mcp/b`).
     tok == base && (exp == base || exp.starts_with(&format!("{base}/")))
-}
-
-fn is_loopback_host(host: &str) -> bool {
-    matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]")
 }
 
 fn is_allowed_redirect_uri(uri: &str) -> bool {
@@ -2348,19 +2306,6 @@ fn is_valid_pkce_verifier(v: &str) -> bool {
     (43..=128).contains(&v.len())
         && v.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
-}
-
-fn random_base64url(len_bytes: usize) -> String {
-    let mut buf = vec![0u8; len_bytes];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
-    base64url_encode(&buf)
-}
-
-fn hmac_sha256_b64url(secret: &[u8], payload: &[u8]) -> Result<String> {
-    let mut mac =
-        HmacSha256::new_from_slice(secret).context("failed initializing CSRF HMAC key")?;
-    mac.update(payload);
-    Ok(base64url_encode(&mac.finalize().into_bytes()))
 }
 
 fn header_value_ci<'a>(headers: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
@@ -2579,7 +2524,7 @@ mod tests {
             id: id.to_string(),
             path: path.to_string(),
             upstream_id: "up".to_string(),
-            auth_scheme: "oauth21".to_string(),
+            auth_scheme: AuthSchemeRequirement::OAuth21,
             read_only: true,
             allow_tools: Vec::new(),
             deny_tools: Vec::new(),
@@ -2821,8 +2766,8 @@ mod tests {
         let dcr_json: serde_json::Value = serde_json::from_str(&dcr_resp.body).unwrap();
         let client_id = dcr_json["client_id"].as_str().unwrap().to_string();
 
-        // State file persisted under data_dir/oauth_state.json with 0600 mode
-        let state_path = dir.path().join("oauth_state.json");
+        // State file persisted under data_dir/oauth-state.json with 0600 mode
+        let state_path = dir.path().join("oauth-state.json");
         assert!(state_path.exists());
         verify_mode_0600(&state_path).unwrap();
 
@@ -2963,7 +2908,7 @@ mod tests {
                 path: "/mcp/nmem/ro".to_string(),
                 authorization: Some(format!("Bearer {access_1}")),
                 headers: BTreeMap::new(),
-                required_scheme: Some("oauth21".to_string()),
+                required_scheme: Some(AuthSchemeRequirement::OAuth21),
                 resource_uri: Some(resource_a.to_string()),
             })
             .await
@@ -2977,7 +2922,7 @@ mod tests {
                 path: "/mcp/ov/ro".to_string(),
                 authorization: Some(format!("Bearer {access_1}")),
                 headers: BTreeMap::new(),
-                required_scheme: Some("oauth21".to_string()),
+                required_scheme: Some(AuthSchemeRequirement::OAuth21),
                 resource_uri: Some(resource_b.to_string()),
             })
             .await
@@ -3035,7 +2980,7 @@ mod tests {
                 path: "/mcp/nmem/ro".to_string(),
                 authorization: Some(format!("Bearer {access_2}")),
                 headers: BTreeMap::new(),
-                required_scheme: Some("oauth21".to_string()),
+                required_scheme: Some(AuthSchemeRequirement::OAuth21),
                 resource_uri: Some(resource_a.to_string()),
             })
             .await;
@@ -3065,7 +3010,7 @@ mod tests {
                 path: "/mcp/nmem/ro".to_string(),
                 authorization: Some(format!("Bearer {amp_jwt}")),
                 headers: BTreeMap::new(),
-                required_scheme: Some("amp_jwt".to_string()),
+                required_scheme: Some(AuthSchemeRequirement::AmpJwt),
                 resource_uri: None,
             })
             .await
@@ -3080,7 +3025,7 @@ mod tests {
                 path: "/mcp/ov/ro".to_string(),
                 authorization: Some(format!("Bearer {amp_jwt}")),
                 headers: BTreeMap::new(),
-                required_scheme: Some("oauth21".to_string()),
+                required_scheme: Some(AuthSchemeRequirement::OAuth21),
                 resource_uri: Some(resource_b.to_string()),
             })
             .await
@@ -3094,7 +3039,7 @@ mod tests {
                 path: "/mcp/nmem/ro".to_string(),
                 authorization: Some("Bearer static-client-bearer-001".to_string()),
                 headers: BTreeMap::new(),
-                required_scheme: Some("static_bearer".to_string()),
+                required_scheme: Some(AuthSchemeRequirement::StaticBearer),
                 resource_uri: None,
             })
             .await
@@ -3107,7 +3052,7 @@ mod tests {
                 path: "/mcp/ov/ro".to_string(),
                 authorization: Some("Bearer static-client-bearer-001".to_string()),
                 headers: BTreeMap::new(),
-                required_scheme: Some("static_bearer".to_string()),
+                required_scheme: Some(AuthSchemeRequirement::StaticBearer),
                 resource_uri: None,
             })
             .await
@@ -3120,7 +3065,7 @@ mod tests {
                 path: "/cardo/mcp".to_string(),
                 authorization: Some("Bearer admin-secret-token-001".to_string()),
                 headers: BTreeMap::new(),
-                required_scheme: Some("admin_bearer".to_string()),
+                required_scheme: Some(AuthSchemeRequirement::AdminBearer),
                 resource_uri: None,
             })
             .await
@@ -3133,7 +3078,7 @@ mod tests {
                 path: "/cardo/mcp".to_string(),
                 authorization: Some("Bearer static-client-bearer-001".to_string()),
                 headers: BTreeMap::new(),
-                required_scheme: Some("admin_bearer".to_string()),
+                required_scheme: Some(AuthSchemeRequirement::AdminBearer),
                 resource_uri: None,
             })
             .await
@@ -3150,7 +3095,7 @@ mod tests {
                     "Cookie".to_string(),
                     "cardo_session=admin-secret-token-001".to_string(),
                 )]),
-                required_scheme: Some("admin_session".to_string()),
+                required_scheme: Some(AuthSchemeRequirement::AdminSession),
                 resource_uri: None,
             })
             .await
@@ -3173,7 +3118,7 @@ mod tests {
                 path: "/mcp/nmem/ro".to_string(),
                 authorization: Some(format!("Bearer {bad_aud_jwt}")),
                 headers: BTreeMap::new(),
-                required_scheme: Some("amp_jwt".to_string()),
+                required_scheme: Some(AuthSchemeRequirement::AmpJwt),
                 resource_uri: None,
             })
             .await
@@ -3197,7 +3142,7 @@ mod tests {
                 path: "/mcp/nmem/ro".to_string(),
                 authorization: Some(format!("Bearer {wrong_sub_jwt}")),
                 headers: BTreeMap::new(),
-                required_scheme: Some("amp_jwt".to_string()),
+                required_scheme: Some(AuthSchemeRequirement::AmpJwt),
                 resource_uri: None,
             })
             .await
@@ -3218,7 +3163,7 @@ mod tests {
                 path: "/mcp/nmem/ro".to_string(),
                 authorization: Some(format!("Bearer {hs256_jwt}")),
                 headers: BTreeMap::new(),
-                required_scheme: Some("amp_jwt".to_string()),
+                required_scheme: Some(AuthSchemeRequirement::AmpJwt),
                 resource_uri: None,
             })
             .await

@@ -4,30 +4,25 @@
 use anyhow::{Context, Result, bail};
 use cardo_core::CARDO_VERSION;
 use cardo_core::config::UpdateConfig;
-use cardo_core::crypto::{constant_time_str_eq, sha256_file, sha256_hex};
-use cardo_core::exec::run_cmd_with_allowlist;
+use cardo_core::crypto::{
+    constant_time_str_eq, generate_ed25519_keypair, sha256_file, sha256_hex, sign_ed25519_hex,
+};
 use cardo_core::model::UpdateStatusView;
-use cardo_core::module::{
-    ModuleManifest, generate_ed25519_keypair, sign_ed25519_hex, verify_ed25519_hex,
-    verify_ed25519_pubkey_hex,
+use cardo_core::module::ModuleManifest;
+pub use cardo_core::update::{
+    ComponentUpdateOptions, MANIFEST_ASSET_NAME, SHA256SUMS_ASSET_NAME, SelfUpdateOutcome,
+    current_platform,
 };
 use cardo_core::update::{
-    IdleGateConfig, IdleGateDecision, IdleGateInput, MAX_BINARY_BYTES, ReleaseInfo,
-    SignedReleaseArtifact, SignedReleaseDelta, SignedReleaseManifest, apply_delta,
-    apply_delta_to_staged_file, backup_path_for, build_update_http_client, create_delta,
-    evaluate_idle_gate, parse_stable_semver, rollback_from_bak, select_latest_stable_release,
-    stage_and_swap_binary,
+    IdleGateConfig, IdleGateDecision, IdleGateInput, MAX_BINARY_BYTES, SignedReleaseArtifact,
+    SignedReleaseDelta, SignedReleaseManifest, apply_delta, backup_path_for, create_delta,
+    evaluate_idle_gate, parse_stable_semver, run_component_self_update,
 };
-use cardo_modules::ModuleRegistry;
+use cardo_modules::sandbox::verify_signed_manifest;
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use url::Url;
-
-pub const MANIFEST_ASSET_NAME: &str = "release-manifest.json";
-pub const SHA256SUMS_ASSET_NAME: &str = "SHA256SUMS";
-const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct PackReleaseParams {
@@ -63,47 +58,7 @@ pub struct SelfUpdateOptions {
     pub idle_for_secs: u64,
     pub config_tx_active: bool,
     pub github_token: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum SelfUpdateOutcome {
-    UpToDate {
-        current_version: String,
-        latest_version: String,
-    },
-    Available {
-        current_version: String,
-        target_version: String,
-        transfer_mode: String,
-        idle_gate_allowed: bool,
-        defer_reasons: Vec<String>,
-    },
-    Deferred {
-        current_version: String,
-        target_version: String,
-        defer_reasons: Vec<String>,
-    },
-    Updated {
-        from_version: String,
-        to_version: String,
-        transfer_mode: String,
-        binary_path: PathBuf,
-        backup_path: PathBuf,
-    },
-    RolledBack {
-        binary_path: PathBuf,
-    },
-}
-
-pub fn current_platform() -> Result<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => Ok("linux-x86_64"),
-        ("linux", "aarch64") => Ok("linux-aarch64"),
-        ("macos", "aarch64") => Ok("darwin-aarch64"),
-        ("macos", "x86_64") => Ok("darwin-x86_64"),
-        (os, arch) => bail!("unsupported platform '{os}-{arch}'"),
-    }
+    pub verify_staged_binary: bool,
 }
 
 pub fn evaluate_current_idle_gate(
@@ -344,7 +299,7 @@ pub fn verify_module_manifest_file(
         serde_yaml::from_str(&raw).context("failed parsing YAML module manifest")?
     };
 
-    ModuleRegistry::verify_manifest(pubkey_hex, &manifest)?;
+    let _guard = verify_signed_manifest(pubkey_hex, &manifest, manifest.slot)?;
 
     if let Some(artifact) = artifact_path {
         let (actual_sha, _) = sha256_file(artifact)?;
@@ -360,294 +315,31 @@ pub fn verify_module_manifest_file(
     Ok(manifest)
 }
 
-fn validate_update_url(url: &str) -> Result<()> {
-    let parsed = Url::parse(url).with_context(|| format!("invalid update URL '{url}'"))?;
-    match parsed.scheme() {
-        "https" => Ok(()),
-        "http" => {
-            let is_loopback = parsed.host_str().is_some_and(|h| {
-                h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
-            });
-            if is_loopback {
-                Ok(())
-            } else {
-                bail!("refusing insecure non-loopback HTTP update URL '{url}'")
-            }
-        }
-        other => bail!("unsupported update URL scheme '{other}'"),
-    }
-}
-
-fn resolve_target_bin(explicit: Option<&Path>) -> Result<PathBuf> {
-    let raw = match explicit {
-        Some(p) => p.to_path_buf(),
-        None => std::env::current_exe().context("failed resolving current executable path")?,
-    };
-    if raw.is_absolute() {
-        Ok(raw)
-    } else {
-        Ok(std::env::current_dir()?.join(raw))
-    }
-}
-
-async fn download_bounded(
-    client: &reqwest::Client,
-    url: &str,
-    max_bytes: usize,
-) -> Result<Vec<u8>> {
-    validate_update_url(url)?;
-    let mut resp = client
-        .get(url)
-        .send()
-        .await
-        .with_context(|| format!("failed downloading {url}"))?
-        .error_for_status()
-        .with_context(|| format!("HTTP error downloading {url}"))?;
-    let mut out = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .context("failed reading response chunk")?
-    {
-        if out.len().saturating_add(chunk.len()) > max_bytes {
-            bail!("downloaded payload from {url} exceeded {max_bytes} bytes limit");
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
-}
-
 /// Runs `cardo self-update` supporting `--check`, `--apply`, and `--rollback`
-/// with `socks5h://` proxy, IdleGate, `qbsdiff` delta, and strict SHA-256 + Ed25519 verification.
+/// by delegating to the unified `cardo_core::update::run_component_self_update`.
 pub async fn run_self_update(opts: &SelfUpdateOptions) -> Result<SelfUpdateOutcome> {
-    let target_bin = resolve_target_bin(opts.bin_path.as_deref())?;
-
-    if opts.rollback {
-        let restored = rollback_from_bak(&target_bin)?;
-        return Ok(SelfUpdateOutcome::RolledBack {
-            binary_path: restored,
-        });
-    }
-
-    let current_ver = parse_stable_semver(&opts.current_version)?;
-    let platform = current_platform()?;
-    let client = build_update_http_client(
-        &format!("{}/{}", opts.component, opts.current_version),
-        opts.config.proxy_url.as_deref(),
-    )?;
-
-    let releases_url = format!(
-        "{}/repos/{}/releases?per_page=30",
-        opts.config.api_base.trim_end_matches('/'),
-        opts.config.repo.trim()
-    );
-    validate_update_url(&releases_url)?;
-
-    let mut req = client
-        .get(&releases_url)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28");
-    if let Some(ref tok) = opts.github_token
-        && !tok.trim().is_empty()
-    {
-        req = req.bearer_auth(tok.trim());
-    }
-    let releases: Vec<ReleaseInfo> = req
-        .send()
-        .await
-        .context("failed querying releases endpoint")?
-        .error_for_status()
-        .context("releases endpoint returned error")?
-        .json()
-        .await
-        .context("failed parsing releases JSON")?;
-
-    let (release, target_ver) =
-        select_latest_stable_release(&releases, opts.target_version.as_deref())?;
-    if target_ver <= current_ver && opts.target_version.is_none() {
-        return Ok(SelfUpdateOutcome::UpToDate {
-            current_version: current_ver.to_string(),
-            latest_version: target_ver.to_string(),
-        });
-    }
-
-    let manifest_asset = release
-        .assets
-        .iter()
-        .find(|a| a.name == MANIFEST_ASSET_NAME)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "release {} missing {}",
-                release.tag_name,
-                MANIFEST_ASSET_NAME
-            )
-        })?;
-    let manifest_bytes = download_bounded(
-        &client,
-        &manifest_asset.browser_download_url,
-        MAX_MANIFEST_BYTES,
-    )
-    .await?;
-    let manifest: SignedReleaseManifest =
-        serde_json::from_slice(&manifest_bytes).context("failed parsing release-manifest.json")?;
-
-    let artifact = manifest
-        .artifacts
-        .iter()
-        .find(|a| a.component == opts.component && a.platform == platform)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "manifest {} has no artifact for {}/{platform}",
-                manifest.version,
-                opts.component
-            )
-        })?;
-
-    let cur_sha = sha256_file(&target_bin).ok().map(|(h, _)| h);
-    let matching_delta = cur_sha.as_deref().and_then(|sha| {
-        manifest.deltas.iter().find(|d| {
-            d.component == opts.component
-                && d.platform == platform
-                && d.from_sha256.eq_ignore_ascii_case(sha)
-        })
-    });
-    let transfer_mode = if matching_delta.is_some() {
-        "delta"
-    } else {
-        "full"
+    let component_opts = ComponentUpdateOptions {
+        component: opts.component.clone(),
+        current_version: opts.current_version.clone(),
+        repo: opts.config.repo.clone(),
+        api_base: opts.config.api_base.clone(),
+        publisher_pubkey_hex: opts.config.publisher_pubkey_hex.clone(),
+        proxy_url: opts.config.proxy_url.clone(),
+        idle_gate: IdleGateConfig {
+            window_start_hhmm: opts.config.idle_window_start.clone(),
+            window_end_hhmm: opts.config.idle_window_end.clone(),
+            min_idle_secs: opts.config.min_idle_secs,
+        },
+        target_version: opts.target_version.clone(),
+        check_only: opts.check_only,
+        rollback: opts.rollback,
+        bin_path: opts.bin_path.clone(),
+        force_idle: opts.force_idle,
+        active_streams: opts.active_streams,
+        idle_for_secs: opts.idle_for_secs,
+        config_tx_active: opts.config_tx_active,
+        github_token: opts.github_token.clone(),
+        verify_staged_binary: opts.verify_staged_binary,
     };
-
-    let (idle_gate_allowed, defer_reasons) = evaluate_current_idle_gate(
-        &opts.config,
-        opts.active_streams,
-        opts.idle_for_secs,
-        opts.config_tx_active,
-    );
-
-    if opts.check_only {
-        return Ok(SelfUpdateOutcome::Available {
-            current_version: current_ver.to_string(),
-            target_version: target_ver.to_string(),
-            transfer_mode: transfer_mode.to_string(),
-            idle_gate_allowed,
-            defer_reasons,
-        });
-    }
-
-    if !opts.force_idle && !idle_gate_allowed {
-        return Ok(SelfUpdateOutcome::Deferred {
-            current_version: current_ver.to_string(),
-            target_version: target_ver.to_string(),
-            defer_reasons,
-        });
-    }
-
-    let pubkey_hex = opts
-        .config
-        .publisher_pubkey_hex
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            anyhow::anyhow!("update.publisher_pubkey_hex is required to verify signed updates")
-        })?;
-    verify_ed25519_pubkey_hex(pubkey_hex)?;
-
-    let stage_dir = tempfile::tempdir().context("failed creating update staging directory")?;
-    let staged_path = stage_dir.path().join(format!("{}.staged", opts.component));
-
-    let mut applied_via = "full";
-    if let Some(delta) = matching_delta
-        && let Some(delta_asset) = release.assets.iter().find(|a| a.name == delta.asset_name)
-    {
-        let old_bytes = std::fs::read(&target_bin)
-            .with_context(|| format!("failed reading current binary {}", target_bin.display()))?;
-        let delta_bytes = download_bounded(
-            &client,
-            &delta_asset.browser_download_url,
-            MAX_BINARY_BYTES as usize,
-        )
-        .await?;
-        let patch_sha = sha256_hex(&delta_bytes);
-        if constant_time_str_eq(&patch_sha, &delta.patch_sha256.to_ascii_lowercase())
-            && apply_delta_to_staged_file(
-                &old_bytes,
-                &delta_bytes,
-                &staged_path,
-                delta.to_size,
-                &delta.to_sha256,
-                pubkey_hex,
-                &delta.to_ed25519_sig,
-                Some(&delta.patch_ed25519_sig),
-            )
-            .is_ok()
-        {
-            applied_via = "delta";
-        }
-    }
-
-    if !staged_path.exists() {
-        let full_asset = release
-            .assets
-            .iter()
-            .find(|a| a.name == artifact.asset_name)
-            .ok_or_else(|| anyhow::anyhow!("release missing asset {}", artifact.asset_name))?;
-        let full_bytes = download_bounded(
-            &client,
-            &full_asset.browser_download_url,
-            MAX_BINARY_BYTES as usize,
-        )
-        .await?;
-        if full_bytes.len() as u64 != artifact.size {
-            bail!(
-                "downloaded binary size mismatch: expected {}, got {}",
-                artifact.size,
-                full_bytes.len()
-            );
-        }
-        let actual_sha = sha256_hex(&full_bytes);
-        if !constant_time_str_eq(&actual_sha, &artifact.sha256.to_ascii_lowercase()) {
-            bail!(
-                "downloaded binary sha256 mismatch: expected {}, got {}",
-                artifact.sha256,
-                actual_sha
-            );
-        }
-        verify_ed25519_hex(pubkey_hex, &full_bytes, &artifact.ed25519_sig)
-            .context("full binary Ed25519 signature verification failed")?;
-
-        std::fs::write(&staged_path, &full_bytes)
-            .with_context(|| format!("failed writing staged binary {}", staged_path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o755))?;
-        }
-        applied_via = if matching_delta.is_some() {
-            "fallback_full"
-        } else {
-            "full"
-        };
-    }
-
-    // Offline self-check: run staged binary `--version` via safe allowlisted runner when executable.
-    if let Some(staged_str) = staged_path.to_str()
-        && let Ok(out) =
-            run_cmd_with_allowlist(staged_str, &["--version"], None, 5, &[staged_str]).await
-        && out.status_code != 0
-    {
-        bail!(
-            "staged binary --version check exited with status {}",
-            out.status_code
-        );
-    }
-
-    let backup_path = stage_and_swap_binary(&staged_path, &target_bin)?;
-    Ok(SelfUpdateOutcome::Updated {
-        from_version: current_ver.to_string(),
-        to_version: target_ver.to_string(),
-        transfer_mode: applied_via.to_string(),
-        binary_path: target_bin,
-        backup_path,
-    })
+    run_component_self_update(&component_opts).await
 }

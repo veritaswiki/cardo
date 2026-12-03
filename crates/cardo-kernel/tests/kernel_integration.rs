@@ -20,24 +20,24 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use cardo_core::CARDO_VERSION;
 use cardo_core::config::{
-    AiUpstreamConfig, CardoConfig, McpProfileConfig, ModelAliasConfig, SecretRef, UpdateConfig,
-    diff_configs,
+    AiUpstreamConfig, AuthSchemeRequirement, CardoConfig, McpProfileConfig, ModelAliasConfig,
+    SecretRef, UpdateConfig, UpstreamAuthMode, diff_configs,
 };
-use cardo_core::crypto::{sha256_hex, sign_probe_payload, verify_mode_0600, write_file_0600};
+use cardo_core::crypto::{
+    generate_ed25519_keypair, sha256_hex, sign_probe_payload, verify_mode_0600, write_file_0600,
+};
 use cardo_core::exec::run_cmd_with_allowlist;
 use cardo_core::model::{
-    AiConnectSnapshot, ApiEnvelope, ControlPlanSummary, EndpointKind, ErrorClass, HubSnapshot,
-    LogsResponse, NetworkSnapshot, ProbeHeartbeat, ProbeLogBatch, ProbeLogRecord, Severity,
-    StreamEvent, StreamKind,
+    AiConnectSnapshot, ApiEnvelope, ControlPlanSummary, EndpointKind, ErrorClass, HealthzResponse,
+    HubSnapshot, LogsResponse, NetworkSnapshot, ProbeHeartbeat, ProbeLogBatch, ProbeLogRecord,
+    Severity, StreamEvent, StreamKind,
 };
 use cardo_core::module::{
     AiPipeSlot, ApplyReceipt, AuthError, AuthPrincipal, AuthRequest, AuthScheme, Capability,
     ControlMcpCall, ControlMcpResult, ControlMcpSlot, IdentitySlot, McpInspectDecision,
     McpResponseRewrite, ModelRouteDecision, ModelRouteRequest, ModuleManifest, OAuthHttpResponse,
-    PlanReceipt, RollbackReceipt, RuntimeContext, SlotHealth, SlotKind, generate_ed25519_keypair,
-    sign_manifest_hex,
+    PlanReceipt, RollbackReceipt, RuntimeContext, SlotHealth, SlotKind, sign_manifest_hex,
 };
-use cardo_kernel::api::HealthzResponse;
 use cardo_kernel::state::ModuleBuilder;
 use cardo_kernel::updater::{
     PackReleaseParams, SelfUpdateOptions, SelfUpdateOutcome, current_platform, pack_signed_release,
@@ -559,7 +559,7 @@ async fn end_to_end_kernel_api_hmac_probe_yang_proxy_sse_and_hot_reload() {
         id: "mock-mcp".to_string(),
         kind: EndpointKind::McpUpstream,
         url: format!("http://{upstream_addr}/mcp"),
-        auth_mode: "strip".to_string(),
+        auth_mode: UpstreamAuthMode::None,
         auth_header: None,
         auth_secret_ref: None,
         disable_keepalive: true,
@@ -569,7 +569,7 @@ async fn end_to_end_kernel_api_hmac_probe_yang_proxy_sse_and_hot_reload() {
         id: "mock-model".to_string(),
         kind: EndpointKind::ModelUpstream,
         url: format!("http://{upstream_addr}/v1"),
-        auth_mode: "strip".to_string(),
+        auth_mode: UpstreamAuthMode::None,
         auth_header: None,
         auth_secret_ref: None,
         disable_keepalive: true,
@@ -592,7 +592,7 @@ async fn end_to_end_kernel_api_hmac_probe_yang_proxy_sse_and_hot_reload() {
         id: "nmem-ro".to_string(),
         path: "/mcp/nmem/ro".to_string(),
         upstream_id: "mock-mcp".to_string(),
-        auth_scheme: "static_bearer".to_string(),
+        auth_scheme: AuthSchemeRequirement::StaticBearer,
         read_only: true,
         allow_tools: vec!["memory_search".to_string()],
         deny_tools: vec!["memory_delete".to_string()],
@@ -946,7 +946,7 @@ async fn end_to_end_kernel_api_hmac_probe_yang_proxy_sse_and_hot_reload() {
         id: "hot-profile".to_string(),
         path: "/mcp/hot/v2".to_string(),
         upstream_id: "mock-mcp".to_string(),
-        auth_scheme: "static_bearer".to_string(),
+        auth_scheme: AuthSchemeRequirement::StaticBearer,
         read_only: true,
         allow_tools: vec!["memory_search".to_string()],
         deny_tools: Vec::new(),
@@ -1144,6 +1144,22 @@ fn pack_release_and_module_manifest_verify_end_to_end() {
     // Tamper 1 byte in artifact -> fails SHA-256 check
     std::fs::write(&artifact_path, b"module-bytes-v2").unwrap();
     assert!(verify_module_manifest_file(&manifest_path, &pk_hex, Some(&artifact_path)).is_err());
+
+    // Legitimately signed manifest requesting unauthorized slot capability MUST be rejected
+    let mut escalated = manifest.clone();
+    escalated.capabilities.push(Capability::ApplyConfig);
+    escalated.ed25519_sig = sign_manifest_hex(&sk, &escalated);
+    let escalated_path = tmp.path().join("escalated.json");
+    std::fs::write(
+        &escalated_path,
+        serde_json::to_vec_pretty(&escalated).unwrap(),
+    )
+    .unwrap();
+    let esc_err = verify_module_manifest_file(&escalated_path, &pk_hex, None).unwrap_err();
+    assert!(
+        esc_err.to_string().contains("least-privilege"),
+        "expected least-privilege rejection, got: {esc_err}"
+    );
 }
 
 #[tokio::test]
@@ -1240,8 +1256,9 @@ async fn self_update_applies_signed_delta_respects_idle_gate_and_rolls_back() {
     let platform = current_platform().unwrap().to_string();
 
     let installed = tmp.path().join("cardo");
-    let v1_bytes = b"CARDO-TEST-BINARY-V1-0000000000000000000000000000";
-    let v2_bytes = b"CARDO-TEST-BINARY-V2-1111111111111111111111111111-NEW";
+    let v1_bytes = b"#!/usr/bin/env sh\necho \"cardo 0.1.0\"\n# payload-v1-00000000000000000000\n";
+    let v2_bytes =
+        b"#!/usr/bin/env sh\necho \"cardo 0.2.0\"\n# payload-v2-11111111111111111111-EXTENDED\n";
     std::fs::write(&installed, v1_bytes).unwrap();
 
     let new_src = tmp.path().join("cardo-v2");
@@ -1352,13 +1369,14 @@ async fn self_update_applies_signed_delta_respects_idle_gate_and_rolls_back() {
         idle_for_secs: 300,
         config_tx_active: false,
         github_token: None,
+        verify_staged_binary: true,
     })
     .await
     .unwrap();
     assert!(matches!(deferred, SelfUpdateOutcome::Deferred { .. }));
     assert_eq!(std::fs::read(&installed).unwrap(), v1_bytes);
 
-    // 2. active_streams == 0 & quiet -> applies signed bsdiff40 delta!
+    // 2. active_streams == 0 & quiet -> applies signed bsdiff40 delta and verifies `--version`!
     let applied = run_self_update(&SelfUpdateOptions {
         component: "cardo".to_string(),
         current_version: "0.1.0".to_string(),
@@ -1372,6 +1390,7 @@ async fn self_update_applies_signed_delta_respects_idle_gate_and_rolls_back() {
         idle_for_secs: 300,
         config_tx_active: false,
         github_token: None,
+        verify_staged_binary: true,
     })
     .await
     .unwrap();
@@ -1402,9 +1421,99 @@ async fn self_update_applies_signed_delta_respects_idle_gate_and_rolls_back() {
         idle_for_secs: 300,
         config_tx_active: false,
         github_token: None,
+        verify_staged_binary: true,
     })
     .await
     .unwrap();
     assert!(matches!(rb, SelfUpdateOutcome::RolledBack { .. }));
+    assert_eq!(std::fs::read(&installed).unwrap(), v1_bytes);
+
+    // 4. Signed corrupt non-executable binary MUST fail ENOEXEC self-check and NOT replace installed!
+    let corrupt_src = tmp.path().join("cardo-corrupt");
+    std::fs::write(&corrupt_src, b"\x7fBAD-NOT-AN-EXECUTABLE-BINARY").unwrap();
+    let corrupt_dist = tmp.path().join("dist-corrupt");
+    let corrupt_packed = pack_signed_release(&PackReleaseParams {
+        component: "cardo".to_string(),
+        platform: platform.clone(),
+        version: "0.3.0".to_string(),
+        from_version: None,
+        old_bin: None,
+        new_bin: corrupt_src,
+        out_dir: corrupt_dist.clone(),
+        signing_key_file: None,
+    })
+    .unwrap();
+
+    let corrupt_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let corrupt_addr = corrupt_listener.local_addr().unwrap();
+    let corrupt_base = format!("http://{corrupt_addr}");
+    let corrupt_manifest = std::fs::read(corrupt_dist.join("release-manifest.json")).unwrap();
+    let corrupt_full = std::fs::read(corrupt_dist.join(&full_name)).unwrap();
+    let corrupt_releases = serde_json::json!([{
+        "tag_name": "v0.3.0",
+        "draft": false,
+        "prerelease": false,
+        "assets": [
+            { "name": "release-manifest.json", "browser_download_url": format!("{corrupt_base}/assets/release-manifest.json") },
+            { "name": full_name, "browser_download_url": format!("{corrupt_base}/assets/full") }
+        ]
+    }]);
+    let corrupt_app = Router::new()
+        .route(
+            "/repos/example-org/cardo/releases",
+            axum::routing::get(move || {
+                let r = corrupt_releases.clone();
+                async move { Json(r) }
+            }),
+        )
+        .route(
+            "/assets/release-manifest.json",
+            axum::routing::get(move || {
+                let m = corrupt_manifest.clone();
+                async move { m }
+            }),
+        )
+        .route(
+            "/assets/full",
+            axum::routing::get(move || {
+                let f = corrupt_full.clone();
+                async move { f }
+            }),
+        );
+    tokio::spawn(async move {
+        let _ = axum::serve(corrupt_listener, corrupt_app).await;
+    });
+
+    let corrupt_err = run_self_update(&SelfUpdateOptions {
+        component: "cardo".to_string(),
+        current_version: "0.1.0".to_string(),
+        config: UpdateConfig {
+            enabled: true,
+            repo: "example-org/cardo".to_string(),
+            api_base: corrupt_base,
+            publisher_pubkey_hex: Some(corrupt_packed.pubkey_hex),
+            proxy_url: None,
+            idle_window_start: "00:00".to_string(),
+            idle_window_end: "00:00".to_string(),
+            min_idle_secs: 60,
+            github_token_ref: None,
+        },
+        target_version: None,
+        check_only: false,
+        rollback: false,
+        bin_path: Some(installed.clone()),
+        force_idle: true,
+        active_streams: 0,
+        idle_for_secs: 300,
+        config_tx_active: false,
+        github_token: None,
+        verify_staged_binary: true,
+    })
+    .await
+    .unwrap_err();
+    assert!(
+        corrupt_err.to_string().contains("--version"),
+        "expected staged --version execution error, got: {corrupt_err}"
+    );
     assert_eq!(std::fs::read(&installed).unwrap(), v1_bytes);
 }

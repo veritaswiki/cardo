@@ -14,22 +14,13 @@ use cardo_core::module::{
     Capability, CapabilityGuard, ModuleManifest, PortalSlot, SandboxGuard, SlotHealth,
 };
 use chrono::Utc;
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::RwLock;
-
-#[derive(Debug, Clone)]
-struct ServiceHealthSample {
-    health: HealthStatus,
-    latency_ms: Option<u64>,
-    issue_badge: Option<String>,
-}
+use std::collections::BTreeSet;
 
 /// Builtin 离 (`PortalSlot`) implementation.
 pub struct DefaultPortal {
     manifest: ModuleManifest,
     guard: CapabilityGuard,
     config: PortalConfig,
-    health_cache: RwLock<BTreeMap<String, ServiceHealthSample>>,
 }
 
 impl DefaultPortal {
@@ -39,27 +30,6 @@ impl DefaultPortal {
             manifest,
             guard,
             config,
-            health_cache: RwLock::new(BTreeMap::new()),
-        }
-    }
-
-    /// Updates the cached health observation for a portal service ID.
-    pub fn update_service_health(
-        &self,
-        service_id: &str,
-        health: HealthStatus,
-        latency_ms: Option<u64>,
-        issue_badge: Option<String>,
-    ) {
-        if let Ok(mut cache) = self.health_cache.write() {
-            cache.insert(
-                service_id.to_string(),
-                ServiceHealthSample {
-                    health,
-                    latency_ms,
-                    issue_badge,
-                },
-            );
         }
     }
 }
@@ -115,23 +85,6 @@ pub fn select_optimal_access(
     (String::new(), None, PortalAccessBadge::Offline)
 }
 
-fn severity_rank(s: Severity) -> u8 {
-    match s {
-        Severity::Ok => 0,
-        Severity::Unknown => 1,
-        Severity::Warn => 2,
-        Severity::Critical => 3,
-    }
-}
-
-fn max_severity(a: Severity, b: Severity) -> Severity {
-    if severity_rank(b) > severity_rank(a) {
-        b
-    } else {
-        a
-    }
-}
-
 #[async_trait]
 impl PortalSlot for DefaultPortal {
     fn manifest(&self) -> &ModuleManifest {
@@ -148,7 +101,6 @@ impl PortalSlot for DefaultPortal {
     }
 
     fn resolve_groups(&self, tailnet_available: bool) -> Vec<PortalGroupView> {
-        let cache = self.health_cache.read().ok();
         self.config
             .groups
             .iter()
@@ -159,7 +111,6 @@ impl PortalSlot for DefaultPortal {
                     .map(|svc| {
                         let (url, fallback_url, access_badge) =
                             select_optimal_access(svc, tailnet_available);
-                        let sample = cache.as_ref().and_then(|c| c.get(&svc.id));
                         let (health, latency_ms, issue_badge) =
                             if access_badge == PortalAccessBadge::Offline {
                                 (
@@ -167,8 +118,6 @@ impl PortalSlot for DefaultPortal {
                                     None,
                                     Some("no endpoint URL configured".to_string()),
                                 )
-                            } else if let Some(s) = sample {
-                                (s.health, s.latency_ms, s.issue_badge.clone())
                             } else {
                                 (HealthStatus::Healthy, None, None)
                             };
@@ -263,13 +212,17 @@ impl PortalSlot for DefaultPortal {
         // Compute overall severity from alerts and portal service health.
         let mut overall = Severity::Ok;
         for alert in &alerts {
-            overall = max_severity(overall, alert.severity);
+            overall = Severity::max_severity(overall, alert.severity);
         }
         for group in &groups {
             for svc in &group.services {
                 match svc.health {
-                    HealthStatus::Unhealthy => overall = max_severity(overall, Severity::Critical),
-                    HealthStatus::Degraded => overall = max_severity(overall, Severity::Warn),
+                    HealthStatus::Unhealthy => {
+                        overall = Severity::max_severity(overall, Severity::Critical);
+                    }
+                    HealthStatus::Degraded => {
+                        overall = Severity::max_severity(overall, Severity::Warn);
+                    }
                     HealthStatus::Healthy | HealthStatus::Unknown => {}
                 }
             }
@@ -277,8 +230,9 @@ impl PortalSlot for DefaultPortal {
 
         // Sort alerts highest-severity first, then newest first.
         alerts.sort_by(|a, b| {
-            severity_rank(b.severity)
-                .cmp(&severity_rank(a.severity))
+            b.severity
+                .rank()
+                .cmp(&a.severity.rank())
                 .then_with(|| b.ts.cmp(&a.ts))
         });
 
@@ -302,6 +256,7 @@ mod tests {
     use cardo_core::config::PortalGroupConfig;
     use cardo_core::crypto::sha256_hex;
     use cardo_core::module::{SlotKind, SlotLifecycleState};
+    use std::collections::BTreeMap;
 
     fn test_manifest() -> ModuleManifest {
         ModuleManifest {

@@ -368,10 +368,7 @@ impl DefaultControlMcp {
             if let Some(ms) = p.total_ms {
                 max_total_ms = max_total_ms.max(ms);
             }
-            let key = serde_json::to_value(p.err_class)
-                .ok()
-                .and_then(|v| v.as_str().map(String::from))
-                .unwrap_or_else(|| "unknown".to_string());
+            let key = p.err_class.as_str().to_string();
             *by_err_class.entry(key).or_insert(0) += 1;
             if p.err_class != ErrorClass::None || p.status.is_some_and(|s| s >= 400) {
                 let mut ev = p.clone();

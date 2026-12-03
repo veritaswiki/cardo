@@ -189,10 +189,11 @@ fn builtin_manifest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cardo_core::crypto::generate_ed25519_keypair;
     use cardo_core::model::{ErrorClass, LogQuery, Severity, StreamEvent, StreamKind};
     use cardo_core::module::{
         AuthPrincipal, AuthScheme, ControlMcpCall, McpInspectDecision, RuntimeContext,
-        generate_ed25519_keypair, sign_manifest_hex,
+        sign_manifest_hex,
     };
     use chrono::Utc;
     use std::collections::BTreeMap;

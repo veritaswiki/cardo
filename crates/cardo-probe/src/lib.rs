@@ -7,37 +7,29 @@
 
 use anyhow::{Context, Result, bail};
 use cardo_core::CARDO_VERSION;
-use cardo_core::crypto::{constant_time_str_eq, sha256_file, sha256_hex, sign_probe_payload};
-use cardo_core::exec::{run_cmd, run_cmd_with_allowlist};
+use cardo_core::config::SecretRef;
+use cardo_core::crypto::sign_probe_payload;
+use cardo_core::exec::run_cmd;
 use cardo_core::model::{
     DiskUsageView, ProbeHeartbeat, ProbeLogBatch, ProbeLogRecord, ServiceUnitStatus, Severity,
 };
-use cardo_core::module::{verify_ed25519_hex, verify_ed25519_pubkey_hex};
 use cardo_core::redact::redact_text;
 use cardo_core::telemetry::{
     CpuSample, compute_cpu_pcts, is_valid_unit_name, parse_df_all_mounts,
     parse_systemctl_list_units, read_cpu_cores, read_hostname, read_loadavg, read_meminfo,
     read_proc_stat_cpu, read_self_rss_kib, read_uptime_secs,
 };
-use cardo_core::update::{
-    IdleGateConfig, IdleGateDecision, IdleGateInput, MAX_BINARY_BYTES, ReleaseInfo,
-    SignedReleaseManifest, apply_delta_to_staged_file, build_update_http_client,
-    evaluate_idle_gate, parse_stable_semver, rollback_from_bak, select_latest_stable_release,
-    stage_and_swap_binary,
-};
+use cardo_core::update::build_http_client;
 use chrono::Utc;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use url::Url;
 
 const MAX_TAIL_BYTES_PER_TICK: usize = 64 * 1024;
 const MAX_LINES_PER_FILE_PER_TICK: usize = 200;
-const MANIFEST_ASSET_NAME: &str = "release-manifest.json";
-const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Exponential Backoff (No Reconnect Storm)
@@ -89,50 +81,24 @@ pub fn resolve_hmac_secret(
     secret_env_name: Option<&str>,
 ) -> Result<String> {
     if let Some(path) = secret_file {
-        let raw = std::fs::read_to_string(path)
-            .with_context(|| format!("failed reading HMAC secret file {}", path.display()))?;
-        let trimmed = raw.trim().to_string();
-        if trimmed.is_empty() {
-            bail!("HMAC secret file {} is empty", path.display());
-        }
-        return Ok(trimmed);
+        return SecretRef::new(format!("file:{}", path.display())).resolve(true);
     }
 
     let env_name = secret_env_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("CARDO_PROBE_HMAC_SECRET");
-    let val = std::env::var(env_name).with_context(|| {
-        format!("missing HMAC secret in env var '{env_name}' (or pass --hmac-secret-file)")
-    })?;
-    let trimmed = val.trim().to_string();
-    if trimmed.is_empty() {
-        bail!("HMAC secret env var '{env_name}' is empty");
-    }
-    Ok(trimmed)
+    SecretRef::new(format!("env:{env_name}")).resolve(true)
 }
 
 pub fn build_probe_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
-        .user_agent(format!("cardo-probe/{CARDO_VERSION}"))
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(15))
-        .pool_max_idle_per_host(1);
-
-    if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
-        let parsed =
-            Url::parse(raw_proxy).with_context(|| format!("invalid proxy URL '{raw_proxy}'"))?;
-        if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
-            bail!("unsupported proxy scheme '{}'", parsed.scheme());
-        }
-        let proxy = reqwest::Proxy::all(raw_proxy)
-            .with_context(|| format!("failed configuring proxy '{raw_proxy}'"))?;
-        builder = builder.proxy(proxy);
-    } else {
-        builder = builder.no_proxy();
-    }
-
-    builder.build().context("failed building probe HTTP client")
+    build_http_client(
+        &format!("cardo-probe/{CARDO_VERSION}"),
+        proxy_url,
+        Duration::from_secs(15),
+        true,
+        false,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -199,7 +165,7 @@ impl IncrementalLogTailer {
             if let Ok(lines) = self.read_new_lines(&spec.path) {
                 for line in lines {
                     let clean = redact_text(&line);
-                    let severity = infer_log_severity(&clean);
+                    let severity = Severity::infer_from_log_line(&clean);
                     records.push(ProbeLogRecord {
                         ts: Utc::now(),
                         service: spec.service.clone(),
@@ -290,27 +256,12 @@ impl IncrementalLogTailer {
                 records.push(ProbeLogRecord {
                     ts: Utc::now(),
                     service: unit.clone(),
-                    severity: infer_log_severity(&clean),
+                    severity: Severity::infer_from_log_line(&clean),
                     message: clean,
                 });
             }
         }
         records
-    }
-}
-
-pub fn infer_log_severity(line: &str) -> Severity {
-    let upper = line.to_ascii_uppercase();
-    if upper.contains("FATAL") || upper.contains("PANIC") || upper.contains("CRIT") {
-        Severity::Critical
-    } else if upper.contains("ERROR")
-        || upper.contains("WARN")
-        || upper.contains("FAIL")
-        || upper.contains("DENIED")
-    {
-        Severity::Warn
-    } else {
-        Severity::Ok
     }
 }
 
@@ -552,318 +503,10 @@ pub async fn push_probe_cycle(
     Ok((true, count))
 }
 
-// ---------------------------------------------------------------------------
-// Probe Idle-Aware Signed Self-Updater (socks5h:// + Ed25519 + .bak rollback)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
-pub struct ProbeSelfUpdateOptions {
-    pub repo: String,
-    pub api_base: String,
-    pub proxy_url: Option<String>,
-    pub pubkey_hex: Option<String>,
-    pub target_version: Option<String>,
-    pub check_only: bool,
-    pub rollback: bool,
-    pub bin_path: Option<PathBuf>,
-    pub window_start: String,
-    pub window_end: String,
-    pub min_idle_secs: u64,
-    pub force_idle: bool,
-    pub github_token: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum ProbeUpdateOutcome {
-    UpToDate {
-        current_version: String,
-        latest_version: String,
-    },
-    Available {
-        current_version: String,
-        target_version: String,
-        transfer_mode: String,
-        idle_gate_allowed: bool,
-        defer_reasons: Vec<String>,
-    },
-    Deferred {
-        current_version: String,
-        target_version: String,
-        defer_reasons: Vec<String>,
-    },
-    Updated {
-        from_version: String,
-        to_version: String,
-        transfer_mode: String,
-        binary_path: PathBuf,
-        backup_path: PathBuf,
-    },
-    RolledBack {
-        binary_path: PathBuf,
-    },
-}
-
-fn current_platform() -> Result<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("linux", "x86_64") => Ok("linux-x86_64"),
-        ("linux", "aarch64") => Ok("linux-aarch64"),
-        ("macos", "aarch64") => Ok("darwin-aarch64"),
-        ("macos", "x86_64") => Ok("darwin-x86_64"),
-        (os, arch) => bail!("unsupported platform '{os}-{arch}'"),
-    }
-}
-
-fn validate_update_url(url: &str) -> Result<()> {
-    let parsed = Url::parse(url).with_context(|| format!("invalid update URL '{url}'"))?;
-    match parsed.scheme() {
-        "https" => Ok(()),
-        "http" => {
-            let is_loopback = parsed.host_str().is_some_and(|h| {
-                h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]"
-            });
-            if is_loopback {
-                Ok(())
-            } else {
-                bail!("refusing insecure non-loopback HTTP update URL '{url}'")
-            }
-        }
-        other => bail!("unsupported update URL scheme '{other}'"),
-    }
-}
-
-async fn download_bounded(
-    client: &reqwest::Client,
-    url: &str,
-    max_bytes: usize,
-) -> Result<Vec<u8>> {
-    validate_update_url(url)?;
-    let mut resp = client
-        .get(url)
-        .send()
-        .await
-        .with_context(|| format!("failed downloading {url}"))?
-        .error_for_status()
-        .with_context(|| format!("HTTP error downloading {url}"))?;
-    let mut out = Vec::new();
-    while let Some(chunk) = resp.chunk().await? {
-        if out.len().saturating_add(chunk.len()) > max_bytes {
-            bail!("downloaded payload from {url} exceeded limit");
-        }
-        out.extend_from_slice(&chunk);
-    }
-    Ok(out)
-}
-
-pub async fn run_probe_self_update(opts: &ProbeSelfUpdateOptions) -> Result<ProbeUpdateOutcome> {
-    let target_bin = match opts.bin_path.as_ref() {
-        Some(p) if p.is_absolute() => p.clone(),
-        Some(p) => std::env::current_dir()?.join(p),
-        None => std::env::current_exe().context("failed resolving current executable")?,
-    };
-
-    if opts.rollback {
-        let restored = rollback_from_bak(&target_bin)?;
-        return Ok(ProbeUpdateOutcome::RolledBack {
-            binary_path: restored,
-        });
-    }
-
-    let current_ver = parse_stable_semver(CARDO_VERSION)?;
-    let platform = current_platform()?;
-    let client = build_update_http_client(
-        &format!("cardo-probe/{CARDO_VERSION}"),
-        opts.proxy_url.as_deref(),
-    )?;
-
-    let releases_url = format!(
-        "{}/repos/{}/releases?per_page=30",
-        opts.api_base.trim_end_matches('/'),
-        opts.repo.trim()
-    );
-    validate_update_url(&releases_url)?;
-
-    let mut req = client
-        .get(&releases_url)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28");
-    if let Some(ref tok) = opts.github_token
-        && !tok.trim().is_empty()
-    {
-        req = req.bearer_auth(tok.trim());
-    }
-    let releases: Vec<ReleaseInfo> = req.send().await?.error_for_status()?.json().await?;
-    let (release, target_ver) =
-        select_latest_stable_release(&releases, opts.target_version.as_deref())?;
-    if target_ver <= current_ver && opts.target_version.is_none() {
-        return Ok(ProbeUpdateOutcome::UpToDate {
-            current_version: current_ver.to_string(),
-            latest_version: target_ver.to_string(),
-        });
-    }
-
-    let manifest_asset = release
-        .assets
-        .iter()
-        .find(|a| a.name == MANIFEST_ASSET_NAME)
-        .ok_or_else(|| anyhow::anyhow!("release missing {MANIFEST_ASSET_NAME}"))?;
-    let manifest_bytes = download_bounded(
-        &client,
-        &manifest_asset.browser_download_url,
-        MAX_MANIFEST_BYTES,
-    )
-    .await?;
-    let manifest: SignedReleaseManifest = serde_json::from_slice(&manifest_bytes)?;
-
-    let artifact = manifest
-        .artifacts
-        .iter()
-        .find(|a| a.component == "cardo-probe" && a.platform == platform)
-        .ok_or_else(|| anyhow::anyhow!("manifest missing cardo-probe/{platform} artifact"))?;
-
-    let cur_sha = sha256_file(&target_bin).ok().map(|(h, _)| h);
-    let matching_delta = cur_sha.as_deref().and_then(|sha| {
-        manifest.deltas.iter().find(|d| {
-            d.component == "cardo-probe"
-                && d.platform == platform
-                && d.from_sha256.eq_ignore_ascii_case(sha)
-        })
-    });
-    let transfer_mode = if matching_delta.is_some() {
-        "delta"
-    } else {
-        "full"
-    };
-
-    let gate = evaluate_idle_gate(
-        &IdleGateConfig {
-            window_start_hhmm: opts.window_start.clone(),
-            window_end_hhmm: opts.window_end.clone(),
-            min_idle_secs: opts.min_idle_secs,
-        },
-        &IdleGateInput {
-            active_streams: 0,
-            idle_for_secs: opts.min_idle_secs,
-            config_tx_active: false,
-            now_hhmm: Utc::now().format("%H:%M").to_string(),
-        },
-    )?;
-    let (idle_gate_allowed, defer_reasons) = match gate {
-        IdleGateDecision::Allowed => (true, Vec::new()),
-        IdleGateDecision::Deferred { reasons } => (false, reasons),
-    };
-
-    if opts.check_only {
-        return Ok(ProbeUpdateOutcome::Available {
-            current_version: current_ver.to_string(),
-            target_version: target_ver.to_string(),
-            transfer_mode: transfer_mode.to_string(),
-            idle_gate_allowed,
-            defer_reasons,
-        });
-    }
-
-    if !opts.force_idle && !idle_gate_allowed {
-        return Ok(ProbeUpdateOutcome::Deferred {
-            current_version: current_ver.to_string(),
-            target_version: target_ver.to_string(),
-            defer_reasons,
-        });
-    }
-
-    let pubkey_hex = opts
-        .pubkey_hex
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("--pubkey-hex is required for signed self-update"))?;
-    verify_ed25519_pubkey_hex(pubkey_hex)?;
-
-    let stage_dir = tempfile::tempdir()?;
-    let staged_path = stage_dir.path().join("cardo-probe.staged");
-    let mut applied_via = "full";
-
-    if let Some(delta) = matching_delta
-        && let Some(delta_asset) = release.assets.iter().find(|a| a.name == delta.asset_name)
-    {
-        let old_bytes = std::fs::read(&target_bin)?;
-        let delta_bytes = download_bounded(
-            &client,
-            &delta_asset.browser_download_url,
-            MAX_BINARY_BYTES as usize,
-        )
-        .await?;
-        let patch_sha = sha256_hex(&delta_bytes);
-        if constant_time_str_eq(&patch_sha, &delta.patch_sha256.to_ascii_lowercase())
-            && apply_delta_to_staged_file(
-                &old_bytes,
-                &delta_bytes,
-                &staged_path,
-                delta.to_size,
-                &delta.to_sha256,
-                pubkey_hex,
-                &delta.to_ed25519_sig,
-                Some(&delta.patch_ed25519_sig),
-            )
-            .is_ok()
-        {
-            applied_via = "delta";
-        }
-    }
-
-    if !staged_path.exists() {
-        let full_asset = release
-            .assets
-            .iter()
-            .find(|a| a.name == artifact.asset_name)
-            .ok_or_else(|| anyhow::anyhow!("release missing {}", artifact.asset_name))?;
-        let full_bytes = download_bounded(
-            &client,
-            &full_asset.browser_download_url,
-            MAX_BINARY_BYTES as usize,
-        )
-        .await?;
-        let actual_sha = sha256_hex(&full_bytes);
-        if full_bytes.len() as u64 != artifact.size
-            || !constant_time_str_eq(&actual_sha, &artifact.sha256.to_ascii_lowercase())
-        {
-            bail!("downloaded cardo-probe artifact failed size/SHA-256 verification");
-        }
-        verify_ed25519_hex(pubkey_hex, &full_bytes, &artifact.ed25519_sig)?;
-        std::fs::write(&staged_path, &full_bytes)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&staged_path, std::fs::Permissions::from_mode(0o755))?;
-        }
-        applied_via = if matching_delta.is_some() {
-            "fallback_full"
-        } else {
-            "full"
-        };
-    }
-
-    if let Some(staged_str) = staged_path.to_str()
-        && let Ok(out) =
-            run_cmd_with_allowlist(staged_str, &["--version"], None, 5, &[staged_str]).await
-        && out.status_code != 0
-    {
-        bail!("staged cardo-probe --version failed");
-    }
-
-    let backup_path = stage_and_swap_binary(&staged_path, &target_bin)?;
-    Ok(ProbeUpdateOutcome::Updated {
-        from_version: current_ver.to_string(),
-        to_version: target_ver.to_string(),
-        transfer_mode: applied_via.to_string(),
-        binary_path: target_bin,
-        backup_path,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cardo_core::crypto::write_file_0600;
 
     #[test]
     fn exponential_backoff_caps_and_resets_cleanly() {
@@ -878,13 +521,33 @@ mod tests {
     }
 
     #[test]
+    fn resolve_hmac_secret_enforces_0600_and_hides_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key_path = tmp.path().join("probe-secret.key");
+        write_file_0600(&key_path, b"probe-hmac-secret-val\n").unwrap();
+        assert_eq!(
+            resolve_hmac_secret(Some(&key_path), None).unwrap(),
+            "probe-hmac-secret-val"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let err = resolve_hmac_secret(Some(&key_path), None).unwrap_err();
+            assert!(err.to_string().contains("0600"));
+            assert!(!err.to_string().contains("probe-secret.key"));
+        }
+    }
+
+    #[test]
     fn incremental_tailer_redacts_secrets_and_handles_rotation() {
         let tmp = tempfile::tempdir().unwrap();
         let log_path = tmp.path().join("sing-box.log");
         let leaked = ["sk", "-", "supersecretprobe1234567890"].concat();
         std::fs::write(
             &log_path,
-            format!("INFO started\nERROR auth failed key={leaked}\n"),
+            format!("INFO started\nWARN slow relay\nERROR auth failed key={leaked}\n"),
         )
         .unwrap();
 
@@ -892,11 +555,13 @@ mod tests {
         let mut tailer = IncrementalLogTailer::new();
 
         let batch1 = tailer.poll_files(&specs);
-        assert_eq!(batch1.len(), 2);
+        assert_eq!(batch1.len(), 3);
         assert_eq!(batch1[0].service, "sing-box");
+        assert_eq!(batch1[0].severity, Severity::Ok);
         assert_eq!(batch1[1].severity, Severity::Warn);
-        assert!(!batch1[1].message.contains(&leaked));
-        assert!(batch1[1].message.contains("[REDACTED_TOKEN]"));
+        assert_eq!(batch1[2].severity, Severity::Critical);
+        assert!(!batch1[2].message.contains(&leaked));
+        assert!(batch1[2].message.contains("[REDACTED_TOKEN]"));
 
         // No new bytes -> empty batch
         assert!(tailer.poll_files(&specs).is_empty());

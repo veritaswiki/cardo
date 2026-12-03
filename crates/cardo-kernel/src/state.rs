@@ -6,19 +6,19 @@ use crate::store::{KernelStore, MetricPoint};
 use crate::updater::build_update_status_view;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
-use cardo_core::config::{CardoConfig, SecretFileExtractor, SecretRef, SecretRefKind};
-use cardo_core::crypto::{ReplayGuard, ensure_dir_0700, verify_mode_0600, write_file_0600};
+use cardo_core::config::{CardoConfig, SecretRef};
+use cardo_core::crypto::{ReplayGuard, ensure_dir_0700, write_file_0600};
 use cardo_core::model::{
-    AlertBannerItem, DiagnosticBundle, ErrorClass, HealthStatus, HubSnapshot, IngressRouteView,
-    LogEntry, LogQuery, LogsResponse, NetworkSnapshot, NodeSource, NodeStatus, ProbeHeartbeat,
-    Severity, StreamEvent, StreamKind, UpdateStatusView,
+    AlertBannerItem, DiagnosticBundle, ErrorClass, HubSnapshot, LogEntry, LogQuery, LogsResponse,
+    NetworkSnapshot, NodeSource, NodeStatus, ProbeHeartbeat, Severity, StreamEvent, StreamKind,
+    UpdateStatusView,
 };
 use cardo_core::module::{RuntimeContext, SlotHealth};
 use cardo_core::redact::{redact_json_value, redact_text};
 use cardo_modules::{CardoModules, build_default_modules};
 use chrono::{DateTime, Utc};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -285,14 +285,7 @@ impl KernelState {
 
         let ingress_routes = match rt.modules.ingress().reconcile_status().await {
             Ok(routes) if !routes.is_empty() => routes,
-            _ => {
-                let listed = rt.modules.ingress().list_routes();
-                if !listed.is_empty() {
-                    listed
-                } else {
-                    synthesize_ingress_routes(&rt.config)
-                }
-            }
+            _ => rt.modules.ingress().list_routes(),
         };
 
         let mut net_snap = match rt
@@ -369,7 +362,15 @@ impl KernelState {
             }
         };
 
-        hub_snap.overall = rollup_severity(&hub_snap.alerts, hub_snap.overall);
+        let hub_base = if hub_snap.overall == Severity::Unknown {
+            Severity::Ok
+        } else {
+            hub_snap.overall
+        };
+        hub_snap.overall = hub_snap
+            .alerts
+            .iter()
+            .fold(hub_base, |acc, a| Severity::max_severity(acc, a.severity));
 
         // Persist local node metric point to SQLite (7-day retention).
         if let Some(local) = net_snap
@@ -548,7 +549,14 @@ impl KernelState {
                 .map(|r| r.entries)
                 .unwrap_or_default();
         }
-        bundle.overall = rollup_severity(&bundle.alerts, bundle.overall);
+        let bundle_base = if bundle.overall == Severity::Unknown {
+            Severity::Ok
+        } else {
+            bundle.overall
+        };
+        bundle.overall = bundle.alerts.iter().fold(bundle_base, |acc, a| {
+            Severity::max_severity(acc, a.severity)
+        });
 
         // Mandatory defense-in-depth redaction across entire serialized bundle.
         let mut val = serde_json::to_value(&bundle)?;
@@ -644,6 +652,8 @@ impl KernelState {
 
         // Atomic lock-free swap of Yang-plane runtime snapshot.
         let swapped_old = self.runtime.swap(Arc::clone(&new_rt));
+        self.replay_guard
+            .set_window_secs(new_rt.config.identity.probe_replay_window_secs);
         if let Ok(mut prev) = self.previous_runtime.write() {
             *prev = Some(swapped_old);
         }
@@ -701,6 +711,8 @@ impl KernelState {
             if let Some(ref cfg_path) = self.config_path {
                 write_file_0600(cfg_path, yaml.as_bytes())?;
             }
+            self.replay_guard
+                .set_window_secs(prev_rt.config.identity.probe_replay_window_secs);
             self.runtime.store(prev_rt);
             let _ = self.store.record_config_snapshot(
                 &restored_sha,
@@ -722,6 +734,8 @@ impl KernelState {
             if let Some(ref cfg_path) = self.config_path {
                 write_file_0600(cfg_path, prev_yaml.as_bytes())?;
             }
+            self.replay_guard
+                .set_window_secs(new_rt.config.identity.probe_replay_window_secs);
             self.runtime.store(new_rt);
             let _ = self.store.record_config_snapshot(
                 &prev_sha,
@@ -762,99 +776,13 @@ impl KernelState {
     }
 }
 
-/// Resolves a `SecretRef` via `VaultRefSlot`, falling back to direct `env:`/`file:`
-/// resolution ONLY when running against the Wave 1 `StubVaultRef`.
+/// Resolves a `SecretRef` strictly via `VaultRefSlot`.
 pub fn resolve_secret_value(rt: &RuntimeState, secret_ref: &SecretRef) -> Result<String> {
     match rt.modules.vault_ref().resolve_secret(secret_ref) {
         Ok(val) if !val.trim().is_empty() => Ok(val),
         Ok(_) => bail!("resolved secret is empty"),
-        Err(err)
-            if rt.modules.vault_ref().manifest().id == "cardo.builtin.vault_ref"
-                && err.to_string().contains("stub") =>
-        {
-            resolve_secret_direct(secret_ref, rt.config.vault.enforce_mode_0600)
-        }
         Err(_) => bail!("credential unavailable from vault_ref"),
     }
-}
-
-fn resolve_secret_direct(secret_ref: &SecretRef, enforce_0600: bool) -> Result<String> {
-    match secret_ref.parse_kind()? {
-        SecretRefKind::Env(var) => {
-            let val = std::env::var(var)
-                .map_err(|_| anyhow::anyhow!("environment credential reference unavailable"))?;
-            let trimmed = val.trim().to_string();
-            if trimmed.is_empty() {
-                bail!("environment credential reference is empty");
-            }
-            Ok(trimmed)
-        }
-        SecretRefKind::File { path, extractor } => {
-            let p = Path::new(path);
-            if enforce_0600 {
-                verify_mode_0600(p).map_err(|_| {
-                    anyhow::anyhow!("credential file failed 0600 mode verification")
-                })?;
-            }
-            let raw = std::fs::read_to_string(p)
-                .map_err(|_| anyhow::anyhow!("credential file could not be read"))?;
-            let extracted = match extractor {
-                SecretFileExtractor::RawTrimmed => raw.trim().to_string(),
-                SecretFileExtractor::JsonKey(key) => {
-                    let parsed: serde_json::Value = serde_json::from_str(&raw)
-                        .map_err(|_| anyhow::anyhow!("credential JSON parse error"))?;
-                    parsed
-                        .get(key)
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .ok_or_else(|| anyhow::anyhow!("credential JSON key missing"))?
-                        .to_string()
-                }
-                SecretFileExtractor::EnvKey(key) => {
-                    let mut found = None;
-                    for line in raw.lines() {
-                        let t = line.trim();
-                        if t.is_empty() || t.starts_with('#') {
-                            continue;
-                        }
-                        if let Some((k, v)) = t.split_once('=')
-                            && k.trim() == key
-                        {
-                            let cleaned = v.trim().trim_matches('"').trim_matches('\'').to_string();
-                            if !cleaned.is_empty() {
-                                found = Some(cleaned);
-                                break;
-                            }
-                        }
-                    }
-                    found.ok_or_else(|| anyhow::anyhow!("credential env key missing"))?
-                }
-            };
-            if extracted.is_empty() {
-                bail!("resolved file credential is empty");
-            }
-            Ok(extracted)
-        }
-    }
-}
-
-fn synthesize_ingress_routes(cfg: &CardoConfig) -> Vec<IngressRouteView> {
-    cfg.ingress
-        .routes
-        .iter()
-        .map(|r| IngressRouteView {
-            id: r.id.clone(),
-            public_host: r.host.clone(),
-            path_prefix: r.path_prefix.clone(),
-            exposure: r.exposure,
-            auth_mode: r.auth_mode.clone(),
-            target: r.target_url.clone(),
-            health: HealthStatus::Unknown,
-            latency_ms: None,
-            track: r.track.clone(),
-        })
-        .collect()
 }
 
 fn merge_persisted_heartbeats(
@@ -997,19 +925,4 @@ fn evaluate_runtime_alerts(
     }
 
     alerts
-}
-
-fn rollup_severity(alerts: &[AlertBannerItem], base: Severity) -> Severity {
-    let mut best = match base {
-        Severity::Unknown => Severity::Ok,
-        other => other,
-    };
-    for a in alerts {
-        match a.severity {
-            Severity::Critical => return Severity::Critical,
-            Severity::Warn if best == Severity::Ok => best = Severity::Warn,
-            _ => {}
-        }
-    }
-    best
 }

@@ -6,9 +6,10 @@ use cardo_core::CARDO_VERSION;
 use cardo_core::exec::shutdown_signal;
 use cardo_core::redact::redact_text;
 use cardo_core::telemetry::{is_valid_unit_name, read_hostname, read_proc_stat_cpu};
+use cardo_core::update::{ComponentUpdateOptions, IdleGateConfig, run_component_self_update};
 use cardo_probe::{
-    BackoffState, IncrementalLogTailer, LogFileSpec, ProbeSelfUpdateOptions,
-    build_probe_http_client, push_probe_cycle, resolve_hmac_secret, run_probe_self_update,
+    BackoffState, IncrementalLogTailer, LogFileSpec, build_probe_http_client, push_probe_cycle,
+    resolve_hmac_secret,
 };
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
@@ -153,20 +154,28 @@ async fn main() -> Result<()> {
             .ok()
             .or_else(|| std::env::var("GITHUB_TOKEN").ok());
         let check_only = args.check || (!args.apply && !args.rollback);
-        let outcome = run_probe_self_update(&ProbeSelfUpdateOptions {
+        let outcome = run_component_self_update(&ComponentUpdateOptions {
+            component: "cardo-probe".to_string(),
+            current_version: CARDO_VERSION.to_string(),
             repo: args.repo,
             api_base: args.api_base,
+            publisher_pubkey_hex: args.pubkey_hex,
             proxy_url: args.proxy_url,
-            pubkey_hex: args.pubkey_hex,
+            idle_gate: IdleGateConfig {
+                window_start_hhmm: args.window_start,
+                window_end_hhmm: args.window_end,
+                min_idle_secs: args.min_idle_secs,
+            },
             target_version: args.version,
             check_only,
             rollback: args.rollback,
             bin_path: args.bin_path,
-            window_start: args.window_start,
-            window_end: args.window_end,
-            min_idle_secs: args.min_idle_secs,
             force_idle: args.force_idle,
+            active_streams: 0,
+            idle_for_secs: args.min_idle_secs,
+            config_tx_active: false,
             github_token,
+            verify_staged_binary: true,
         })
         .await?;
         if args.json {
