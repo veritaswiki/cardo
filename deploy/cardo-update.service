@@ -1,0 +1,19 @@
+# Cardo Idle-Aware Signed Incremental Self-Updater oneshot service template
+# Runs inside the configured idle window (e.g. 03:00-05:00 UTC) and defers
+# automatically whenever active_streams > 0 or a config transaction is active.
+
+[Unit]
+Description=Cardo Idle-Aware Signed Self-Update Check & Apply
+Documentation=https://cardo.example/docs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+EnvironmentFile=-/etc/cardo/cardo.env
+ExecStart=/usr/local/bin/cardo self-update --apply --config /etc/cardo/cardo.yaml --json
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/usr/local/bin /var/lib/cardo

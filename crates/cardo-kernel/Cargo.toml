@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 description = "Cardo unified hub microkernel binary (Yang/Yin dual-plane runtime)"
 
+[lib]
+name = "cardo_kernel"
+path = "src/lib.rs"
+
 [[bin]]
 name = "cardo"
 path = "src/main.rs"
@@ -12,10 +16,37 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
-# Wave 2 `kernel-probe-engineer` may add any pre-declared workspace dependencies
-# from root Cargo.toml (axum, clap, rusqlite, rust-embed, reqwest, tower-http,
-# tracing-subscriber, etc.) without modifying root Cargo.toml.
 [dependencies]
 anyhow.workspace = true
+arc-swap.workspace = true
+axum.workspace = true
+bytes.workspace = true
 cardo-core.workspace = true
 cardo-modules.workspace = true
+chrono.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+mime_guess.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+rust-embed = { workspace = true, features = ["interpolate-folder-path"] }
+semver.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+tower.workspace = true

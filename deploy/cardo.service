@@ -1,0 +1,40 @@
+# Cardo Unified Hub Microkernel systemd template (sanitized example — customize before installing)
+# Recommended permissions:
+#   /etc/cardo/              0700 (cardo:cardo)
+#   /etc/cardo/cardo.yaml    0600 (cardo:cardo)
+#   /etc/cardo/cardo.env     0600 (cardo:cardo)
+#   /var/lib/cardo/          0700 (cardo:cardo)
+
+[Unit]
+Description=Cardo Unified Personal Network, Ops & AI Hub Microkernel
+Documentation=https://cardo.example/docs
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cardo
+Group=cardo
+UMask=0077
+Environment=RUST_LOG=cardo=info,cardo_kernel=info
+EnvironmentFile=-/etc/cardo/cardo.env
+ExecStart=/usr/local/bin/cardo --config /etc/cardo/cardo.yaml
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=20s
+
+# Hardening & least privilege
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryMax=128M
+ReadWritePaths=/var/lib/cardo /etc/cardo
+
+[Install]
+WantedBy=multi-user.target

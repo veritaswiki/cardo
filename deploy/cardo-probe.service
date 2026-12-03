@@ -1,0 +1,41 @@
+# Cardo Ultra-Lightweight Edge Telemetry & Redacted Log Probe template (< 8 MiB RSS)
+# Recommended permissions:
+#   /etc/cardo/probe-hmac.key   0600 (cardo-probe:cardo-probe)
+
+[Unit]
+Description=Cardo Edge Telemetry & Redacted Log Probe
+Documentation=https://cardo.example/docs
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cardo-probe
+Group=cardo-probe
+UMask=0077
+Environment=RUST_LOG=cardo_probe=info
+EnvironmentFile=-/etc/cardo/cardo-probe.env
+ExecStart=/usr/local/bin/cardo-probe \
+  --hub-url https://hub.cardo.example \
+  --node-id edge-relay-01 \
+  --role relay \
+  --hmac-secret-file /etc/cardo/probe-hmac.key \
+  --interval-secs 15 \
+  --systemd-unit sing-box
+Restart=always
+RestartSec=5s
+
+# Micro-RAM & least-privilege hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryMax=32M
+
+[Install]
+WantedBy=multi-user.target
