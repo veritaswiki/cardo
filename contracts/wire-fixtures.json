@@ -1,0 +1,791 @@
+{
+  "envelopes": {
+    "healthz": {
+      "ok": true,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": {
+        "status": "ok",
+        "version": "0.1.0",
+        "active_streams": 2,
+        "dropped_events": 0,
+        "rss_kib": 14200,
+        "modules_healthy": true,
+        "idle_gate_ready": false
+      },
+      "error": null,
+      "warnings": []
+    },
+    "hub": {
+      "ok": true,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": {
+        "version": "0.1.0",
+        "generated_at": "2026-12-03T14:50:00Z",
+        "overall": "warn",
+        "active_streams": 3,
+        "dropped_events": 0,
+        "alerts": [
+          {
+            "id": "probe-stale-edge-01",
+            "severity": "warn",
+            "source": "mesh",
+            "title": "Edge probe heartbeat stale",
+            "detail": "Node edge-01 exceeded 90s heartbeat TTL",
+            "ts": "2026-12-03T14:50:00Z"
+          }
+        ],
+        "groups": [
+          {
+            "id": "ai-infra",
+            "title": "AI Infrastructure",
+            "services": [
+              {
+                "id": "nmem-ui",
+                "name": "Memory Store",
+                "group": "ai-infra",
+                "url": "http://127.0.0.1:14242",
+                "fallback_url": "https://mem.cardo.example",
+                "access_badge": "local_loopback",
+                "health": "healthy",
+                "latency_ms": 8,
+                "issue_badge": null,
+                "endpoint_id": "nmem-local"
+              }
+            ]
+          }
+        ],
+        "modules": [
+          {
+            "slot": "identity",
+            "module_id": "cardo.builtin.identity",
+            "version": "0.1.0",
+            "builtin": true,
+            "state": "active",
+            "health": {
+              "status": "healthy"
+            },
+            "inflight": 0,
+            "capabilities": [
+              "read_config",
+              "read_secrets_ref",
+              "network_probe"
+            ],
+            "last_switched_at": null
+          },
+          {
+            "slot": "ai_pipe",
+            "module_id": "cardo.builtin.ai_pipe",
+            "version": "0.1.0",
+            "builtin": true,
+            "state": "active",
+            "health": {
+              "status": "degraded",
+              "reason": "upstream latency elevated"
+            },
+            "inflight": 2,
+            "capabilities": [
+              "read_config",
+              "read_secrets_ref",
+              "inspect_traffic",
+              "modify_headers",
+              "enforce_tool_policy",
+              "route_models"
+            ],
+            "last_switched_at": "2026-12-03T14:50:00Z"
+          },
+          {
+            "slot": "mesh",
+            "module_id": "cardo.builtin.mesh",
+            "version": "0.1.0",
+            "builtin": true,
+            "state": "draining",
+            "health": {
+              "status": "unhealthy",
+              "reason": "probe connection refused"
+            },
+            "inflight": 1,
+            "capabilities": [
+              "read_config",
+              "read_telemetry",
+              "read_tailscale"
+            ],
+            "last_switched_at": "2026-12-03T14:50:00Z"
+          }
+        ],
+        "update": {
+          "current_version": "0.1.0",
+          "latest_version": "0.2.0",
+          "update_available": true,
+          "state": "deferred",
+          "idle_gate_allowed": false,
+          "defer_reasons": [
+            "outside_idle_window"
+          ],
+          "last_checked_at": "2026-12-03T14:50:00Z",
+          "backup_available": true
+        }
+      },
+      "error": null,
+      "warnings": [
+        "update publisher pubkey not configured"
+      ]
+    },
+    "network": {
+      "ok": true,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": {
+        "generated_at": "2026-12-03T14:50:00Z",
+        "tailscale_online": true,
+        "tailscale_self_ip": "100.64.0.10",
+        "nodes": [
+          {
+            "id": "hub-main",
+            "display_name": "Hub Main",
+            "role": "hub",
+            "source": "local",
+            "reachable": true,
+            "tailscale_ip": "100.64.0.10",
+            "tailscale_relay": null,
+            "rtt_ms": 0.4,
+            "cpu_cores": 4,
+            "cpu_user_pct": 6.2,
+            "cpu_system_pct": 1.8,
+            "cpu_steal_pct": 0.3,
+            "load_1m": 0.42,
+            "mem_used_mib": 1420,
+            "mem_total_mib": 8192,
+            "uptime_secs": 93600,
+            "disks": [
+              {
+                "mount": "/",
+                "filesystem": "/dev/vda1",
+                "total_gib": 80.0,
+                "used_gib": 24.5,
+                "avail_gib": 55.5,
+                "used_pct": 31,
+                "severity": "ok"
+              }
+            ],
+            "services": [
+              {
+                "name": "cardo",
+                "scope": "user",
+                "active": true,
+                "state": "active",
+                "memory_mib": 22.4,
+                "latency_ms": 2
+              }
+            ],
+            "rss_kib": 22938,
+            "last_seen": "2026-12-03T14:50:00Z",
+            "error": null
+          }
+        ],
+        "ingress_routes": [
+          {
+            "id": "mem-primary",
+            "public_host": "mem.cardo.example",
+            "path_prefix": "/mcp",
+            "exposure": "cloudflare_public",
+            "auth_mode": "amp_jwt",
+            "target": "http://127.0.0.1:18080",
+            "health": "healthy",
+            "latency_ms": 14,
+            "track": "primary"
+          }
+        ],
+        "tailscale_exposures": [
+          {
+            "port": 18080,
+            "exposure": "tailnet_only",
+            "protocol": "https",
+            "target": "http://127.0.0.1:18080",
+            "dns_name": "hub-main.cardo.example",
+            "note": "Cardo private hub"
+          }
+        ]
+      },
+      "error": null,
+      "warnings": []
+    },
+    "ai_connect": {
+      "ok": true,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": {
+        "generated_at": "2026-12-03T14:50:00Z",
+        "mcp_profiles": [
+          {
+            "id": "nmem-ro",
+            "path": "/mcp/nmem/ro",
+            "upstream_id": "nmem-local",
+            "auth_scheme": "amp_jwt",
+            "read_only": true,
+            "upstream_tool_count": 101,
+            "exposed_tool_count": 12,
+            "allow_tools": [
+              "memory_search",
+              "memory_get"
+            ],
+            "deny_tools": [
+              "memory_delete"
+            ],
+            "strip_headers": [
+              "x-nmem-space-protocol"
+            ],
+            "inject_headers": {
+              "x-nowledge-tool-schema-profile": "google_genai"
+            },
+            "max_response_bytes": 262144,
+            "health": "healthy"
+          }
+        ],
+        "model_contracts": [
+          {
+            "alias": "cardo/reasoner-high",
+            "upstream_id": "model-gateway-local",
+            "upstream_model": "example-reasoner-v4",
+            "context_window": 200000,
+            "max_output_tokens": 16384,
+            "allowed_efforts": [
+              "low",
+              "medium",
+              "high"
+            ],
+            "denied_efforts": [
+              "xhigh"
+            ],
+            "rpm_limit": 30,
+            "daily_budget_usd": 15.0,
+            "enabled": true,
+            "phase_note": "Phase 2 north-bound logical model contract"
+          }
+        ],
+        "client_snippets": [
+          {
+            "client": "generic-mcp",
+            "label": "Generic MCP",
+            "transport": "streamable_http",
+            "endpoint_url": "https://mem.cardo.example/mcp/nmem/ro",
+            "snippet": "{\"url\":\"https://mem.cardo.example/mcp/nmem/ro\"}",
+            "notes": [
+              "Injects safe schema profile header automatically."
+            ]
+          }
+        ],
+        "recent_plans": [
+          {
+            "plan_id": "plan-20261203-01",
+            "created_at": "2026-12-03T14:50:00Z",
+            "status": "applied",
+            "summary": "Added nmem-ro profile",
+            "added_count": 1,
+            "removed_count": 0,
+            "changed_count": 2,
+            "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+          }
+        ],
+        "control_mcp_path": "/cardo/mcp",
+        "can_rollback": true
+      },
+      "error": null,
+      "warnings": []
+    },
+    "logs": {
+      "ok": true,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": {
+        "generated_at": "2026-12-03T14:50:00Z",
+        "total_matched": 1,
+        "truncated": false,
+        "available_sources": [
+          "ai_pipe",
+          "cardo",
+          "probe:edge-01"
+        ],
+        "entries": [
+          {
+            "id": 101,
+            "ts": "2026-12-03T14:50:00Z",
+            "req_id": "req-abc123",
+            "source": "ai_pipe",
+            "node_id": "hub-main",
+            "service": "cardo",
+            "kind": "gateway_pulse",
+            "severity": "warn",
+            "status": 403,
+            "err_class": "policy_blocked",
+            "ttft_ms": 4,
+            "total_ms": 5,
+            "bytes": 192,
+            "message": "POST /mcp/nmem/ro blocked write tool memory_delete"
+          }
+        ]
+      },
+      "error": null,
+      "warnings": []
+    },
+    "diagnostics": {
+      "ok": true,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": {
+        "generated_at": "2026-12-03T14:50:00Z",
+        "cardo_version": "0.1.0",
+        "overall": "warn",
+        "active_streams": 1,
+        "dropped_events": 0,
+        "config_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "alerts": [
+          {
+            "id": "probe-stale-edge-01",
+            "severity": "warn",
+            "source": "mesh",
+            "title": "Edge probe heartbeat stale",
+            "detail": "Node edge-01 exceeded 90s heartbeat TTL",
+            "ts": "2026-12-03T14:50:00Z"
+          }
+        ],
+        "nodes": [
+          {
+            "id": "hub-main",
+            "display_name": "Hub Main",
+            "role": "hub",
+            "source": "local",
+            "reachable": true,
+            "tailscale_ip": "100.64.0.10",
+            "tailscale_relay": null,
+            "rtt_ms": 0.4,
+            "cpu_cores": 4,
+            "cpu_user_pct": 6.2,
+            "cpu_system_pct": 1.8,
+            "cpu_steal_pct": 0.3,
+            "load_1m": 0.42,
+            "mem_used_mib": 1420,
+            "mem_total_mib": 8192,
+            "uptime_secs": 93600,
+            "disks": [
+              {
+                "mount": "/",
+                "filesystem": "/dev/vda1",
+                "total_gib": 80.0,
+                "used_gib": 24.5,
+                "avail_gib": 55.5,
+                "used_pct": 31,
+                "severity": "ok"
+              }
+            ],
+            "services": [
+              {
+                "name": "cardo",
+                "scope": "user",
+                "active": true,
+                "state": "active",
+                "memory_mib": 22.4,
+                "latency_ms": 2
+              }
+            ],
+            "rss_kib": 22938,
+            "last_seen": "2026-12-03T14:50:00Z",
+            "error": null
+          }
+        ],
+        "modules": [
+          {
+            "slot": "identity",
+            "module_id": "cardo.builtin.identity",
+            "version": "0.1.0",
+            "builtin": true,
+            "state": "active",
+            "health": {
+              "status": "healthy"
+            },
+            "inflight": 0,
+            "capabilities": [
+              "read_config",
+              "read_secrets_ref",
+              "network_probe"
+            ],
+            "last_switched_at": null
+          },
+          {
+            "slot": "ai_pipe",
+            "module_id": "cardo.builtin.ai_pipe",
+            "version": "0.1.0",
+            "builtin": true,
+            "state": "active",
+            "health": {
+              "status": "degraded",
+              "reason": "upstream latency elevated"
+            },
+            "inflight": 2,
+            "capabilities": [
+              "read_config",
+              "read_secrets_ref",
+              "inspect_traffic",
+              "modify_headers",
+              "enforce_tool_policy",
+              "route_models"
+            ],
+            "last_switched_at": "2026-12-03T14:50:00Z"
+          },
+          {
+            "slot": "mesh",
+            "module_id": "cardo.builtin.mesh",
+            "version": "0.1.0",
+            "builtin": true,
+            "state": "draining",
+            "health": {
+              "status": "unhealthy",
+              "reason": "probe connection refused"
+            },
+            "inflight": 1,
+            "capabilities": [
+              "read_config",
+              "read_telemetry",
+              "read_tailscale"
+            ],
+            "last_switched_at": "2026-12-03T14:50:00Z"
+          }
+        ],
+        "recent_errors": [
+          {
+            "id": 101,
+            "ts": "2026-12-03T14:50:00Z",
+            "req_id": "req-abc123",
+            "source": "ai_pipe",
+            "node_id": "hub-main",
+            "service": "cardo",
+            "kind": "gateway_pulse",
+            "severity": "warn",
+            "status": 403,
+            "err_class": "policy_blocked",
+            "ttft_ms": 4,
+            "total_ms": 5,
+            "bytes": 192,
+            "message": "POST /mcp/nmem/ro blocked write tool memory_delete"
+          }
+        ],
+        "recent_pulses": [
+          {
+            "ts": "2026-12-03T14:50:00Z",
+            "req_id": "req-abc123",
+            "source": "ai_pipe",
+            "endpoint_id": "nmem-local",
+            "kind": "gateway_pulse",
+            "severity": "ok",
+            "status": 200,
+            "err_class": "none",
+            "ttft_ms": 12,
+            "total_ms": 34,
+            "bytes": 512,
+            "redacted_summary": "POST /mcp/nmem/ro -> 200 (stripped x-nmem-space-protocol)"
+          }
+        ]
+      },
+      "error": null,
+      "warnings": []
+    },
+    "modules": {
+      "ok": true,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": [
+        {
+          "slot": "identity",
+          "module_id": "cardo.builtin.identity",
+          "version": "0.1.0",
+          "builtin": true,
+          "state": "active",
+          "health": {
+            "status": "healthy"
+          },
+          "inflight": 0,
+          "capabilities": [
+            "read_config",
+            "read_secrets_ref",
+            "network_probe"
+          ],
+          "last_switched_at": null
+        },
+        {
+          "slot": "ai_pipe",
+          "module_id": "cardo.builtin.ai_pipe",
+          "version": "0.1.0",
+          "builtin": true,
+          "state": "active",
+          "health": {
+            "status": "degraded",
+            "reason": "upstream latency elevated"
+          },
+          "inflight": 2,
+          "capabilities": [
+            "read_config",
+            "read_secrets_ref",
+            "inspect_traffic",
+            "modify_headers",
+            "enforce_tool_policy",
+            "route_models"
+          ],
+          "last_switched_at": "2026-12-03T14:50:00Z"
+        },
+        {
+          "slot": "mesh",
+          "module_id": "cardo.builtin.mesh",
+          "version": "0.1.0",
+          "builtin": true,
+          "state": "draining",
+          "health": {
+            "status": "unhealthy",
+            "reason": "probe connection refused"
+          },
+          "inflight": 1,
+          "capabilities": [
+            "read_config",
+            "read_telemetry",
+            "read_tailscale"
+          ],
+          "last_switched_at": "2026-12-03T14:50:00Z"
+        }
+      ],
+      "error": null,
+      "warnings": []
+    },
+    "update_status": {
+      "ok": true,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": {
+        "current_version": "0.1.0",
+        "latest_version": "0.2.0",
+        "update_available": true,
+        "state": "deferred",
+        "idle_gate_allowed": false,
+        "defer_reasons": [
+          "outside_idle_window"
+        ],
+        "last_checked_at": "2026-12-03T14:50:00Z",
+        "backup_available": true
+      },
+      "error": null,
+      "warnings": []
+    },
+    "control_plan": {
+      "ok": true,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": {
+        "plan_id": "plan-001",
+        "created_at": "2026-12-03T14:50:00Z",
+        "expires_at": "2026-12-03T15:05:00Z",
+        "diff": {
+          "added": [
+            {
+              "path": "portal.groups[id=extra]",
+              "value": {
+                "id": "extra"
+              }
+            }
+          ],
+          "removed": [
+            {
+              "path": "ai_pipe.mcp_profiles[id=legacy]",
+              "value": {
+                "id": "legacy"
+              }
+            }
+          ],
+          "changed": [
+            {
+              "path": "server.port",
+              "before": 18080,
+              "after": 18081
+            }
+          ],
+          "valid": true,
+          "errors": [],
+          "warnings": [
+            "listener port changed; restart required to rebind"
+          ],
+          "old_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          "new_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "proposed_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      },
+      "error": null,
+      "warnings": []
+    },
+    "control_apply_ok": {
+      "ok": true,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": {
+        "plan_id": "plan-001",
+        "applied_at": "2026-12-03T14:50:00Z",
+        "backup_path": "./data/backups/cardo-20261203.yaml",
+        "old_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "new_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "rolled_back_on_error": false
+      },
+      "error": null,
+      "warnings": []
+    },
+    "control_apply_422_rollback": {
+      "ok": false,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": {
+        "plan_id": "plan-002",
+        "applied_at": "2026-12-03T14:50:00Z",
+        "backup_path": "./data/backups/cardo-20261203-02.yaml",
+        "old_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "new_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "rolled_back_on_error": true
+      },
+      "error": {
+        "code": "apply_self_check_failed_rolled_back",
+        "err_class": "config_invalid",
+        "message": "upstream listener self-check failed"
+      },
+      "warnings": [
+        "previous RuntimeState preserved (auto-rollback)"
+      ]
+    },
+    "control_rollback": {
+      "ok": true,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": {
+        "rolled_back_at": "2026-12-03T14:50:00Z",
+        "restored_from": "./data/backups/cardo-20261203.yaml",
+        "restored_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      },
+      "error": null,
+      "warnings": []
+    },
+    "api_error": {
+      "ok": false,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": null,
+      "error": {
+        "code": "policy_blocked",
+        "err_class": "policy_blocked",
+        "message": "write tool blocked on read-only profile"
+      },
+      "warnings": []
+    }
+  },
+  "enums": {
+    "severity": [
+      "ok",
+      "unknown",
+      "warn",
+      "critical"
+    ],
+    "health_status": [
+      "healthy",
+      "degraded",
+      "unhealthy",
+      "unknown"
+    ],
+    "stream_kind": [
+      "systemd_log",
+      "file_log",
+      "probe_log",
+      "gateway_pulse",
+      "audit_event"
+    ],
+    "error_class": [
+      "none",
+      "auth_denied",
+      "policy_blocked",
+      "bad_header",
+      "upstream_timeout",
+      "upstream_error",
+      "rate_limited",
+      "budget_exceeded",
+      "truncated",
+      "config_invalid",
+      "internal"
+    ],
+    "exposure_kind": [
+      "cloudflare_public",
+      "tailscale_funnel",
+      "tailnet_only",
+      "loopback",
+      "lan"
+    ],
+    "node_source": [
+      "local",
+      "probe",
+      "tailscale",
+      "inventory"
+    ],
+    "portal_access_badge": [
+      "local_loopback",
+      "tailnet_direct",
+      "cloudflare_public",
+      "offline"
+    ],
+    "slot_kind": [
+      "identity",
+      "vault_ref",
+      "ingress",
+      "mesh",
+      "ai_pipe",
+      "portal",
+      "ledger",
+      "control_mcp"
+    ],
+    "capability": [
+      "read_config",
+      "propose_config",
+      "apply_config",
+      "read_secrets_ref",
+      "read_telemetry",
+      "read_logs",
+      "write_logs",
+      "inspect_traffic",
+      "modify_headers",
+      "enforce_tool_policy",
+      "route_models",
+      "network_probe",
+      "read_tailscale",
+      "manage_update"
+    ],
+    "slot_health": [
+      {
+        "status": "healthy"
+      },
+      {
+        "status": "degraded",
+        "reason": "upstream latency elevated"
+      },
+      {
+        "status": "unhealthy",
+        "reason": "probe connection refused"
+      }
+    ],
+    "slot_lifecycle_state": [
+      "active",
+      "staging",
+      "draining",
+      "rolled_back",
+      "disabled"
+    ]
+  },
+  "probe_acks": {
+    "heartbeat_ack": {
+      "ok": true,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": {
+        "accepted": true,
+        "node_id": "edge-01"
+      },
+      "error": null,
+      "warnings": []
+    },
+    "logs_ack": {
+      "ok": true,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": {
+        "ingested": 12,
+        "node_id": "edge-01"
+      },
+      "error": null,
+      "warnings": []
+    }
+  }
+}

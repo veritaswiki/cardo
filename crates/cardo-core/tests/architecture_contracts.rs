@@ -534,3 +534,817 @@ async fn exec_run_cmd_enforces_allowlist_forbids_shell_and_times_out() {
         .unwrap_err();
     assert!(timeout_err.to_string().contains("timed out"));
 }
+
+// ---------------------------------------------------------------------------
+// Enforceable Workspace Architecture Governance Gates
+// ---------------------------------------------------------------------------
+
+fn workspace_root() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .canonicalize()
+        .expect("resolve workspace root")
+}
+
+fn collect_rs_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files = Vec::new();
+    let entries = std::fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("failed to read directory {}: {e}", dir.display()));
+    for entry in entries {
+        let path = entry.expect("read dir entry").path();
+        if path.is_dir() {
+            files.extend(collect_rs_files(&path));
+        } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+            files.push(path);
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Advances past a Rust string literal (`"..."`, `b"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`)
+/// or character literal (`'a'`, `'\''`, `'\u{...}'`) starting at byte index `i`.
+/// Returns `Some(end_index)` when `i` starts a literal, or `None` otherwise (e.g. lifetimes `'a`).
+fn skip_rust_literal(bytes: &[u8], i: usize) -> Option<usize> {
+    let len = bytes.len();
+    if i >= len {
+        return None;
+    }
+
+    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let prev_is_ident = i > 0 && is_ident_byte(bytes[i - 1]);
+
+    // Raw string literals: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
+    if !prev_is_ident {
+        let r_pos = if bytes[i] == b'r' {
+            Some(i)
+        } else if matches!(bytes[i], b'b' | b'c') && i + 1 < len && bytes[i + 1] == b'r' {
+            Some(i + 1)
+        } else {
+            None
+        };
+        if let Some(rp) = r_pos {
+            let mut j = rp + 1;
+            while j < len && bytes[j] == b'#' {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'"' {
+                let hashes = j - (rp + 1);
+                j += 1;
+                while j < len {
+                    if bytes[j] == b'"' {
+                        let mut k = j + 1;
+                        let mut matched = 0;
+                        while matched < hashes && k < len && bytes[k] == b'#' {
+                            matched += 1;
+                            k += 1;
+                        }
+                        if matched == hashes {
+                            return Some(k);
+                        }
+                    }
+                    j += 1;
+                }
+                return Some(len);
+            }
+        }
+    }
+
+    // Normal / byte / C string literals: `"..."`, `b"..."`, `c"..."`
+    let quote_pos = if bytes[i] == b'"' {
+        Some(i)
+    } else if !prev_is_ident
+        && matches!(bytes[i], b'b' | b'c')
+        && i + 1 < len
+        && bytes[i + 1] == b'"'
+    {
+        Some(i + 1)
+    } else {
+        None
+    };
+    if let Some(qp) = quote_pos {
+        let mut j = qp + 1;
+        while j < len {
+            if bytes[j] == b'\\' {
+                j = (j + 2).min(len);
+            } else if bytes[j] == b'"' {
+                return Some(j + 1);
+            } else {
+                j += 1;
+            }
+        }
+        return Some(len);
+    }
+
+    // Byte / char literals (`'{'`, `'}'`, `'\''`, `'\u{7b}'`, `b'{'`), distinguishing lifetimes (`'a`).
+    let char_pos = if bytes[i] == b'\'' {
+        Some(i)
+    } else if !prev_is_ident && bytes[i] == b'b' && i + 1 < len && bytes[i + 1] == b'\'' {
+        Some(i + 1)
+    } else {
+        None
+    };
+    if let Some(cp) = char_pos {
+        if cp + 1 < len && bytes[cp + 1] == b'\\' {
+            let mut j = cp + 2;
+            while j < len {
+                if bytes[j] == b'\'' {
+                    return Some(j + 1);
+                }
+                if bytes[j] == b'\n' {
+                    break;
+                }
+                j += 1;
+            }
+        } else if cp + 1 < len
+            && let Ok(rest) = std::str::from_utf8(&bytes[cp + 1..])
+            && let Some(ch) = rest.chars().next()
+        {
+            let close = cp + 1 + ch.len_utf8();
+            if ch != '\n' && ch != '\'' && close < len && bytes[close] == b'\'' {
+                return Some(close + 1);
+            }
+        }
+    }
+
+    None
+}
+
+/// Replaces `// ...` and nested `/* ... */` comments with spaces (preserving `\n`
+/// so byte offsets map 1:1 to original 1-based line numbers), while skipping
+/// string and char literals verbatim.
+fn strip_rust_comments(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = Vec::with_capacity(len);
+    let mut i = 0;
+
+    while i < len {
+        if let Some(end) = skip_rust_literal(bytes, i) {
+            out.extend_from_slice(&bytes[i..end]);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                out.push(b' ');
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            let mut depth = 1usize;
+            out.extend_from_slice(b"  ");
+            i += 2;
+            while i < len && depth > 0 {
+                if bytes[i] == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    out.extend_from_slice(b"  ");
+                    i += 2;
+                } else if bytes[i] == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    out.extend_from_slice(b"  ");
+                    i += 2;
+                } else {
+                    out.push(if bytes[i] == b'\n' { b'\n' } else { b' ' });
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+
+    String::from_utf8(out).expect("valid UTF-8 after stripping comments")
+}
+
+/// Matches a `#[cfg(test)]` attribute (allowing arbitrary whitespace) starting at `i`.
+fn match_cfg_test_attr(bytes: &[u8], i: usize) -> Option<usize> {
+    let len = bytes.len();
+    if i + 2 > len || bytes[i] != b'#' {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < len && bytes[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if j >= len || bytes[j] != b'[' {
+        return None;
+    }
+    let bracket_start = j;
+    let mut depth = 1usize;
+    j += 1;
+    while j < len && depth > 0 {
+        if let Some(end) = skip_rust_literal(bytes, j) {
+            j = end;
+            continue;
+        }
+        if bytes[j] == b'[' {
+            depth += 1;
+        } else if bytes[j] == b']' {
+            depth -= 1;
+        }
+        j += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    let inner = std::str::from_utf8(&bytes[bracket_start + 1..j - 1]).ok()?;
+    let compact: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
+    if compact == "cfg(test)" {
+        Some(j)
+    } else {
+        None
+    }
+}
+
+/// Skips any following outer attributes `#[...]` and whitespace starting at `i`.
+fn skip_outer_attrs_and_ws(bytes: &[u8], mut i: usize) -> usize {
+    let len = bytes.len();
+    loop {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < len && bytes[i] == b'#' {
+            let mut j = i + 1;
+            while j < len && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < len && bytes[j] == b'[' {
+                let mut depth = 1usize;
+                j += 1;
+                while j < len && depth > 0 {
+                    if let Some(end) = skip_rust_literal(bytes, j) {
+                        j = end;
+                        continue;
+                    }
+                    if bytes[j] == b'[' {
+                        depth += 1;
+                    } else if bytes[j] == b']' {
+                        depth -= 1;
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        break;
+    }
+    i
+}
+
+/// Returns production Rust source with all comments (`//`, `/* ... */`) and
+/// `#[cfg(test)]` items masked to spaces (preserving `\n` for exact 1-based line
+/// numbers). Brace counting ignores `{`, `}`, and `;` inside string and char literals.
+fn production_rust_source(source: &str) -> String {
+    let no_comments = strip_rust_comments(source);
+    let bytes = no_comments.as_bytes();
+    let len = bytes.len();
+    let mut out = bytes.to_vec();
+    let mut i = 0;
+
+    while i < len {
+        if let Some(end) = skip_rust_literal(bytes, i) {
+            i = end;
+            continue;
+        }
+        if let Some(after_attr) = match_cfg_test_attr(bytes, i) {
+            let mut j = skip_outer_attrs_and_ws(bytes, after_attr);
+            let mut depth = 0usize;
+            let mut saw_open = false;
+            while j < len {
+                if let Some(end) = skip_rust_literal(bytes, j) {
+                    j = end;
+                    continue;
+                }
+                match bytes[j] {
+                    b'{' => {
+                        depth += 1;
+                        saw_open = true;
+                        j += 1;
+                    }
+                    b'}' => {
+                        depth = depth.saturating_sub(1);
+                        j += 1;
+                        if saw_open && depth == 0 {
+                            break;
+                        }
+                    }
+                    b';' if !saw_open => {
+                        j += 1;
+                        break;
+                    }
+                    _ => {
+                        j += 1;
+                    }
+                }
+            }
+            for b in &mut out[i..j] {
+                if *b != b'\n' {
+                    *b = b' ';
+                }
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+
+    String::from_utf8(out).expect("valid UTF-8 after stripping #[cfg(test)] items")
+}
+
+/// Replaces string and character literal contents with spaces (preserving `\n`)
+/// so identifier/path regex scans never false-positive on literal text.
+fn mask_rust_literals(source: &str) -> String {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut out = bytes.to_vec();
+    let mut i = 0;
+    while i < len {
+        if let Some(end) = skip_rust_literal(bytes, i) {
+            for b in &mut out[i..end] {
+                if *b != b'\n' {
+                    *b = b' ';
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    String::from_utf8(out).expect("valid UTF-8 after masking literals")
+}
+
+fn line_number_at(source: &str, byte_offset: usize) -> usize {
+    1 + source[..byte_offset.min(source.len())]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count()
+}
+
+/// Finds the byte span `(fn_start, body_end)` of `fn <fn_name>(...) { ... }` in
+/// comment-stripped Rust source using literal-aware brace balancing.
+fn find_fn_body_span(prod_source: &str, fn_name: &str) -> Option<(usize, usize)> {
+    let re = regex::Regex::new(&format!(r"\bfn\s+{}\b", regex::escape(fn_name)))
+        .expect("compile fn span regex");
+    let m = re.find(prod_source)?;
+    let bytes = prod_source.as_bytes();
+    let len = bytes.len();
+    let mut i = m.end();
+    let mut depth = 0usize;
+    let mut saw_open = false;
+
+    while i < len {
+        if let Some(end) = skip_rust_literal(bytes, i) {
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'{' => {
+                depth += 1;
+                saw_open = true;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                if saw_open && depth == 0 {
+                    return Some((m.start(), i));
+                }
+            }
+            b';' if !saw_open => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+const BAGUA_SLOTS: [(&str, &str); 8] = [
+    ("identity", "DefaultIdentity"),
+    ("vault_ref", "DefaultVaultRef"),
+    ("ingress", "DefaultIngress"),
+    ("mesh", "DefaultMesh"),
+    ("ai_pipe", "DefaultAiPipe"),
+    ("portal", "DefaultPortal"),
+    ("ledger", "DefaultLedger"),
+    ("control_mcp", "DefaultControlMcp"),
+];
+
+fn scan_bagua_slot_violations(slot: &str, display_path: &str, source: &str) -> Vec<String> {
+    let prod = production_rust_source(source);
+    let masked = mask_rust_literals(&prod);
+
+    let sibling_mods: Vec<&str> = BAGUA_SLOTS
+        .iter()
+        .filter_map(|(m, _)| (*m != slot).then_some(*m))
+        .collect();
+    let sibling_defaults: Vec<&str> = BAGUA_SLOTS
+        .iter()
+        .filter_map(|(m, d)| (*m != slot).then_some(*d))
+        .collect();
+
+    let mut violations = Vec::new();
+
+    // 1. Direct `crate::` / `super::` / `super::super::` sibling module or `Default<Slot>` references.
+    let direct_re = regex::Regex::new(&format!(
+        r"\b(?:crate|super)\s*::\s*(?:super\s*::\s*)*(?:{}|{})\b",
+        sibling_mods.join("|"),
+        sibling_defaults.join("|"),
+    ))
+    .expect("compile Bagua direct cross-slot regex");
+    for m in direct_re.find_iter(&masked) {
+        let line_no = line_number_at(&masked, m.start());
+        violations.push(format!(
+            "{display_path}:{line_no}: slot '{slot}' must not import/reference sibling slot ({})",
+            m.as_str().split_whitespace().collect::<Vec<_>>().join(" ")
+        ));
+    }
+
+    // 2. Multi-line / nested grouped `use crate::{...}` and `use super::{...}` imports.
+    let group_start_re = regex::Regex::new(r"\buse\s+(?:crate|super(?:\s*::\s*super)*)\s*::\s*\{")
+        .expect("compile grouped use prefix regex");
+    let group_member_re = regex::Regex::new(&format!(
+        r"\b(?:{}|{})\b",
+        sibling_mods.join("|"),
+        sibling_defaults.join("|"),
+    ))
+    .expect("compile grouped member regex");
+    let masked_bytes = masked.as_bytes();
+    for start_match in group_start_re.find_iter(&masked) {
+        let open_brace = start_match.end() - 1;
+        let mut i = open_brace + 1;
+        let mut depth = 1usize;
+        while i < masked_bytes.len() && depth > 0 {
+            if masked_bytes[i] == b'{' {
+                depth += 1;
+            } else if masked_bytes[i] == b'}' {
+                depth -= 1;
+            }
+            i += 1;
+        }
+        let group_body = &masked[open_brace..i];
+        for member in group_member_re.find_iter(group_body) {
+            let abs_offset = open_brace + member.start();
+            let line_no = line_number_at(&masked, abs_offset);
+            violations.push(format!(
+                "{display_path}:{line_no}: slot '{slot}' must not import sibling '{}' via grouped use",
+                member.as_str()
+            ));
+        }
+    }
+
+    // 3. Any standalone concrete sibling `Default<Slot>` reference (e.g. via crate-root re-export).
+    let default_re = regex::Regex::new(&format!(r"\b(?:{})\b", sibling_defaults.join("|")))
+        .expect("compile sibling Default* regex");
+    for m in default_re.find_iter(&masked) {
+        let line_no = line_number_at(&masked, m.start());
+        violations.push(format!(
+            "{display_path}:{line_no}: slot '{slot}' must not reference concrete sibling type '{}'",
+            m.as_str()
+        ));
+    }
+
+    violations
+}
+
+fn scan_kernel_redaction_violations(rel_path: &str, source: &str) -> (Vec<String>, bool) {
+    let prod = production_rust_source(source);
+    let masked = mask_rust_literals(&prod);
+
+    let raw_api_err_re =
+        regex::Regex::new(r"\bApiEnvelope\s*(?:::\s*<(?:[^<>]|<[^<>]*>)*>)?\s*::\s*err\b")
+            .expect("compile raw ApiEnvelope::err regex");
+    let raw_redact_text_re =
+        regex::Regex::new(r"\bredact_text\b").expect("compile raw redact_text regex");
+
+    let fail_closed_span = if rel_path == "crates/cardo-kernel/src/api/mod.rs" {
+        find_fn_body_span(&prod, "fail_closed_not_found")
+    } else {
+        None
+    };
+
+    let mut violations = Vec::new();
+    let mut saw_fail_closed_static_err = false;
+
+    for m in raw_redact_text_re.find_iter(&masked) {
+        let line_no = line_number_at(&masked, m.start());
+        violations.push(format!(
+            "{rel_path}:{line_no}: direct `redact_text` forbidden in kernel api/proxy (use `http_util::scrub_text`)"
+        ));
+    }
+
+    for m in raw_api_err_re.find_iter(&masked) {
+        if let Some((span_start, span_end)) = fail_closed_span
+            && m.start() >= span_start
+            && m.end() <= span_end
+            && prod[span_start..span_end].contains("\"route not found\"")
+        {
+            saw_fail_closed_static_err = true;
+            continue;
+        }
+        let line_no = line_number_at(&masked, m.start());
+        violations.push(format!(
+            "{rel_path}:{line_no}: raw `ApiEnvelope::err` forbidden in kernel api/proxy (use `http_util::api_err`)"
+        ));
+    }
+
+    (violations, saw_fail_closed_static_err)
+}
+
+#[test]
+fn workspace_crate_dag_and_lint_guardrails_stay_acyclic() {
+    let root = workspace_root();
+
+    let root_toml =
+        std::fs::read_to_string(root.join("Cargo.toml")).expect("read workspace Cargo.toml");
+    assert!(
+        !root_toml.contains("unused_workspace_dependencies = \"allow\""),
+        "root Cargo.toml MUST NOT suppress unused_workspace_dependencies"
+    );
+    assert!(
+        root_toml.contains("unsafe_code = \"forbid\""),
+        "root Cargo.toml must forbid unsafe_code"
+    );
+    assert!(
+        root_toml.contains("unwrap_used = \"deny\""),
+        "root Cargo.toml must deny unwrap_used"
+    );
+    assert!(
+        root_toml.contains("disallowed_methods = \"deny\""),
+        "root Cargo.toml must deny disallowed_methods"
+    );
+    assert!(
+        !root_toml.contains("rt-multi-thread"),
+        "root workspace tokio dependency MUST NOT enable rt-multi-thread globally (keep cardo-probe minimal)"
+    );
+
+    let checks: [(&str, &[&str]); 4] = [
+        (
+            "crates/cardo-core/Cargo.toml",
+            &[
+                "axum",
+                "rusqlite",
+                "rust-embed",
+                "cardo-modules",
+                "cardo-kernel",
+                "cardo-probe",
+            ],
+        ),
+        (
+            "crates/cardo-modules/Cargo.toml",
+            &[
+                "axum",
+                "rusqlite",
+                "rust-embed",
+                "cardo-kernel",
+                "cardo-probe",
+            ],
+        ),
+        (
+            "crates/cardo-probe/Cargo.toml",
+            &[
+                "axum",
+                "rusqlite",
+                "rust-embed",
+                "cardo-modules",
+                "cardo-kernel",
+                "rt-multi-thread",
+            ],
+        ),
+        ("crates/cardo-kernel/Cargo.toml", &["cardo-probe"]),
+    ];
+
+    for (rel_path, forbidden) in checks {
+        let content = std::fs::read_to_string(root.join(rel_path))
+            .unwrap_or_else(|e| panic!("failed to read {rel_path}: {e}"));
+        for dep in forbidden {
+            assert!(
+                !content.contains(dep),
+                "Workspace DAG violation: {rel_path} MUST NOT reference '{dep}'"
+            );
+        }
+    }
+}
+
+#[test]
+fn yang_proxy_plane_has_zero_yin_store_sqlite_or_exec_references() {
+    let proxy_dir = workspace_root().join("crates/cardo-kernel/src/proxy");
+    let files = collect_rs_files(&proxy_dir);
+    assert!(
+        !files.is_empty(),
+        "expected Rust source files in {}",
+        proxy_dir.display()
+    );
+
+    let forbidden_re = regex::Regex::new(
+        r"\brusqlite\b|\b(?:crate|super)\s*::\s*store\b|\bcardo_core\s*::\s*exec\b",
+    )
+    .expect("compile Yang proxy isolation regex");
+    let mut violations = Vec::new();
+    for path in files {
+        let content = std::fs::read_to_string(&path).expect("read proxy source file");
+        let prod = production_rust_source(&content);
+        let masked = mask_rust_literals(&prod);
+        for m in forbidden_re.find_iter(&masked) {
+            let line_no = line_number_at(&masked, m.start());
+            violations.push(format!(
+                "{}:{line_no}: forbidden '{}'",
+                path.display(),
+                m.as_str().split_whitespace().collect::<Vec<_>>().join(" ")
+            ));
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Yang proxy isolation violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn bagua_eight_slots_have_zero_cross_slot_production_imports() {
+    let src_dir = workspace_root().join("crates/cardo-modules/src");
+    let mut violations = Vec::new();
+
+    for (slot, _) in BAGUA_SLOTS {
+        let slot_dir = src_dir.join(slot);
+        let slot_file = src_dir.join(format!("{slot}.rs"));
+        let files = if slot_dir.is_dir() {
+            collect_rs_files(&slot_dir)
+                .into_iter()
+                .filter(|p| p.file_name().and_then(|n| n.to_str()) != Some("tests.rs"))
+                .collect::<Vec<_>>()
+        } else {
+            assert!(
+                slot_file.is_file(),
+                "expected Bagua slot source at {} or {}",
+                slot_dir.display(),
+                slot_file.display()
+            );
+            vec![slot_file]
+        };
+        assert!(
+            !files.is_empty(),
+            "expected non-empty production source files for Bagua slot '{slot}'"
+        );
+
+        for path in files {
+            let content = std::fs::read_to_string(&path).expect("read Bagua slot file");
+            let display_path = path.display().to_string();
+            violations.extend(scan_bagua_slot_violations(slot, &display_path, &content));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Bagua 8-slot orthogonality violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn kernel_api_and_proxy_enforce_vault_ref_error_redaction() {
+    let root = workspace_root();
+    let api_dir = root.join("crates/cardo-kernel/src/api");
+    let proxy_dir = root.join("crates/cardo-kernel/src/proxy");
+
+    let mut files = collect_rs_files(&api_dir);
+    files.extend(collect_rs_files(&proxy_dir));
+    assert!(
+        !files.is_empty(),
+        "expected files in kernel api/ and proxy/"
+    );
+
+    let mut violations = Vec::new();
+    let mut saw_fail_closed_static_err = false;
+
+    for path in files {
+        let rel = path
+            .strip_prefix(&root)
+            .expect("relative path")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let content = std::fs::read_to_string(&path).expect("read kernel api/proxy source");
+        let (file_violations, saw_static) = scan_kernel_redaction_violations(&rel, &content);
+        violations.extend(file_violations);
+        saw_fail_closed_static_err |= saw_static;
+    }
+
+    assert!(
+        saw_fail_closed_static_err,
+        "expected static fail_closed_not_found in crates/cardo-kernel/src/api/mod.rs"
+    );
+    assert!(
+        violations.is_empty(),
+        "Kernel vault_ref error redaction violations:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn architecture_scanners_catch_multiline_relative_reexport_and_literal_brace_bypasses() {
+    // 1. Multi-line rustfmt grouped `use crate::{ ... }` cross-slot import
+    let multiline_group = r#"
+use crate::{
+    snippets::AiPipeSnippetContext,
+    ai_pipe::DefaultAiPipe,
+};
+"#;
+    assert!(
+        !scan_bagua_slot_violations("control_mcp", "synthetic.rs", multiline_group).is_empty(),
+        "must catch multi-line grouped cross-slot import"
+    );
+
+    // 2. Relative `super::` and `super::super::` sibling imports
+    assert!(
+        !scan_bagua_slot_violations(
+            "control_mcp",
+            "synthetic.rs",
+            "use super::ai_pipe::evaluate_tool_policy;"
+        )
+        .is_empty(),
+        "must catch super::<sibling> import"
+    );
+    assert!(
+        !scan_bagua_slot_violations(
+            "identity",
+            "synthetic.rs",
+            "use super::super::vault_ref::DefaultVaultRef;"
+        )
+        .is_empty(),
+        "must catch super::super::<sibling> import"
+    );
+
+    // 3. Crate-root `Default<Slot>` re-export bypass
+    assert!(
+        !scan_bagua_slot_violations("control_mcp", "synthetic.rs", "use crate::DefaultAiPipe;")
+            .is_empty(),
+        "must catch crate::Default<Slot> re-export bypass"
+    );
+
+    // 4. Unbalanced braces inside string/char literals inside #[cfg(test)] must NOT swallow production code below
+    let test_with_braces_then_prod_violation = r##"
+#[cfg(test)]
+mod tests {
+    use crate::vault_ref::DefaultVaultRef;
+    fn brace_literals() {
+        let _a = "}}}}}}";
+        let _b = r#"{{{"#;
+        let _c = '}';
+        let _d = '{';
+    }
+}
+
+pub fn prod_after_tests() {
+    let _leak = crate::DefaultAiPipe;
+}
+"##;
+    assert!(
+        !scan_bagua_slot_violations(
+            "control_mcp",
+            "synthetic.rs",
+            test_with_braces_then_prod_violation
+        )
+        .is_empty(),
+        "must catch production violation after #[cfg(test)] block with brace literals"
+    );
+
+    // 5. Same test block WITHOUT production violation must pass cleanly
+    let clean_with_brace_literals = r##"
+#[cfg(test)]
+mod tests {
+    use crate::vault_ref::DefaultVaultRef;
+    fn brace_literals() {
+        let _a = "}}}}}}";
+        let _b = r#"{{{"#;
+        let _c = '}';
+        let _d = '{';
+    }
+}
+
+pub fn prod_clean() -> &'static str {
+    "mentions DefaultAiPipe only inside a string literal"
+}
+"##;
+    assert!(
+        scan_bagua_slot_violations("control_mcp", "synthetic.rs", clean_with_brace_literals)
+            .is_empty(),
+        "must ignore #[cfg(test)] with brace literals and string literals"
+    );
+
+    // 6. Multi-line `ApiEnvelope::<...>::\n    err(` bypass in kernel api/proxy
+    let multiline_api_err = r#"
+pub fn bad_handler() {
+    let _ = ApiEnvelope::<Vec<String>>::
+        err("code", ErrorClass::Internal, "unredacted");
+}
+"#;
+    let (redaction_violations, _) =
+        scan_kernel_redaction_violations("crates/cardo-kernel/src/api/admin.rs", multiline_api_err);
+    assert!(
+        !redaction_violations.is_empty(),
+        "must catch multi-line ApiEnvelope::<...>::err bypass"
+    );
+}

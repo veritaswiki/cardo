@@ -459,4 +459,37 @@ mod tests {
         );
         assert!(after.entries[0].message.contains("[REDACTED_CUSTOM]"));
     }
+
+    #[test]
+    fn builtin_manifests_all_satisfy_slot_capability_ceilings() {
+        let cfg = CardoConfig::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mods = build_default_modules(&cfg, dir.path().to_path_buf()).unwrap();
+        let reg = mods.registry();
+
+        let manifests = [
+            (SlotKind::Identity, reg.identity.active_manifest()),
+            (SlotKind::VaultRef, reg.vault_ref.active_manifest()),
+            (SlotKind::Ingress, reg.ingress.active_manifest()),
+            (SlotKind::Mesh, reg.mesh.active_manifest()),
+            (SlotKind::AiPipe, reg.ai_pipe.active_manifest()),
+            (SlotKind::Portal, reg.portal.active_manifest()),
+            (SlotKind::Ledger, reg.ledger.active_manifest()),
+            (SlotKind::ControlMcp, reg.control_mcp.active_manifest()),
+        ];
+        assert_eq!(manifests.len(), SlotKind::all().len());
+
+        for (expected_slot, manifest) in manifests {
+            assert_eq!(manifest.slot, expected_slot);
+            assert!(manifest.builtin);
+            assert!(!manifest.capabilities.is_empty());
+            crate::sandbox::validate_slot_capabilities(expected_slot, &manifest.capabilities)
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "builtin manifest '{}' violated capability ceiling for {:?}: {e}",
+                        manifest.id, expected_slot
+                    )
+                });
+        }
+    }
 }

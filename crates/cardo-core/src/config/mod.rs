@@ -23,7 +23,10 @@ use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// custom header name.
+/// Builds the upstream authentication `(header_name, header_value)` pair for the
+/// configured [`UpstreamAuthMode`], trimming blank inputs and defaulting to
+/// `Authorization` (`Bearer <secret>`) or `X-Api-Key` when no custom header name
+/// is configured.
 pub fn build_upstream_auth_header(
     auth_mode: UpstreamAuthMode,
     auth_header: Option<&str>,

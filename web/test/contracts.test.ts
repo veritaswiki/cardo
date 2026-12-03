@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   CardoApiError,
@@ -29,18 +32,89 @@ import {
 } from "../src/lib/format.ts";
 import type {
   AiConnectSnapshot,
+  AiPipeProfileView,
+  AlertBannerItem,
   ApiEnvelope,
+  ApiError,
   ApplyReceipt,
+  Capability,
+  ClientSnippetBundle,
+  ConfigDiff,
+  ConfigDiffChange,
+  ConfigDiffEntry,
+  ControlPlanSummary,
   DiagnosticBundle,
+  DiskUsageView,
+  ErrorClass,
+  ExposureKind,
+  HealthStatus,
   HealthzResponse,
   HubSnapshot,
+  IngressRouteView,
+  LogEntry,
   LogsResponse,
+  ModelContractView,
   ModuleStatusView,
   NetworkSnapshot,
+  NodeSource,
+  NodeStatus,
   PlanReceipt,
+  PortalAccessBadge,
+  PortalGroupView,
+  PortalServiceView,
   RollbackReceipt,
+  ServiceUnitStatus,
+  Severity,
+  SlotHealth,
+  SlotKind,
+  SlotLifecycleState,
+  StreamEvent,
+  StreamKind,
+  TailscaleExposure,
   UpdateStatusView,
 } from "../src/types/cardo.ts";
+
+const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
+const FIXTURES_PATH = path.resolve(THIS_DIR, "../../contracts/wire-fixtures.json");
+
+interface WireFixturesFile {
+  envelopes: {
+    healthz: ApiEnvelope<HealthzResponse>;
+    hub: ApiEnvelope<HubSnapshot>;
+    network: ApiEnvelope<NetworkSnapshot>;
+    ai_connect: ApiEnvelope<AiConnectSnapshot>;
+    logs: ApiEnvelope<LogsResponse>;
+    diagnostics: ApiEnvelope<DiagnosticBundle>;
+    modules: ApiEnvelope<ModuleStatusView[]>;
+    update_status: ApiEnvelope<UpdateStatusView>;
+    control_plan: ApiEnvelope<PlanReceipt>;
+    control_apply_ok: ApiEnvelope<ApplyReceipt>;
+    control_apply_422_rollback: ApiEnvelope<ApplyReceipt>;
+    control_rollback: ApiEnvelope<RollbackReceipt>;
+    api_error: ApiEnvelope<null>;
+  };
+  enums: {
+    severity: string[];
+    health_status: string[];
+    stream_kind: string[];
+    error_class: string[];
+    exposure_kind: string[];
+    node_source: string[];
+    portal_access_badge: string[];
+    slot_kind: string[];
+    capability: string[];
+    slot_health: unknown[];
+    slot_lifecycle_state: string[];
+  };
+  probe_acks: {
+    heartbeat_ack: ApiEnvelope<{ accepted: boolean; node_id: string }>;
+    logs_ack: ApiEnvelope<{ ingested: number; node_id: string }>;
+  };
+}
+
+const FIXTURES = JSON.parse(
+  fs.readFileSync(FIXTURES_PATH, "utf8"),
+) as WireFixturesFile;
 
 function makeMockFetch(
   status: number,
@@ -56,273 +130,694 @@ function makeMockFetch(
   };
 }
 
-const SAMPLE_TS = "2026-12-03T14:50:00Z";
+function assertExactKeys<T extends object>(
+  value: unknown,
+  keyMap: Record<keyof T, true>,
+  label: string,
+): asserts value is T {
+  expect(
+    typeof value === "object" && value !== null && !Array.isArray(value),
+    `${label} must be a JSON object`,
+  ).toBe(true);
+  const actualKeys = Object.keys(value as Record<string, unknown>).sort();
+  const expectedKeys = Object.keys(keyMap).sort();
+  expect(actualKeys, `Rust↔TS field drift detected in ${label}`).toEqual(
+    expectedKeys,
+  );
+}
 
-const SAMPLE_MODULES: ModuleStatusView[] = [
-  {
-    slot: "identity",
-    module_id: "cardo-builtin-identity",
-    version: "0.1.0",
-    builtin: true,
-    state: "active",
-    health: { status: "healthy" },
-    inflight: 0,
-    capabilities: ["read_config", "read_secrets_ref"],
-    last_switched_at: null,
-  },
-  {
-    slot: "ai_pipe",
-    module_id: "cardo-builtin-ai-pipe",
-    version: "0.1.0",
-    builtin: true,
-    state: "active",
-    health: { status: "degraded", reason: "upstream latency elevated" },
-    inflight: 2,
-    capabilities: ["inspect_traffic", "modify_headers", "enforce_tool_policy"],
-    last_switched_at: SAMPLE_TS,
-  },
-];
+function assertExactEnumVariants<T extends string>(
+  actual: readonly string[],
+  variantMap: Record<T, true>,
+  label: string,
+): void {
+  const expected = Object.keys(variantMap).sort();
+  const sortedActual = [...actual].sort();
+  expect(sortedActual, `Rust↔TS enum drift detected in ${label}`).toEqual(
+    expected,
+  );
+}
 
-const SAMPLE_UPDATE: UpdateStatusView = {
-  current_version: "0.1.0",
-  latest_version: null,
-  update_available: false,
-  state: "idle",
-  idle_gate_allowed: false,
-  defer_reasons: ["outside_idle_window"],
-  last_checked_at: SAMPLE_TS,
+// ---------------------------------------------------------------------------
+// Compile-time exhaustive key maps for EVERY wire DTO in web/src/types/cardo.ts
+// ---------------------------------------------------------------------------
+
+const API_ENVELOPE_KEYS: Record<keyof ApiEnvelope<unknown>, true> = {
+  ok: true,
+  ts: true,
+  data: true,
+  error: true,
+  warnings: true,
+};
+
+const API_ERROR_KEYS: Record<keyof ApiError, true> = {
+  code: true,
+  err_class: true,
+  message: true,
+};
+
+const HEALTHZ_KEYS: Record<keyof HealthzResponse, true> = {
+  status: true,
+  version: true,
+  active_streams: true,
+  dropped_events: true,
+  rss_kib: true,
+  modules_healthy: true,
+  idle_gate_ready: true,
+};
+
+const STREAM_EVENT_KEYS: Record<keyof StreamEvent, true> = {
+  ts: true,
+  req_id: true,
+  source: true,
+  endpoint_id: true,
+  kind: true,
+  severity: true,
+  status: true,
+  err_class: true,
+  ttft_ms: true,
+  total_ms: true,
+  bytes: true,
+  redacted_summary: true,
+};
+
+const MODULE_STATUS_KEYS: Record<keyof ModuleStatusView, true> = {
+  slot: true,
+  module_id: true,
+  version: true,
+  builtin: true,
+  state: true,
+  health: true,
+  inflight: true,
+  capabilities: true,
+  last_switched_at: true,
+};
+
+const UPDATE_STATUS_KEYS: Record<keyof UpdateStatusView, true> = {
+  current_version: true,
+  latest_version: true,
+  update_available: true,
+  state: true,
+  idle_gate_allowed: true,
+  defer_reasons: true,
+  last_checked_at: true,
   backup_available: true,
 };
 
-const SAMPLE_HUB: HubSnapshot = {
-  version: "0.1.0",
-  generated_at: SAMPLE_TS,
-  overall: "ok",
-  active_streams: 3,
-  dropped_events: 0,
-  alerts: [],
-  groups: [
-    {
-      id: "ai-infra",
-      title: "AI Infrastructure",
-      services: [
-        {
-          id: "nmem-ui",
-          name: "Memory Store",
-          group: "ai-infra",
-          url: "http://127.0.0.1:14242",
-          fallback_url: "https://mem.cardo.example",
-          access_badge: "local_loopback",
-          health: "healthy",
-          latency_ms: 8,
-          issue_badge: null,
-          endpoint_id: "nmem-local",
-        },
-      ],
-    },
-  ],
-  modules: SAMPLE_MODULES,
-  update: SAMPLE_UPDATE,
+const ALERT_BANNER_KEYS: Record<keyof AlertBannerItem, true> = {
+  id: true,
+  severity: true,
+  source: true,
+  title: true,
+  detail: true,
+  ts: true,
 };
 
-const SAMPLE_NETWORK: NetworkSnapshot = {
-  generated_at: SAMPLE_TS,
+const PORTAL_SERVICE_KEYS: Record<keyof PortalServiceView, true> = {
+  id: true,
+  name: true,
+  group: true,
+  url: true,
+  fallback_url: true,
+  access_badge: true,
+  health: true,
+  latency_ms: true,
+  issue_badge: true,
+  endpoint_id: true,
+};
+
+const PORTAL_GROUP_KEYS: Record<keyof PortalGroupView, true> = {
+  id: true,
+  title: true,
+  services: true,
+};
+
+const HUB_SNAPSHOT_KEYS: Record<keyof HubSnapshot, true> = {
+  version: true,
+  generated_at: true,
+  overall: true,
+  active_streams: true,
+  dropped_events: true,
+  alerts: true,
+  groups: true,
+  modules: true,
+  update: true,
+};
+
+const DISK_USAGE_KEYS: Record<keyof DiskUsageView, true> = {
+  mount: true,
+  filesystem: true,
+  total_gib: true,
+  used_gib: true,
+  avail_gib: true,
+  used_pct: true,
+  severity: true,
+};
+
+const SERVICE_UNIT_KEYS: Record<keyof ServiceUnitStatus, true> = {
+  name: true,
+  scope: true,
+  active: true,
+  state: true,
+  memory_mib: true,
+  latency_ms: true,
+};
+
+const NODE_STATUS_KEYS: Record<keyof NodeStatus, true> = {
+  id: true,
+  display_name: true,
+  role: true,
+  source: true,
+  reachable: true,
+  tailscale_ip: true,
+  tailscale_relay: true,
+  rtt_ms: true,
+  cpu_cores: true,
+  cpu_user_pct: true,
+  cpu_system_pct: true,
+  cpu_steal_pct: true,
+  load_1m: true,
+  mem_used_mib: true,
+  mem_total_mib: true,
+  uptime_secs: true,
+  disks: true,
+  services: true,
+  rss_kib: true,
+  last_seen: true,
+  error: true,
+};
+
+const INGRESS_ROUTE_KEYS: Record<keyof IngressRouteView, true> = {
+  id: true,
+  public_host: true,
+  path_prefix: true,
+  exposure: true,
+  auth_mode: true,
+  target: true,
+  health: true,
+  latency_ms: true,
+  track: true,
+};
+
+const TAILSCALE_EXPOSURE_KEYS: Record<keyof TailscaleExposure, true> = {
+  port: true,
+  exposure: true,
+  protocol: true,
+  target: true,
+  dns_name: true,
+  note: true,
+};
+
+const NETWORK_SNAPSHOT_KEYS: Record<keyof NetworkSnapshot, true> = {
+  generated_at: true,
   tailscale_online: true,
-  tailscale_self_ip: "100.64.0.10",
-  nodes: [
-    {
-      id: "hub-main",
-      display_name: "Hub Main",
-      role: "hub",
-      source: "local",
-      reachable: true,
-      tailscale_ip: "100.64.0.10",
-      tailscale_relay: null,
-      rtt_ms: 0.4,
-      cpu_cores: 4,
-      cpu_user_pct: 6.2,
-      cpu_system_pct: 1.8,
-      cpu_steal_pct: 0.3,
-      load_1m: 0.42,
-      mem_used_mib: 1420,
-      mem_total_mib: 8192,
-      uptime_secs: 93600,
-      disks: [
-        {
-          mount: "/",
-          filesystem: "/dev/vda1",
-          total_gib: 80.0,
-          used_gib: 24.5,
-          avail_gib: 55.5,
-          used_pct: 31,
-          severity: "ok",
-        },
-      ],
-      services: [
-        {
-          name: "cardo",
-          scope: "user",
-          active: true,
-          state: "active",
-          memory_mib: 22.4,
-          latency_ms: 2,
-        },
-      ],
-      rss_kib: 22938,
-      last_seen: SAMPLE_TS,
-      error: null,
-    },
-  ],
-  ingress_routes: [
-    {
-      id: "mem-primary",
-      public_host: "mem.cardo.example",
-      path_prefix: "/mcp",
-      exposure: "cloudflare_public",
-      auth_mode: "amp_jwt",
-      target: "http://127.0.0.1:18080",
-      health: "healthy",
-      latency_ms: 14,
-      track: "primary",
-    },
-  ],
-  tailscale_exposures: [
-    {
-      port: 18080,
-      exposure: "tailnet_only",
-      protocol: "https",
-      target: "http://127.0.0.1:18080",
-      dns_name: "hub-main.cardo.example",
-      note: "Cardo private hub",
-    },
-  ],
+  tailscale_self_ip: true,
+  nodes: true,
+  ingress_routes: true,
+  tailscale_exposures: true,
 };
 
-const SAMPLE_AI_CONNECT: AiConnectSnapshot = {
-  generated_at: SAMPLE_TS,
-  mcp_profiles: [
-    {
-      id: "nmem-ro",
-      path: "/mcp/nmem/ro",
-      upstream_id: "nmem-local",
-      auth_scheme: "amp_jwt",
-      read_only: true,
-      upstream_tool_count: 101,
-      exposed_tool_count: 12,
-      allow_tools: ["memory_search", "memory_get"],
-      deny_tools: ["memory_delete"],
-      strip_headers: ["x-nmem-space-protocol"],
-      inject_headers: { "x-nowledge-tool-schema-profile": "google_genai" },
-      max_response_bytes: 262144,
-      health: "healthy",
-    },
-  ],
-  model_contracts: [
-    {
-      alias: "cardo/reasoner-high",
-      upstream_id: "model-gateway-local",
-      upstream_model: "example-reasoner-v4",
-      context_window: 200000,
-      max_output_tokens: 16384,
-      allowed_efforts: ["low", "medium", "high"],
-      denied_efforts: ["xhigh"],
-      rpm_limit: 30,
-      daily_budget_usd: 15.0,
-      enabled: true,
-      phase_note: "Phase 2 north-bound logical model contract",
-    },
-  ],
-  client_snippets: [
-    {
-      client: "generic-mcp",
-      label: "Generic MCP",
-      transport: "streamable_http",
-      endpoint_url: "https://mem.cardo.example/mcp/nmem/ro",
-      snippet: '{"url":"https://mem.cardo.example/mcp/nmem/ro"}',
-      notes: ["Injects safe schema profile header automatically."],
-    },
-  ],
-  recent_plans: [
-    {
-      plan_id: "plan-20261203-01",
-      created_at: SAMPLE_TS,
-      status: "applied",
-      summary: "Added nmem-ro profile",
-      added_count: 1,
-      removed_count: 0,
-      changed_count: 2,
-      config_sha256: "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
-    },
-  ],
-  control_mcp_path: "/cardo/mcp",
+const AI_PIPE_PROFILE_KEYS: Record<keyof AiPipeProfileView, true> = {
+  id: true,
+  path: true,
+  upstream_id: true,
+  auth_scheme: true,
+  read_only: true,
+  upstream_tool_count: true,
+  exposed_tool_count: true,
+  allow_tools: true,
+  deny_tools: true,
+  strip_headers: true,
+  inject_headers: true,
+  max_response_bytes: true,
+  health: true,
+};
+
+const MODEL_CONTRACT_KEYS: Record<keyof ModelContractView, true> = {
+  alias: true,
+  upstream_id: true,
+  upstream_model: true,
+  context_window: true,
+  max_output_tokens: true,
+  allowed_efforts: true,
+  denied_efforts: true,
+  rpm_limit: true,
+  daily_budget_usd: true,
+  enabled: true,
+  phase_note: true,
+};
+
+const CONTROL_PLAN_SUMMARY_KEYS: Record<keyof ControlPlanSummary, true> = {
+  plan_id: true,
+  created_at: true,
+  status: true,
+  summary: true,
+  added_count: true,
+  removed_count: true,
+  changed_count: true,
+  config_sha256: true,
+};
+
+const CLIENT_SNIPPET_KEYS: Record<keyof ClientSnippetBundle, true> = {
+  client: true,
+  label: true,
+  transport: true,
+  endpoint_url: true,
+  snippet: true,
+  notes: true,
+};
+
+const AI_CONNECT_SNAPSHOT_KEYS: Record<keyof AiConnectSnapshot, true> = {
+  generated_at: true,
+  mcp_profiles: true,
+  model_contracts: true,
+  client_snippets: true,
+  recent_plans: true,
+  control_mcp_path: true,
   can_rollback: true,
 };
 
-const SAMPLE_LOGS: LogsResponse = {
-  generated_at: SAMPLE_TS,
-  total_matched: 2,
-  truncated: false,
-  available_sources: ["ai_pipe", "cardo", "edge-relay-1"],
-  entries: [
-    {
-      id: 101,
-      ts: SAMPLE_TS,
-      req_id: "req-abc123",
-      source: "ai_pipe",
-      node_id: "hub-main",
-      service: "cardo",
-      kind: "gateway_pulse",
-      severity: "warn",
-      status: 403,
-      err_class: "policy_blocked",
-      ttft_ms: 4,
-      total_ms: 5,
-      bytes: 192,
-      message: "POST /mcp/nmem/ro blocked write tool memory_delete",
-    },
-  ],
+const CONFIG_DIFF_ENTRY_KEYS: Record<keyof ConfigDiffEntry, true> = {
+  path: true,
+  value: true,
 };
 
-const SAMPLE_DIAGNOSTICS: DiagnosticBundle = {
-  generated_at: SAMPLE_TS,
-  cardo_version: "0.1.0",
-  overall: "ok",
-  active_streams: 1,
-  dropped_events: 0,
-  config_sha256: "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
-  alerts: [],
-  nodes: SAMPLE_NETWORK.nodes,
-  modules: SAMPLE_MODULES,
-  recent_errors: SAMPLE_LOGS.entries,
-  recent_pulses: [
-    {
-      ts: SAMPLE_TS,
-      req_id: "req-abc123",
-      source: "ai_pipe",
-      endpoint_id: "nmem-local",
-      kind: "gateway_pulse",
-      severity: "ok",
-      status: 200,
-      err_class: "none",
-      ttft_ms: 12,
-      total_ms: 34,
-      bytes: 512,
-      redacted_summary: "POST /mcp/nmem/ro -> 200 (stripped x-nmem-space-protocol)",
-    },
-  ],
+const CONFIG_DIFF_CHANGE_KEYS: Record<keyof ConfigDiffChange, true> = {
+  path: true,
+  before: true,
+  after: true,
 };
 
-describe("ApiEnvelope & wire contract parsing", () => {
-  it("unwraps valid ApiEnvelope with warnings", () => {
-    const env: ApiEnvelope<HubSnapshot> = {
+const CONFIG_DIFF_KEYS: Record<keyof ConfigDiff, true> = {
+  added: true,
+  removed: true,
+  changed: true,
+  valid: true,
+  errors: true,
+  warnings: true,
+  old_sha256: true,
+  new_sha256: true,
+};
+
+const PLAN_RECEIPT_KEYS: Record<keyof PlanReceipt, true> = {
+  plan_id: true,
+  created_at: true,
+  expires_at: true,
+  diff: true,
+  proposed_sha256: true,
+};
+
+const APPLY_RECEIPT_KEYS: Record<keyof ApplyReceipt, true> = {
+  plan_id: true,
+  applied_at: true,
+  backup_path: true,
+  old_sha256: true,
+  new_sha256: true,
+  rolled_back_on_error: true,
+};
+
+const ROLLBACK_RECEIPT_KEYS: Record<keyof RollbackReceipt, true> = {
+  rolled_back_at: true,
+  restored_from: true,
+  restored_sha256: true,
+};
+
+const LOG_ENTRY_KEYS: Record<keyof LogEntry, true> = {
+  id: true,
+  ts: true,
+  req_id: true,
+  source: true,
+  node_id: true,
+  service: true,
+  kind: true,
+  severity: true,
+  status: true,
+  err_class: true,
+  ttft_ms: true,
+  total_ms: true,
+  bytes: true,
+  message: true,
+};
+
+const LOGS_RESPONSE_KEYS: Record<keyof LogsResponse, true> = {
+  generated_at: true,
+  total_matched: true,
+  truncated: true,
+  available_sources: true,
+  entries: true,
+};
+
+const DIAGNOSTIC_BUNDLE_KEYS: Record<keyof DiagnosticBundle, true> = {
+  generated_at: true,
+  cardo_version: true,
+  overall: true,
+  active_streams: true,
+  dropped_events: true,
+  config_sha256: true,
+  alerts: true,
+  nodes: true,
+  modules: true,
+  recent_errors: true,
+  recent_pulses: true,
+};
+
+interface ProbeHeartbeatAck {
+  accepted: boolean;
+  node_id: string;
+}
+
+interface ProbeLogsAck {
+  ingested: number;
+  node_id: string;
+}
+
+const PROBE_HEARTBEAT_ACK_KEYS: Record<keyof ProbeHeartbeatAck, true> = {
+  accepted: true,
+  node_id: true,
+};
+
+const PROBE_LOGS_ACK_KEYS: Record<keyof ProbeLogsAck, true> = {
+  ingested: true,
+  node_id: true,
+};
+
+// ---------------------------------------------------------------------------
+// Bidirectional Rust <-> TypeScript Golden Wire Contract Lock Tests
+// ---------------------------------------------------------------------------
+
+describe("Rust <-> TypeScript golden wire contract lock (contracts/wire-fixtures.json)", () => {
+  it("locks EVERY shared enum variant bidirectionally against Rust golden fixtures", () => {
+    const SEVERITY_VARIANTS: Record<Severity, true> = {
       ok: true,
-      ts: SAMPLE_TS,
-      data: SAMPLE_HUB,
-      error: null,
-      warnings: ["update publisher pubkey not configured"],
+      warn: true,
+      critical: true,
+      unknown: true,
+    };
+    const HEALTH_STATUS_VARIANTS: Record<HealthStatus, true> = {
+      healthy: true,
+      degraded: true,
+      unhealthy: true,
+      unknown: true,
+    };
+    const STREAM_KIND_VARIANTS: Record<StreamKind, true> = {
+      systemd_log: true,
+      file_log: true,
+      probe_log: true,
+      gateway_pulse: true,
+      audit_event: true,
+    };
+    const ERROR_CLASS_VARIANTS: Record<ErrorClass, true> = {
+      none: true,
+      auth_denied: true,
+      policy_blocked: true,
+      bad_header: true,
+      upstream_timeout: true,
+      upstream_error: true,
+      rate_limited: true,
+      budget_exceeded: true,
+      truncated: true,
+      config_invalid: true,
+      internal: true,
+    };
+    const EXPOSURE_KIND_VARIANTS: Record<ExposureKind, true> = {
+      cloudflare_public: true,
+      tailscale_funnel: true,
+      tailnet_only: true,
+      loopback: true,
+      lan: true,
+    };
+    const NODE_SOURCE_VARIANTS: Record<NodeSource, true> = {
+      local: true,
+      probe: true,
+      tailscale: true,
+      inventory: true,
+    };
+    const PORTAL_ACCESS_BADGE_VARIANTS: Record<PortalAccessBadge, true> = {
+      local_loopback: true,
+      tailnet_direct: true,
+      cloudflare_public: true,
+      offline: true,
+    };
+    const SLOT_KIND_VARIANTS: Record<SlotKind, true> = {
+      identity: true,
+      vault_ref: true,
+      ingress: true,
+      mesh: true,
+      ai_pipe: true,
+      portal: true,
+      ledger: true,
+      control_mcp: true,
+    };
+    const CAPABILITY_VARIANTS: Record<Capability, true> = {
+      read_config: true,
+      propose_config: true,
+      apply_config: true,
+      read_secrets_ref: true,
+      read_telemetry: true,
+      read_logs: true,
+      write_logs: true,
+      inspect_traffic: true,
+      modify_headers: true,
+      enforce_tool_policy: true,
+      route_models: true,
+      network_probe: true,
+      read_tailscale: true,
+      manage_update: true,
+    };
+    const SLOT_LIFECYCLE_VARIANTS: Record<SlotLifecycleState, true> = {
+      active: true,
+      staging: true,
+      draining: true,
+      rolled_back: true,
+      disabled: true,
     };
 
-    const unwrapped = unwrapEnvelope<HubSnapshot>(env, 200);
+    assertExactEnumVariants(FIXTURES.enums.severity, SEVERITY_VARIANTS, "Severity");
+    assertExactEnumVariants(
+      FIXTURES.enums.health_status,
+      HEALTH_STATUS_VARIANTS,
+      "HealthStatus",
+    );
+    assertExactEnumVariants(FIXTURES.enums.stream_kind, STREAM_KIND_VARIANTS, "StreamKind");
+    assertExactEnumVariants(FIXTURES.enums.error_class, ERROR_CLASS_VARIANTS, "ErrorClass");
+    assertExactEnumVariants(
+      FIXTURES.enums.exposure_kind,
+      EXPOSURE_KIND_VARIANTS,
+      "ExposureKind",
+    );
+    assertExactEnumVariants(FIXTURES.enums.node_source, NODE_SOURCE_VARIANTS, "NodeSource");
+    assertExactEnumVariants(
+      FIXTURES.enums.portal_access_badge,
+      PORTAL_ACCESS_BADGE_VARIANTS,
+      "PortalAccessBadge",
+    );
+    assertExactEnumVariants(FIXTURES.enums.slot_kind, SLOT_KIND_VARIANTS, "SlotKind");
+    assertExactEnumVariants(FIXTURES.enums.capability, CAPABILITY_VARIANTS, "Capability");
+    assertExactEnumVariants(
+      FIXTURES.enums.slot_lifecycle_state,
+      SLOT_LIFECYCLE_VARIANTS,
+      "SlotLifecycleState",
+    );
+
+    // Exhaustive tagged SlotHealth check covering all 3 discriminated variants.
+    const SLOT_HEALTH_STATUSES: Record<SlotHealth["status"], true> = {
+      healthy: true,
+      degraded: true,
+      unhealthy: true,
+    };
+    const seenHealthStatuses: string[] = [];
+    for (const rawHealth of FIXTURES.enums.slot_health) {
+      expect(typeof rawHealth === "object" && rawHealth !== null).toBe(true);
+      const h = rawHealth as SlotHealth;
+      seenHealthStatuses.push(h.status);
+      if (h.status === "healthy") {
+        expect(Object.keys(h).sort()).toEqual(["status"]);
+      } else {
+        expect(Object.keys(h).sort()).toEqual(["reason", "status"]);
+        expect(typeof h.reason).toBe("string");
+      }
+    }
+    assertExactEnumVariants(seenHealthStatuses, SLOT_HEALTH_STATUSES, "SlotHealth.status");
+  });
+
+  it("locks EVERY wire DTO interface field-for-field against Rust golden fixtures", () => {
+    const env = FIXTURES.envelopes;
+
+    // Validate top-level ApiEnvelope shape on every fixture
+    for (const [name, envelope] of Object.entries(env)) {
+      assertExactKeys<ApiEnvelope<unknown>>(
+        envelope,
+        API_ENVELOPE_KEYS,
+        `envelopes.${name}`,
+      );
+      if (envelope.error !== null) {
+        assertExactKeys<ApiError>(envelope.error, API_ERROR_KEYS, `envelopes.${name}.error`);
+      }
+    }
+
+    // HealthzResponse
+    assertExactKeys<HealthzResponse>(env.healthz.data, HEALTHZ_KEYS, "HealthzResponse");
+
+    // HubSnapshot + nested DTOs
+    assertExactKeys<HubSnapshot>(env.hub.data, HUB_SNAPSHOT_KEYS, "HubSnapshot");
+    assertExactKeys<AlertBannerItem>(env.hub.data.alerts[0], ALERT_BANNER_KEYS, "AlertBannerItem");
+    assertExactKeys<PortalGroupView>(env.hub.data.groups[0], PORTAL_GROUP_KEYS, "PortalGroupView");
+    assertExactKeys<PortalServiceView>(
+      env.hub.data.groups[0]?.services[0],
+      PORTAL_SERVICE_KEYS,
+      "PortalServiceView",
+    );
+    assertExactKeys<ModuleStatusView>(env.hub.data.modules[0], MODULE_STATUS_KEYS, "ModuleStatusView");
+    assertExactKeys<UpdateStatusView>(env.hub.data.update, UPDATE_STATUS_KEYS, "UpdateStatusView");
+
+    // NetworkSnapshot + nested DTOs
+    assertExactKeys<NetworkSnapshot>(env.network.data, NETWORK_SNAPSHOT_KEYS, "NetworkSnapshot");
+    assertExactKeys<NodeStatus>(env.network.data.nodes[0], NODE_STATUS_KEYS, "NodeStatus");
+    assertExactKeys<DiskUsageView>(
+      env.network.data.nodes[0]?.disks[0],
+      DISK_USAGE_KEYS,
+      "DiskUsageView",
+    );
+    assertExactKeys<ServiceUnitStatus>(
+      env.network.data.nodes[0]?.services[0],
+      SERVICE_UNIT_KEYS,
+      "ServiceUnitStatus",
+    );
+    assertExactKeys<IngressRouteView>(
+      env.network.data.ingress_routes[0],
+      INGRESS_ROUTE_KEYS,
+      "IngressRouteView",
+    );
+    assertExactKeys<TailscaleExposure>(
+      env.network.data.tailscale_exposures[0],
+      TAILSCALE_EXPOSURE_KEYS,
+      "TailscaleExposure",
+    );
+
+    // AiConnectSnapshot + nested DTOs
+    assertExactKeys<AiConnectSnapshot>(
+      env.ai_connect.data,
+      AI_CONNECT_SNAPSHOT_KEYS,
+      "AiConnectSnapshot",
+    );
+    assertExactKeys<AiPipeProfileView>(
+      env.ai_connect.data.mcp_profiles[0],
+      AI_PIPE_PROFILE_KEYS,
+      "AiPipeProfileView",
+    );
+    assertExactKeys<ModelContractView>(
+      env.ai_connect.data.model_contracts[0],
+      MODEL_CONTRACT_KEYS,
+      "ModelContractView",
+    );
+    assertExactKeys<ClientSnippetBundle>(
+      env.ai_connect.data.client_snippets[0],
+      CLIENT_SNIPPET_KEYS,
+      "ClientSnippetBundle",
+    );
+    assertExactKeys<ControlPlanSummary>(
+      env.ai_connect.data.recent_plans[0],
+      CONTROL_PLAN_SUMMARY_KEYS,
+      "ControlPlanSummary",
+    );
+
+    // LogsResponse + LogEntry
+    assertExactKeys<LogsResponse>(env.logs.data, LOGS_RESPONSE_KEYS, "LogsResponse");
+    assertExactKeys<LogEntry>(env.logs.data.entries[0], LOG_ENTRY_KEYS, "LogEntry");
+
+    // DiagnosticBundle + StreamEvent
+    assertExactKeys<DiagnosticBundle>(
+      env.diagnostics.data,
+      DIAGNOSTIC_BUNDLE_KEYS,
+      "DiagnosticBundle",
+    );
+    assertExactKeys<StreamEvent>(
+      env.diagnostics.data.recent_pulses[0],
+      STREAM_EVENT_KEYS,
+      "StreamEvent",
+    );
+
+    // Modules & Update Status endpoints
+    assertExactKeys<ModuleStatusView>(
+      env.modules.data?.[0],
+      MODULE_STATUS_KEYS,
+      "modules[0]",
+    );
+    assertExactKeys<UpdateStatusView>(
+      env.update_status.data,
+      UPDATE_STATUS_KEYS,
+      "update_status",
+    );
+
+    // Control Plane receipts & ConfigDiff
+    assertExactKeys<PlanReceipt>(env.control_plan.data, PLAN_RECEIPT_KEYS, "PlanReceipt");
+    assertExactKeys<ConfigDiff>(env.control_plan.data.diff, CONFIG_DIFF_KEYS, "ConfigDiff");
+    assertExactKeys<ConfigDiffEntry>(
+      env.control_plan.data.diff.added[0],
+      CONFIG_DIFF_ENTRY_KEYS,
+      "ConfigDiffEntry(added)",
+    );
+    assertExactKeys<ConfigDiffEntry>(
+      env.control_plan.data.diff.removed[0],
+      CONFIG_DIFF_ENTRY_KEYS,
+      "ConfigDiffEntry(removed)",
+    );
+    assertExactKeys<ConfigDiffChange>(
+      env.control_plan.data.diff.changed[0],
+      CONFIG_DIFF_CHANGE_KEYS,
+      "ConfigDiffChange",
+    );
+    assertExactKeys<ApplyReceipt>(
+      env.control_apply_ok.data,
+      APPLY_RECEIPT_KEYS,
+      "ApplyReceipt(ok)",
+    );
+    assertExactKeys<ApplyReceipt>(
+      env.control_apply_422_rollback.data,
+      APPLY_RECEIPT_KEYS,
+      "ApplyReceipt(422 rollback)",
+    );
+    assertExactKeys<RollbackReceipt>(
+      env.control_rollback.data,
+      ROLLBACK_RECEIPT_KEYS,
+      "RollbackReceipt",
+    );
+
+    // Probe ack envelopes & data payloads
+    const { heartbeat_ack, logs_ack } = FIXTURES.probe_acks;
+    assertExactKeys<ApiEnvelope<unknown>>(
+      heartbeat_ack,
+      API_ENVELOPE_KEYS,
+      "probe_acks.heartbeat_ack",
+    );
+    assertExactKeys<ApiEnvelope<unknown>>(
+      logs_ack,
+      API_ENVELOPE_KEYS,
+      "probe_acks.logs_ack",
+    );
+    const hbData = unwrapEnvelope<ProbeHeartbeatAck>(heartbeat_ack, 200).data;
+    assertExactKeys<ProbeHeartbeatAck>(
+      hbData,
+      PROBE_HEARTBEAT_ACK_KEYS,
+      "ProbeHeartbeatAck",
+    );
+    expect(hbData.accepted).toBe(true);
+    expect(typeof hbData.node_id).toBe("string");
+
+    const logsAckData = unwrapEnvelope<ProbeLogsAck>(logs_ack, 200).data;
+    assertExactKeys<ProbeLogsAck>(
+      logsAckData,
+      PROBE_LOGS_ACK_KEYS,
+      "ProbeLogsAck",
+    );
+    expect(logsAckData.ingested).toBe(12);
+    expect(typeof logsAckData.node_id).toBe("string");
+  });
+});
+
+describe("ApiEnvelope & client.ts parsing against Rust golden envelopes", () => {
+  it("unwraps valid Rust golden ApiEnvelope with warnings", () => {
+    const unwrapped = unwrapEnvelope<HubSnapshot>(FIXTURES.envelopes.hub, 200);
     expect(unwrapped.data.version).toBe("0.1.0");
     expect(unwrapped.data.modules[1]?.health).toEqual({
       status: "degraded",
@@ -331,22 +826,12 @@ describe("ApiEnvelope & wire contract parsing", () => {
     expect(unwrapped.warnings).toEqual(["update publisher pubkey not configured"]);
   });
 
-  it("throws structured CardoApiError on error envelope", () => {
-    const env: ApiEnvelope<null> = {
-      ok: false,
-      ts: SAMPLE_TS,
-      data: null,
-      error: {
-        code: "policy_blocked",
-        err_class: "policy_blocked",
-        message: "write tool blocked on read-only profile",
-      },
-      warnings: [],
-    };
-
-    expect(() => unwrapEnvelope(env, 403)).toThrowError(CardoApiError);
+  it("throws structured CardoApiError on Rust golden api_error envelope", () => {
+    expect(() => unwrapEnvelope(FIXTURES.envelopes.api_error, 403)).toThrowError(
+      CardoApiError,
+    );
     try {
-      unwrapEnvelope(env, 403);
+      unwrapEnvelope(FIXTURES.envelopes.api_error, 403);
     } catch (err) {
       const apiErr = err as CardoApiError;
       expect(apiErr.code).toBe("policy_blocked");
@@ -356,33 +841,14 @@ describe("ApiEnvelope & wire contract parsing", () => {
     }
   });
 
-  it("preserves ApplyReceipt data on HTTP 422 auto-rollback error envelopes", async () => {
-    const rolledBackReceipt: ApplyReceipt = {
-      plan_id: "plan_0123456789ab",
-      applied_at: SAMPLE_TS,
-      backup_path: "./data/backups/cardo-20261203.yaml",
-      old_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-      new_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      rolled_back_on_error: true,
-    };
-    const env: ApiEnvelope<ApplyReceipt> = {
-      ok: false,
-      ts: SAMPLE_TS,
-      data: rolledBackReceipt,
-      error: {
-        code: "apply_self_check_failed_rolled_back",
-        err_class: "config_invalid",
-        message: "upstream listener self-check failed",
-      },
-      warnings: ["previous RuntimeState preserved (auto-rollback)"],
-    };
-
+  it("preserves ApplyReceipt data on Rust golden HTTP 422 auto-rollback envelope", async () => {
+    const golden422 = FIXTURES.envelopes.control_apply_422_rollback;
     let caught: unknown = null;
     try {
       await postControlApply(
-        rolledBackReceipt.plan_id,
+        golden422.data?.plan_id ?? "plan-002",
         undefined,
-        makeMockFetch(422, env),
+        makeMockFetch(422, golden422),
       );
     } catch (err) {
       caught = err;
@@ -396,59 +862,46 @@ describe("ApiEnvelope & wire contract parsing", () => {
     expect(apiErr.warnings).toEqual([
       "previous RuntimeState preserved (auto-rollback)",
     ]);
-    expect(apiErr.data).toEqual(rolledBackReceipt);
+    expect(apiErr.data).toEqual(golden422.data);
     expect(apiErr.data?.rolled_back_on_error).toBe(true);
-  });
-
-  it("parses GET /healthz envelope into locked HealthzResponse contract", async () => {
-    const sampleHealthz: HealthzResponse = {
-      status: "ok",
-      version: "0.1.0",
-      active_streams: 2,
-      dropped_events: 0,
-      rss_kib: 14200,
-      modules_healthy: true,
-      idle_gate_ready: false,
-    };
-    const seen: string[] = [];
-    const res = await fetchHealthz(
-      undefined,
-      makeMockFetch(
-        200,
-        { ok: true, ts: SAMPLE_TS, data: sampleHealthz, error: null, warnings: [] },
-        (url) => seen.push(url),
-      ),
-    );
-    expect(seen).toEqual(["/healthz"]);
-    expect(res.data).toEqual(sampleHealthz);
   });
 
   it("rejects malformed or empty-data envelopes", () => {
     expect(() => unwrapEnvelope("not-an-object", 500)).toThrow(CardoApiError);
     expect(() =>
-      unwrapEnvelope({ ok: true, ts: SAMPLE_TS, data: null, error: null, warnings: [] }, 200),
+      unwrapEnvelope(
+        { ok: true, ts: FIXTURES.envelopes.hub.ts, data: null, error: null, warnings: [] },
+        200,
+      ),
     ).toThrow(CardoApiError);
   });
 
-  it("consumes all GET endpoints against locked snake_case wire shapes", async () => {
+  it("consumes all GET endpoints (incl. /healthz) against Rust golden envelopes", async () => {
     const seen: string[] = [];
+
+    const hz = await fetchHealthz(
+      undefined,
+      makeMockFetch(200, FIXTURES.envelopes.healthz, (u) => seen.push(u)),
+    );
+    expect(hz.data.status).toBe("ok");
+    expect(hz.data.modules_healthy).toBe(true);
 
     const hub = await fetchHub(
       undefined,
-      makeMockFetch(200, { ok: true, ts: SAMPLE_TS, data: SAMPLE_HUB, error: null, warnings: [] }, (u) => seen.push(u)),
+      makeMockFetch(200, FIXTURES.envelopes.hub, (u) => seen.push(u)),
     );
     expect(hub.data.groups[0]?.services[0]?.access_badge).toBe("local_loopback");
 
     const net = await fetchNetwork(
       undefined,
-      makeMockFetch(200, { ok: true, ts: SAMPLE_TS, data: SAMPLE_NETWORK, error: null, warnings: [] }, (u) => seen.push(u)),
+      makeMockFetch(200, FIXTURES.envelopes.network, (u) => seen.push(u)),
     );
     expect(net.data.ingress_routes[0]?.public_host).toBe("mem.cardo.example");
     expect(net.data.tailscale_exposures[0]?.exposure).toBe("tailnet_only");
 
     const ai = await fetchAiConnect(
       undefined,
-      makeMockFetch(200, { ok: true, ts: SAMPLE_TS, data: SAMPLE_AI_CONNECT, error: null, warnings: [] }, (u) => seen.push(u)),
+      makeMockFetch(200, FIXTURES.envelopes.ai_connect, (u) => seen.push(u)),
     );
     expect(ai.data.mcp_profiles[0]?.upstream_tool_count).toBe(101);
     expect(ai.data.mcp_profiles[0]?.exposed_tool_count).toBe(12);
@@ -457,29 +910,30 @@ describe("ApiEnvelope & wire contract parsing", () => {
     const logs = await fetchLogs(
       { kind: "gateway_pulse", only_errors: true, keyword: "policy", limit: 50 },
       undefined,
-      makeMockFetch(200, { ok: true, ts: SAMPLE_TS, data: SAMPLE_LOGS, error: null, warnings: [] }, (u) => seen.push(u)),
+      makeMockFetch(200, FIXTURES.envelopes.logs, (u) => seen.push(u)),
     );
     expect(logs.data.entries[0]?.err_class).toBe("policy_blocked");
 
     const diag = await fetchDiagnostics(
       undefined,
-      makeMockFetch(200, { ok: true, ts: SAMPLE_TS, data: SAMPLE_DIAGNOSTICS, error: null, warnings: [] }, (u) => seen.push(u)),
+      makeMockFetch(200, FIXTURES.envelopes.diagnostics, (u) => seen.push(u)),
     );
     expect(diag.data.recent_pulses).toHaveLength(1);
 
     const mods = await fetchModules(
       undefined,
-      makeMockFetch(200, { ok: true, ts: SAMPLE_TS, data: SAMPLE_MODULES, error: null, warnings: [] }, (u) => seen.push(u)),
+      makeMockFetch(200, FIXTURES.envelopes.modules, (u) => seen.push(u)),
     );
-    expect(mods.data).toHaveLength(2);
+    expect(mods.data).toHaveLength(3);
 
     const upd = await fetchUpdateStatus(
       undefined,
-      makeMockFetch(200, { ok: true, ts: SAMPLE_TS, data: SAMPLE_UPDATE, error: null, warnings: [] }, (u) => seen.push(u)),
+      makeMockFetch(200, FIXTURES.envelopes.update_status, (u) => seen.push(u)),
     );
     expect(upd.data.backup_available).toBe(true);
 
     expect(seen).toEqual([
+      "/healthz",
       "/api/hub",
       "/api/network",
       "/api/ai-connect",
@@ -490,66 +944,34 @@ describe("ApiEnvelope & wire contract parsing", () => {
     ]);
   });
 
-  it("sends exact JSON request bodies for POST control plan/apply/rollback", async () => {
+  it("sends exact JSON request bodies for POST control plan/apply/rollback against Rust golden envelopes", async () => {
     const calls: Array<{ url: string; method?: string; body?: string }> = [];
-
-    const planReceipt: PlanReceipt = {
-      plan_id: "plan-001",
-      created_at: SAMPLE_TS,
-      expires_at: "2026-12-03T15:00:00Z",
-      proposed_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      diff: {
-        added: [{ path: "portal.groups[id=extra]", value: { id: "extra" } }],
-        removed: [],
-        changed: [{ path: "server.port", before: 18080, after: 18081 }],
-        valid: true,
-        errors: [],
-        warnings: [],
-        old_sha256: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-        new_sha256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-      },
-    };
 
     const planRes = await postControlPlan(
       "version: 1\n",
       undefined,
-      makeMockFetch(200, { ok: true, ts: SAMPLE_TS, data: planReceipt, error: null, warnings: [] }, (url, init) => {
+      makeMockFetch(200, FIXTURES.envelopes.control_plan, (url, init) => {
         calls.push({ url, method: init?.method, body: String(init?.body ?? "") });
       }),
     );
     expect(planRes.data.diff.valid).toBe(true);
 
-    const applyReceipt: ApplyReceipt = {
-      plan_id: "plan-001",
-      applied_at: SAMPLE_TS,
-      backup_path: "./data/backups/cardo-20261203.yaml",
-      old_sha256: planReceipt.diff.old_sha256,
-      new_sha256: planReceipt.proposed_sha256,
-      rolled_back_on_error: false,
-    };
-
     const applyRes = await postControlApply(
       "plan-001",
       undefined,
-      makeMockFetch(200, { ok: true, ts: SAMPLE_TS, data: applyReceipt, error: null, warnings: [] }, (url, init) => {
+      makeMockFetch(200, FIXTURES.envelopes.control_apply_ok, (url, init) => {
         calls.push({ url, method: init?.method, body: String(init?.body ?? "") });
       }),
     );
     expect(applyRes.data.rolled_back_on_error).toBe(false);
 
-    const rbReceipt: RollbackReceipt = {
-      rolled_back_at: SAMPLE_TS,
-      restored_from: "./data/backups/cardo-20261203.yaml",
-      restored_sha256: planReceipt.diff.old_sha256,
-    };
-
     const rbRes = await postControlRollback(
       undefined,
-      makeMockFetch(200, { ok: true, ts: SAMPLE_TS, data: rbReceipt, error: null, warnings: [] }, (url, init) => {
+      makeMockFetch(200, FIXTURES.envelopes.control_rollback, (url, init) => {
         calls.push({ url, method: init?.method, body: String(init?.body ?? "") });
       }),
     );
-    expect(rbRes.data.restored_sha256).toBe(planReceipt.diff.old_sha256);
+    expect(rbRes.data.restored_sha256).toBe(planRes.data.diff.old_sha256);
 
     expect(calls).toEqual([
       { url: "/api/control/plan", method: "POST", body: '{"yaml":"version: 1\\n"}' },
@@ -586,14 +1008,17 @@ describe("buildLogQueryParams & formatDiagnosticSnapshot", () => {
     );
   });
 
-  it("formats diagnostic snapshot JSON and deterministic filename", () => {
-    const formatted = formatDiagnosticSnapshot(SAMPLE_DIAGNOSTICS);
+  it("formats Rust golden diagnostic snapshot JSON and deterministic filename", () => {
+    const diag = FIXTURES.envelopes.diagnostics.data;
+    expect(diag).not.toBeNull();
+    const bundle = diag as DiagnosticBundle;
+    const formatted = formatDiagnosticSnapshot(bundle);
     expect(formatted.endsWith("\n")).toBe(true);
     const roundTrip = JSON.parse(formatted) as DiagnosticBundle;
     expect(roundTrip.cardo_version).toBe("0.1.0");
     expect(roundTrip.recent_errors[0]?.err_class).toBe("policy_blocked");
 
-    expect(diagnosticSnapshotFilename(SAMPLE_DIAGNOSTICS)).toBe(
+    expect(diagnosticSnapshotFilename(bundle)).toBe(
       "cardo-diagnostics-20261203T145000Z.json",
     );
   });
