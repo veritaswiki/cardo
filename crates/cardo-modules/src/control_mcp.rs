@@ -7,7 +7,7 @@
 //!   `cardo_rollback` (with `0700` backup dir, `0600` timestamped YAML snapshots,
 //!   and automatic backup retention pruning).
 
-use crate::ai_pipe::DefaultAiPipe;
+use crate::snippets::{AiPipeSnippetContext, generate_client_snippets};
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
 use cardo_core::CARDO_VERSION;
@@ -361,7 +361,8 @@ impl DefaultControlMcp {
         {
             snap.client_snippets.clone()
         } else {
-            DefaultAiPipe::generate_client_snippets(&ctx.config, filter)
+            let snippet_ctx = AiPipeSnippetContext::from_config(&ctx.config);
+            generate_client_snippets(&ctx.config.ai_pipe, &snippet_ctx, filter)
         };
         json!({
             "control_mcp_path": ctx.config.control_mcp.path,

@@ -15,6 +15,7 @@ pub mod mesh;
 pub mod portal;
 pub mod registry;
 pub mod sandbox;
+pub mod snippets;
 pub mod vault_ref;
 
 pub use crate::ai_pipe::DefaultAiPipe;
@@ -24,7 +25,10 @@ pub use crate::ingress::DefaultIngress;
 pub use crate::ledger::DefaultLedger;
 pub use crate::mesh::DefaultMesh;
 pub use crate::portal::DefaultPortal;
-pub use crate::registry::{CardoModules, DualSlot, InflightGuard, ModuleRegistry, SlotEntry};
+pub use crate::registry::{
+    CardoModules, DualSlot, InflightGuard, ModuleRegistry, SlotEntry, VaultRefHandle,
+};
+pub use crate::snippets::{AiPipeSnippetContext, generate_client_snippets};
 pub use crate::vault_ref::DefaultVaultRef;
 
 use anyhow::Result;
@@ -113,18 +117,23 @@ pub fn build_default_modules(config: &CardoConfig, data_dir: PathBuf) -> Result<
         "Builtin ControlMcp 3-tier AI ops slot (L1 read / L2 plan / L3 apply & rollback)",
     );
 
-    let vault_impl = Arc::new(DefaultVaultRef::new(
+    let vault_impl: Arc<dyn VaultRefSlot> = Arc::new(DefaultVaultRef::new(
         vault_manifest.clone(),
         config.vault.clone(),
     ));
-    let vault_dyn: Arc<dyn VaultRefSlot> = vault_impl.clone();
+    let vault_slot = Arc::new(DualSlot::new(
+        SlotKind::VaultRef,
+        vault_impl,
+        vault_manifest,
+    ));
+    let vault_live: Arc<dyn VaultRefSlot> = Arc::new(VaultRefHandle::new(Arc::clone(&vault_slot)));
 
     let identity_impl = Arc::new(DefaultIdentity::new(
         id_manifest.clone(),
         config.identity.clone(),
         config.ai_pipe.mcp_profiles.clone(),
         data_dir.clone(),
-        Arc::clone(&vault_dyn),
+        Arc::clone(&vault_live),
     ));
     let ingress_impl = Arc::new(DefaultIngress::new(
         ingress_manifest.clone(),
@@ -133,8 +142,9 @@ pub fn build_default_modules(config: &CardoConfig, data_dir: PathBuf) -> Result<
     let mesh_impl = Arc::new(DefaultMesh::new(mesh_manifest.clone(), config.mesh.clone()));
     let ai_pipe_impl = Arc::new(DefaultAiPipe::new(
         ai_pipe_manifest.clone(),
-        config.clone(),
-        Arc::clone(&vault_dyn),
+        config.ai_pipe.clone(),
+        AiPipeSnippetContext::from_config(config),
+        Arc::clone(&vault_live),
     ));
     let portal_impl = Arc::new(DefaultPortal::new(
         portal_manifest.clone(),
@@ -145,18 +155,18 @@ pub fn build_default_modules(config: &CardoConfig, data_dir: PathBuf) -> Result<
         config.ledger.clone(),
         data_dir.clone(),
         config.mesh.node_id.clone(),
-        Arc::clone(&vault_dyn),
+        Arc::clone(&vault_live),
     ));
     let control_impl = Arc::new(DefaultControlMcp::new(
         control_manifest.clone(),
         config.control_mcp.clone(),
         data_dir,
-        Arc::clone(&vault_dyn),
+        Arc::clone(&vault_live),
     ));
 
     let registry = ModuleRegistry {
         identity: DualSlot::new(SlotKind::Identity, identity_impl, id_manifest),
-        vault_ref: DualSlot::new(SlotKind::VaultRef, vault_impl, vault_manifest),
+        vault_ref: vault_slot,
         ingress: DualSlot::new(SlotKind::Ingress, ingress_impl, ingress_manifest),
         mesh: DualSlot::new(SlotKind::Mesh, mesh_impl, mesh_manifest),
         ai_pipe: DualSlot::new(SlotKind::AiPipe, ai_pipe_impl, ai_pipe_manifest),
@@ -356,5 +366,97 @@ mod tests {
             .await
             .unwrap();
         assert!(status_res.ok);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn hot_swapping_vault_ref_immediately_takes_effect_in_sibling_slots() {
+        let mut cfg = CardoConfig::default();
+        cfg.mesh.tailscale_enabled = false;
+        let dir = tempfile::tempdir().unwrap();
+        let mods = build_default_modules(&cfg, dir.path().to_path_buf()).unwrap();
+
+        // Before vault_ref hot-swap, custom marker is NOT redacted by LedgerSlot.
+        mods.ledger()
+            .record_pulse(StreamEvent {
+                ts: Utc::now(),
+                req_id: "req-before".to_string(),
+                source: "ai_pipe".to_string(),
+                endpoint_id: None,
+                kind: StreamKind::GatewayPulse,
+                severity: Severity::Ok,
+                status: Some(200),
+                err_class: ErrorClass::None,
+                ttft_ms: None,
+                total_ms: None,
+                bytes: None,
+                redacted_summary: "marker CUSTOM_VAULT_HOTSWAP_9911".to_string(),
+            })
+            .unwrap();
+        let before = mods
+            .ledger()
+            .query_logs(&LogQuery {
+                keyword: Some("req-before".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            before.entries[0]
+                .message
+                .contains("CUSTOM_VAULT_HOTSWAP_9911")
+        );
+
+        // Hot-swap ONLY `registry.vault_ref` with a new VaultConfig adding an extra redact pattern.
+        let (sk, pk_hex) = generate_ed25519_keypair();
+        let mut next_manifest = mods.registry().vault_ref.active_manifest();
+        next_manifest.version = "0.2.0".to_string();
+        next_manifest.builtin = false;
+        next_manifest.ed25519_sig = sign_manifest_hex(&sk, &next_manifest);
+
+        let next_vault_cfg = cardo_core::config::VaultConfig {
+            enforce_mode_0600: true,
+            extra_redact_patterns: vec!["CUSTOM_VAULT_HOTSWAP_[0-9]{4}".to_string()],
+            named_secrets: BTreeMap::new(),
+        };
+        let next_vault: Arc<dyn VaultRefSlot> =
+            Arc::new(DefaultVaultRef::new(next_manifest.clone(), next_vault_cfg));
+        mods.registry()
+            .vault_ref
+            .stage_verified(&pk_hex, next_vault, next_manifest)
+            .unwrap();
+        let _ = mods.registry().vault_ref.commit_staged().unwrap();
+
+        // Immediately after vault_ref hot-swap (WITHOUT rebuilding LedgerSlot!), LedgerSlot
+        // automatically redacts via the newly swapped VaultRefSlot!
+        mods.ledger()
+            .record_pulse(StreamEvent {
+                ts: Utc::now(),
+                req_id: "req-after".to_string(),
+                source: "ai_pipe".to_string(),
+                endpoint_id: None,
+                kind: StreamKind::GatewayPulse,
+                severity: Severity::Ok,
+                status: Some(200),
+                err_class: ErrorClass::None,
+                ttft_ms: None,
+                total_ms: None,
+                bytes: None,
+                redacted_summary: "marker CUSTOM_VAULT_HOTSWAP_9911".to_string(),
+            })
+            .unwrap();
+        let after = mods
+            .ledger()
+            .query_logs(&LogQuery {
+                keyword: Some("req-after".to_string()),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            !after.entries[0]
+                .message
+                .contains("CUSTOM_VAULT_HOTSWAP_9911")
+        );
+        assert!(after.entries[0].message.contains("[REDACTED_CUSTOM]"));
     }
 }

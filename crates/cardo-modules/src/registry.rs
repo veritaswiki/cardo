@@ -4,6 +4,7 @@
 use crate::sandbox::{validate_slot_capabilities, verify_signed_manifest};
 use anyhow::{Result, bail};
 use arc_swap::ArcSwap;
+use cardo_core::config::SecretRef;
 use cardo_core::model::ModuleStatusView;
 use cardo_core::module::{
     AiPipeSlot, ControlMcpSlot, IdentitySlot, IngressSlot, LedgerSlot, MeshSlot, ModuleManifest,
@@ -278,10 +279,59 @@ impl<T: ?Sized> DualSlot<T> {
     }
 }
 
+/// Live handle forwarding every `VaultRefSlot` call through a shared
+/// `Arc<DualSlot<dyn VaultRefSlot>>`, so single-slot hot-swaps of `vault_ref`
+/// take effect immediately across `Identity`, `AiPipe`, `Ledger`, and `ControlMcp`.
+#[derive(Clone)]
+pub struct VaultRefHandle {
+    slot: Arc<DualSlot<dyn VaultRefSlot>>,
+    initial_manifest: ModuleManifest,
+}
+
+impl VaultRefHandle {
+    pub fn new(slot: Arc<DualSlot<dyn VaultRefSlot>>) -> Self {
+        let initial_manifest = slot.active_manifest();
+        Self {
+            slot,
+            initial_manifest,
+        }
+    }
+
+    pub fn acquire(&self) -> InflightGuard<dyn VaultRefSlot> {
+        self.slot.acquire()
+    }
+}
+
+impl VaultRefSlot for VaultRefHandle {
+    fn manifest(&self) -> &ModuleManifest {
+        &self.initial_manifest
+    }
+
+    fn health(&self) -> SlotHealth {
+        self.slot.acquire().health()
+    }
+
+    fn resolve_secret(&self, secret_ref: &SecretRef) -> Result<String> {
+        self.slot.acquire().resolve_secret(secret_ref)
+    }
+
+    fn resolve_named(&self, name: &str) -> Result<Option<String>> {
+        self.slot.acquire().resolve_named(name)
+    }
+
+    fn redact_text(&self, input: &str) -> String {
+        self.slot.acquire().redact_text(input)
+    }
+
+    fn redact_json(&self, value: &mut serde_json::Value) {
+        self.slot.acquire().redact_json(value);
+    }
+}
+
 /// Registry holding all 8 orthogonal Bagua dual-slots.
 pub struct ModuleRegistry {
     pub identity: DualSlot<dyn IdentitySlot>,
-    pub vault_ref: DualSlot<dyn VaultRefSlot>,
+    pub vault_ref: Arc<DualSlot<dyn VaultRefSlot>>,
     pub ingress: DualSlot<dyn IngressSlot>,
     pub mesh: DualSlot<dyn MeshSlot>,
     pub ai_pipe: DualSlot<dyn AiPipeSlot>,

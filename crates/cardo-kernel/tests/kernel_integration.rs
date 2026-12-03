@@ -1449,6 +1449,51 @@ async fn batch_b2_regressions_guardrails_persistence_diagnostics_proxy_and_live_
     );
 
     let _ = race_shutdown.send(());
+
+    // --- Batch B3 regression: `vault.extra_redact_patterns` applies on 100% of HTTP errors (api/ + proxy/) ---
+    let tmp_redact = tempfile::tempdir().unwrap();
+    let mut redact_cfg = CardoConfig::default();
+    redact_cfg.server.data_dir = tmp_redact.path().join("data");
+    redact_cfg.mesh.tailscale_enabled = false;
+    redact_cfg.vault.extra_redact_patterns = vec!["CORP_ERR_MARKER_[0-9]{4}".to_string()];
+    let (redact_addr, _redact_state, redact_shutdown) =
+        spawn_test_server(redact_cfg, None, None).await.unwrap();
+    let redact_base = format!("http://{redact_addr}");
+
+    // 1. `api/control`: error message containing custom pattern (unknown plan_id) MUST be scrubbed!
+    let api_err_resp = client
+        .post(format!("{redact_base}/api/control/apply"))
+        .json(&serde_json::json!({ "plan_id": "CORP_ERR_MARKER_7788" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(api_err_resp.status(), StatusCode::BAD_REQUEST);
+    let api_err_body = api_err_resp.text().await.unwrap();
+    assert!(
+        !api_err_body.contains("CORP_ERR_MARKER_7788"),
+        "api/ error leaked custom redact pattern: {api_err_body}"
+    );
+    assert!(api_err_body.contains("[REDACTED_CUSTOM]"));
+
+    // 2. `proxy/models`: denied model alias containing custom pattern MUST be scrubbed!
+    let proxy_err_resp = client
+        .post(format!("{redact_base}/v1/chat/completions"))
+        .json(&serde_json::json!({
+            "model": "CORP_ERR_MARKER_4455",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proxy_err_resp.status(), StatusCode::NOT_FOUND);
+    let proxy_err_body = proxy_err_resp.text().await.unwrap();
+    assert!(
+        !proxy_err_body.contains("CORP_ERR_MARKER_4455"),
+        "proxy/ error leaked custom redact pattern: {proxy_err_body}"
+    );
+    assert!(proxy_err_body.contains("[REDACTED_CUSTOM]"));
+
+    let _ = redact_shutdown.send(());
 }
 
 #[test]

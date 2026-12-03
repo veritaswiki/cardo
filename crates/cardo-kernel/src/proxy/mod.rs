@@ -1,0 +1,290 @@
+//! Yang-plane lock-free data proxy for:
+//! - Virtual MCP Streamable HTTP / SSE profiles (`proxy/mcp.rs`)
+//! - Logical Model Northbound routes (`/v1/models`, `/v1/chat/completions`, `/v1/responses`) (`proxy/models.rs`)
+//!
+//! Architectural invariant: ZERO SQLite calls and ZERO subprocess spawns on this path.
+//! Pulses are emitted via bounded `try_send`; backpressure increments `dropped_events`.
+
+mod mcp;
+mod models;
+
+pub use crate::http_util::{auth_error_response, build_resource_uri, headers_to_btreemap};
+pub use mcp::{handle_mcp_proxy, rewrite_sse_frame};
+pub use models::{handle_v1_model_proxy, handle_v1_models};
+
+use crate::http_util::{PulseParams, emit_gateway_pulse};
+use crate::state::{ActiveStreamGuard, KernelState, RuntimeState};
+use axum::body::Body;
+use axum::http::header::{HeaderName, HeaderValue};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::Response;
+use bytes::Bytes;
+use cardo_core::model::{ErrorClass, Severity, StreamKind};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+
+pub(super) const MAX_NON_STREAM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub(super) const SSE_CHANNEL_CAPACITY: usize = 32;
+
+pub(super) const DROP_REQUEST_HEADERS: &[&str] = &[
+    "authorization",
+    "cookie",
+    "host",
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "content-length",
+];
+
+const DROP_RESPONSE_HEADERS: &[&str] = &[
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "set-cookie",
+    "content-length",
+];
+
+pub(super) fn select_upstream_client(
+    state: &KernelState,
+    disable_keepalive: bool,
+) -> &reqwest::Client {
+    if disable_keepalive {
+        &state.loopback_client
+    } else {
+        &state.keepalive_client
+    }
+}
+
+pub(super) fn copy_safe_response_headers(src: &HeaderMap) -> HeaderMap {
+    let drop: HashSet<&str> = DROP_RESPONSE_HEADERS.iter().copied().collect();
+    let mut out = HeaderMap::new();
+    for (name, val) in src {
+        let lower = name.as_str().to_ascii_lowercase();
+        if drop.contains(lower.as_str()) {
+            continue;
+        }
+        out.append(name.clone(), val.clone());
+    }
+    out
+}
+
+pub(super) enum BodyReadError {
+    Timeout,
+    ReadFailed,
+}
+
+async fn read_reqwest_body_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> anyhow::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            anyhow::bail!("upstream response exceeded max limit");
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+pub(super) async fn read_non_stream_body_with_timeout(
+    resp: reqwest::Response,
+    timeout: Duration,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, BodyReadError> {
+    match tokio::time::timeout(timeout, read_reqwest_body_bounded(resp, max_bytes)).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(_)) => Err(BodyReadError::ReadFailed),
+        Err(_) => Err(BodyReadError::Timeout),
+    }
+}
+
+pub(super) enum SseMode {
+    Passthrough,
+    McpRewrite {
+        rt: Arc<RuntimeState>,
+        profile_id: String,
+    },
+}
+
+pub(super) struct SseStreamSpec {
+    pub state: Arc<KernelState>,
+    pub stream_guard: ActiveStreamGuard,
+    pub upstream_resp: reqwest::Response,
+    pub status: StatusCode,
+    pub out_headers: HeaderMap,
+    pub req_id: String,
+    pub source: String,
+    pub endpoint_id: Option<String>,
+    pub summary_prefix: String,
+    pub started: Instant,
+    pub ttft_ms: u64,
+    pub mode: SseMode,
+    pub force_sse_headers: bool,
+}
+
+/// Shared SSE streaming responder for both MCP and `/v1/*` routes:
+/// - Keeps `ActiveStreamGuard` alive for the full stream lifetime
+/// - Uses `tokio::select! { biased; _ = tx.closed() => ..., shutdown_rx.changed() => ..., resp.chunk() => ... }`
+///   with upfront `borrow_and_update()` check so client disconnects and server shutdown
+///   immediately release `ActiveStreamGuard` without leaking `active_streams`
+/// - Emits a final `GatewayPulse` capturing truncation or mid-stream upstream errors
+pub(super) fn stream_sse_response(spec: SseStreamSpec) -> Response {
+    let mut out_headers = spec.out_headers;
+    if spec.force_sse_headers {
+        out_headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/event-stream"),
+        );
+        out_headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        out_headers.insert(
+            HeaderName::from_static("x-accel-buffering"),
+            HeaderValue::from_static("no"),
+        );
+    }
+
+    let (tx, rx) =
+        mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(SSE_CHANNEL_CAPACITY);
+    let status = spec.status;
+
+    tokio::spawn(async move {
+        let _active_guard = spec.stream_guard;
+        let mut shutdown_rx = spec.state.subscribe_shutdown();
+        let mut resp = spec.upstream_resp;
+        let mut buffer = Vec::<u8>::new();
+        let mut total_bytes: u64 = 0;
+        let mut any_truncated = false;
+        let mut client_disconnected = false;
+        let mut upstream_stream_err = false;
+
+        if !*shutdown_rx.borrow_and_update() {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => {
+                        client_disconnected = true;
+                        break;
+                    }
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    chunk_res = resp.chunk() => {
+                        match chunk_res {
+                            Ok(Some(chunk)) => match &spec.mode {
+                                SseMode::Passthrough => {
+                                    total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+                                    if tx.send(Ok(chunk)).await.is_err() {
+                                        client_disconnected = true;
+                                        break;
+                                    }
+                                }
+                                SseMode::McpRewrite { rt, profile_id } => {
+                                    buffer.extend_from_slice(&chunk);
+                                    while let Some((frame_end, delim_len)) = mcp::find_sse_frame_end(&buffer) {
+                                        let frame_bytes: Vec<u8> = buffer.drain(..frame_end + delim_len).collect();
+                                        let raw_frame = String::from_utf8_lossy(&frame_bytes);
+                                        let (rewritten, truncated) = rewrite_sse_frame(rt, profile_id, &raw_frame);
+                                        if truncated {
+                                            any_truncated = true;
+                                        }
+                                        let out_bytes = Bytes::from(rewritten);
+                                        total_bytes = total_bytes.saturating_add(out_bytes.len() as u64);
+                                        if tx.send(Ok(out_bytes)).await.is_err() {
+                                            client_disconnected = true;
+                                            break;
+                                        }
+                                    }
+                                    if client_disconnected {
+                                        break;
+                                    }
+                                }
+                            },
+                            Ok(None) => break,
+                            Err(_) => {
+                                upstream_stream_err = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !client_disconnected
+            && !upstream_stream_err
+            && !buffer.is_empty()
+            && let SseMode::McpRewrite {
+                ref rt,
+                ref profile_id,
+            } = spec.mode
+        {
+            let tail = String::from_utf8_lossy(&buffer);
+            let (rewritten, truncated) = rewrite_sse_frame(rt, profile_id, &tail);
+            if truncated {
+                any_truncated = true;
+            }
+            let out_bytes = Bytes::from(rewritten);
+            total_bytes = total_bytes.saturating_add(out_bytes.len() as u64);
+            let _ = tx.send(Ok(out_bytes)).await;
+        }
+
+        let err_class = if upstream_stream_err {
+            ErrorClass::UpstreamError
+        } else if any_truncated {
+            ErrorClass::Truncated
+        } else if status.as_u16() >= 400 {
+            ErrorClass::UpstreamError
+        } else {
+            ErrorClass::None
+        };
+        let err_suffix = if upstream_stream_err {
+            " [mid-stream error]"
+        } else {
+            ""
+        };
+        let summary = format!("{}{err_suffix} -> {}", spec.summary_prefix, status.as_u16());
+        emit_gateway_pulse(
+            &spec.state,
+            PulseParams {
+                req_id: Some(spec.req_id),
+                source: spec.source,
+                endpoint_id: spec.endpoint_id,
+                kind: StreamKind::GatewayPulse,
+                severity: if upstream_stream_err || status.as_u16() >= 500 {
+                    Severity::Critical
+                } else if status.as_u16() >= 400 || any_truncated {
+                    Severity::Warn
+                } else {
+                    Severity::Ok
+                },
+                status: Some(status.as_u16()),
+                err_class,
+                ttft_ms: Some(spec.ttft_ms),
+                total_ms: Some(spec.started.elapsed().as_millis() as u64),
+                bytes: Some(total_bytes),
+                summary: &summary,
+            },
+        );
+    });
+
+    let body = Body::from_stream(ReceiverStream::new(rx));
+    let mut response = Response::new(body);
+    *response.status_mut() = status;
+    *response.headers_mut() = out_headers;
+    response
+}

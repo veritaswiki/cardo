@@ -3,6 +3,7 @@
 //! and idle-aware incremental self-updater.
 
 pub mod api;
+pub mod http_util;
 pub mod proxy;
 pub mod state;
 pub mod store;
