@@ -16,7 +16,7 @@ jobs:
             os: ubuntu-latest
             run_e2e: true
           - name: macOS Apple Silicon
-            os: macos-14
+            os: macos-15
             run_e2e: false
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}

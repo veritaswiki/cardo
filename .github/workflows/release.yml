@@ -48,12 +48,12 @@ jobs:
             is_macos: false
           - platform: darwin-aarch64
             target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             native: true
             is_macos: true
           - platform: darwin-x86_64
             target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             native: false
             is_macos: true
     name: Build ${{ matrix.platform }}
@@ -127,8 +127,13 @@ jobs:
           cp "$BIN_DIR/cardo-probe" "$OUT/cardo-probe-${PLATFORM}"
           chmod +x "$OUT/cardo-${PLATFORM}" "$OUT/cardo-probe-${PLATFORM}"
 
-          cp "$BIN_DIR/cardo" "$STAGE/cardo"
-          cp "$BIN_DIR/cardo-probe" "$STAGE/cardo-probe"
+          if [ "${{ matrix.is_macos }}" = "true" ]; then
+            codesign --force --sign - "$OUT/cardo-${PLATFORM}"
+            codesign --force --sign - "$OUT/cardo-probe-${PLATFORM}"
+          fi
+
+          cp "$OUT/cardo-${PLATFORM}" "$STAGE/cardo"
+          cp "$OUT/cardo-probe-${PLATFORM}" "$STAGE/cardo-probe"
           chmod +x "$STAGE/cardo" "$STAGE/cardo-probe"
           cp cardo.example.yaml README.md LICENSE "$STAGE/"
 
@@ -175,9 +180,9 @@ jobs:
           EOF
           chmod +x "$STAGE/start-cardo.sh"
 
-          tar -czf "$OUT/${STAGE}.tar.gz" "$STAGE"
+          COPYFILE_DISABLE=1 tar -czf "$OUT/${STAGE}.tar.gz" "$STAGE"
           if [ "${{ matrix.is_macos }}" = "true" ]; then
-            zip -qr "$OUT/${STAGE}.zip" "$STAGE"
+            ditto -c -k --sequesterRsrc --keepParent "$STAGE" "$OUT/${STAGE}.zip"
           fi
           ls -lh "$OUT"
 
