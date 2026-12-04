@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Linux x86_64
+            os: ubuntu-latest
+            run_e2e: true
+          - name: macOS Apple Silicon
+            os: macos-14
+            run_e2e: false
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Typecheck, build, and test embedded web UI
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          npm test
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Enforce workspace Clippy lints & disallowed-methods
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run Rust workspace & architecture contract tests
+        run: cargo test --workspace --locked
+
+      - name: Run static governance & zero-leak scan
+        run: node scripts/check-governance.mjs --require-dist-fresh
+
+      - name: Build optimized release binaries
+        run: cargo build --release --workspace --locked
+
+      - name: Run real-process offline E2E harness (Linux)
+        if: matrix.run_e2e
+        run: node scripts/verify-e2e.mjs

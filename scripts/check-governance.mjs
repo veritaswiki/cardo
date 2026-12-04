@@ -103,8 +103,8 @@ function main() {
 
     const webDir = path.join(REPO_ROOT, "web");
     runStep("Web typecheck", "npm", ["run", "typecheck"], webDir);
-    runStep("Web tests", "npm", ["test"], webDir);
     runStep("Web build", "npm", ["run", "build"], webDir);
+    runStep("Web tests", "npm", ["test"], webDir);
   }
 
   runStaticGate(requireDistFresh);

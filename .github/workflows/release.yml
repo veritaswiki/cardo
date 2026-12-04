@@ -1,0 +1,225 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  validate-tag:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate formal SemVer tag matches Cargo workspace version
+        id: meta
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if ! printf '%s\n' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::Tag '$TAG' is not a formal stable SemVer tag (expected vMAJOR.MINOR.PATCH)"
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          CARGO_VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          if [ "$CARGO_VER" != "$VERSION" ]; then
+            echo "::error::Cargo.toml workspace version ($CARGO_VER) does not match git tag ($VERSION)"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: validate-tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            native: true
+            is_macos: false
+          - platform: darwin-aarch64
+            target: aarch64-apple-darwin
+            os: macos-14
+            native: true
+            is_macos: true
+          - platform: darwin-x86_64
+            target: x86_64-apple-darwin
+            os: macos-14
+            native: false
+            is_macos: true
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Typecheck, build, and test embedded web UI
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          npm test
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.platform }}
+
+      - name: Run Rust fmt, clippy, tests & governance gate (native runners)
+        if: matrix.native
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test --workspace --locked
+          node scripts/check-governance.mjs --require-dist-fresh
+
+      - name: Build optimized release binaries (${{ matrix.target }})
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo build --release --workspace --locked --target "${{ matrix.target }}"
+
+      - name: Verify native binaries & run full E2E/stability suite
+        if: matrix.native
+        run: |
+          set -euo pipefail
+          BIN_DIR="target/${{ matrix.target }}/release"
+          "$BIN_DIR/cardo" --version
+          "$BIN_DIR/cardo-probe" --version
+          "$BIN_DIR/cardo" validate --config cardo.example.yaml --json
+          if [ "${{ matrix.platform }}" = "linux-x86_64" ]; then
+            mkdir -p target/release
+            cp "$BIN_DIR/cardo" target/release/cardo
+            cp "$BIN_DIR/cardo-probe" target/release/cardo-probe
+            node scripts/verify-e2e.mjs
+            node scripts/verify-stability.mjs
+          fi
+
+      - name: Package platform binaries and user archives
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.validate-tag.outputs.version }}"
+          PLATFORM="${{ matrix.platform }}"
+          BIN_DIR="target/${{ matrix.target }}/release"
+          OUT="dist-${PLATFORM}"
+          STAGE="cardo-v${VERSION}-${PLATFORM}"
+
+          mkdir -p "$OUT" "$STAGE"
+          cp "$BIN_DIR/cardo" "$OUT/cardo-${PLATFORM}"
+          cp "$BIN_DIR/cardo-probe" "$OUT/cardo-probe-${PLATFORM}"
+          chmod +x "$OUT/cardo-${PLATFORM}" "$OUT/cardo-probe-${PLATFORM}"
+
+          cp "$BIN_DIR/cardo" "$STAGE/cardo"
+          cp "$BIN_DIR/cardo-probe" "$STAGE/cardo-probe"
+          chmod +x "$STAGE/cardo" "$STAGE/cardo-probe"
+          cp cardo.example.yaml README.md LICENSE "$STAGE/"
+
+          cat > "$STAGE/start-cardo.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          DIR="$(cd "$(dirname "$0")" && pwd)"
+          CFG_DIR="${CARDO_CONFIG_DIR:-$HOME/.config/cardo}"
+          DATA_DIR="${CARDO_DATA_DIR:-$HOME/.local/share/cardo}"
+          CFG_FILE="${CARDO_CONFIG:-$CFG_DIR/cardo.yaml}"
+          mkdir -p "$CFG_DIR" "$DATA_DIR"
+          chmod 700 "$CFG_DIR" "$DATA_DIR"
+          if [ ! -f "$CFG_FILE" ]; then
+            cat > "$CFG_FILE" <<YAML
+          version: 1
+          server:
+            bind_host: "127.0.0.1"
+            port: 18080
+            data_dir: "${DATA_DIR}"
+          mesh:
+            node_id: "macbook-local"
+            tailscale_enabled: true
+          portal:
+            groups:
+              - id: "local"
+                title: "Local Hub"
+                services:
+                  - id: "cardo-hub"
+                    name: "Cardo Hub"
+                    local_url: "http://127.0.0.1:18080"
+          update:
+            enabled: true
+            repo: "veritaswiki/cardo"
+          YAML
+            chmod 600 "$CFG_FILE"
+            echo "[cardo] Created starter desktop config at $CFG_FILE"
+            echo "[cardo] Full production reference config: $DIR/cardo.example.yaml"
+          fi
+          echo "[cardo] Starting Cardo Hub on http://127.0.0.1:18080"
+          if [ "$(uname -s)" = "Darwin" ] && command -v open >/dev/null 2>&1; then
+            (sleep 1 && open "http://127.0.0.1:18080") >/dev/null 2>&1 &
+          fi
+          exec "$DIR/cardo" --config "$CFG_FILE" "$@"
+          EOF
+          chmod +x "$STAGE/start-cardo.sh"
+
+          tar -czf "$OUT/${STAGE}.tar.gz" "$STAGE"
+          if [ "${{ matrix.is_macos }}" = "true" ]; then
+            zip -qr "$OUT/${STAGE}.zip" "$STAGE"
+          fi
+          ls -lh "$OUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.platform }}
+          path: dist-${{ matrix.platform }}/*
+          if-no-files-found: error
+
+  publish-release:
+    needs: [validate-tag, build]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist-release
+
+      - name: Generate unified SHA256SUMS and verify checksums
+        run: |
+          set -euo pipefail
+          cd dist-release
+          LC_ALL=C sha256sum * > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          ls -lh
+
+      - name: Publish formal GitHub Release
+        run: |
+          set -euo pipefail
+          TAG="${{ needs.validate-tag.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-release/* --clobber
+            gh release edit "$TAG" --draft=false --prerelease=false --latest
+          else
+            gh release create "$TAG" dist-release/* \
+              --verify-tag \
+              --title "Cardo $TAG" \
+              --generate-notes \
+              --latest
+          fi
