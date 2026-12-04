@@ -1,19 +1,25 @@
 //! Yang-plane lock-free data proxy for:
-//! - Virtual MCP Streamable HTTP / SSE profiles (`proxy/mcp.rs`)
-//! - Logical Model Northbound routes (`/v1/models`, `/v1/chat/completions`, `/v1/responses`) (`proxy/models.rs`)
+//! - Virtual MCP Streamable HTTP / SSE profiles (`proxy/mcp.rs`) — global & workspace-scoped
+//! - Logical Model Northbound routes (`/v1/models`, `/v1/chat/completions`, `/v1/responses`) (`proxy/models.rs`) — global & workspace-scoped
 //!
 //! Architectural invariant: ZERO SQLite calls and ZERO subprocess spawns on this path.
+//! Multi-tenant routing and PAT validation run strictly lock-free against `ArcSwap<TenantRouteTable>`.
 //! Pulses are emitted via bounded `try_send`; backpressure increments `dropped_events`.
 
 mod mcp;
 mod models;
 
 pub use crate::http_util::{auth_error_response, build_resource_uri, headers_to_btreemap};
-pub use mcp::{handle_mcp_proxy, rewrite_sse_frame};
-pub use models::{handle_v1_model_proxy, handle_v1_models};
+pub use mcp::{
+    handle_mcp_proxy, handle_pat_auto_mcp_proxy, handle_tenant_mcp_proxy, rewrite_sse_frame,
+};
+pub use models::{
+    handle_tenant_v1_model_proxy, handle_tenant_v1_models, handle_v1_model_proxy, handle_v1_models,
+};
 
-use crate::http_util::{PulseParams, emit_gateway_pulse};
+use crate::http_util::{PulseParams, api_err, emit_workspace_pulse, extract_bearer_token};
 use crate::state::{ActiveStreamGuard, KernelState, RuntimeState};
+use crate::tenant::{TenantRuntime, TenantTokenEntry};
 use axum::body::Body;
 use axum::http::header::{HeaderName, HeaderValue};
 use axum::http::{HeaderMap, StatusCode, header};
@@ -56,6 +62,93 @@ const DROP_RESPONSE_HEADERS: &[&str] = &[
     "set-cookie",
     "content-length",
 ];
+
+#[derive(Clone, Copy)]
+pub(super) enum PatScopeKind {
+    Mcp,
+    Models,
+}
+
+/// Lock-free PAT authentication against `ArcSwap<TenantRouteTable>`.
+/// - Returns `Ok(None)` if no `cardo_pat_` bearer token is presented.
+/// - Returns `Ok(Some((tenant, token)))` on valid authorized PAT.
+/// - Returns `Err(Response)` (`401`/`403`) on invalid, expired, revoked, wrong-workspace,
+///   wrong-scope, or disallowed-route PAT.
+pub(super) fn authenticate_tenant_pat(
+    state: &KernelState,
+    rt: &RuntimeState,
+    headers: &HeaderMap,
+    expected_workspace_id: Option<&str>,
+    inner_path: &str,
+    full_path: &str,
+    scope_kind: PatScopeKind,
+) -> std::result::Result<Option<(Arc<TenantRuntime>, TenantTokenEntry)>, Response> {
+    let Some(token) = extract_bearer_token(headers) else {
+        return Ok(None);
+    };
+    if !token.starts_with("cardo_pat_") {
+        return Ok(None);
+    }
+
+    let table = state.tenant_routes.load();
+    let Some(entry) = table.resolve_pat(&token).cloned() else {
+        return Err(api_err(
+            rt,
+            StatusCode::UNAUTHORIZED,
+            "invalid_api_token",
+            ErrorClass::AuthDenied,
+            "workspace API token is invalid, expired, or revoked",
+        ));
+    };
+
+    if let Some(expected_ws) = expected_workspace_id
+        && entry.workspace_id != expected_ws
+    {
+        return Err(api_err(
+            rt,
+            StatusCode::FORBIDDEN,
+            "workspace_token_mismatch",
+            ErrorClass::AuthDenied,
+            "API token is not authorized for this workspace",
+        ));
+    }
+
+    let scope_ok = match scope_kind {
+        PatScopeKind::Mcp => entry.permits_mcp(),
+        PatScopeKind::Models => entry.permits_models(),
+    };
+    if !scope_ok {
+        return Err(api_err(
+            rt,
+            StatusCode::FORBIDDEN,
+            "insufficient_scope",
+            ErrorClass::AuthDenied,
+            "API token lacks required scope for this endpoint",
+        ));
+    }
+
+    if !entry.permits_route(inner_path, full_path) {
+        return Err(api_err(
+            rt,
+            StatusCode::FORBIDDEN,
+            "route_not_allowed",
+            ErrorClass::AuthDenied,
+            "API token is not permitted on this route",
+        ));
+    }
+
+    let Some(tenant) = table.workspaces_by_id.get(&entry.workspace_id).cloned() else {
+        return Err(api_err(
+            rt,
+            StatusCode::NOT_FOUND,
+            "workspace_not_found",
+            ErrorClass::AuthDenied,
+            "workspace bound to API token no longer exists",
+        ));
+    };
+
+    Ok(Some((tenant, entry)))
+}
 
 pub(super) fn select_upstream_client<'a>(
     rt: &'a RuntimeState,
@@ -140,6 +233,7 @@ pub(super) enum SseMode {
     Passthrough,
     McpRewrite {
         rt: Arc<RuntimeState>,
+        tenant: Option<Arc<TenantRuntime>>,
         profile_id: String,
     },
 }
@@ -153,6 +247,8 @@ pub(super) struct SseStreamSpec {
     pub req_id: String,
     pub source: String,
     pub endpoint_id: Option<String>,
+    pub workspace_id: Option<String>,
+    pub used_token_id: Option<String>,
     pub summary_prefix: String,
     pub started: Instant,
     pub ttft_ms: u64,
@@ -165,7 +261,7 @@ pub(super) struct SseStreamSpec {
 /// - Uses `tokio::select! { biased; _ = tx.closed() => ..., shutdown_rx.changed() => ..., resp.chunk() => ... }`
 ///   with upfront `borrow_and_update()` check so client disconnects and server shutdown
 ///   immediately release `ActiveStreamGuard` without leaking `active_streams`
-/// - Emits a final `GatewayPulse` capturing truncation or mid-stream upstream errors
+/// - Emits a final `GatewayPulse` tagged with `workspace_id` capturing truncation or mid-stream upstream errors
 pub(super) fn stream_sse_response(spec: SseStreamSpec) -> Response {
     let mut out_headers = spec.out_headers;
     if spec.force_sse_headers {
@@ -217,12 +313,17 @@ pub(super) fn stream_sse_response(spec: SseStreamSpec) -> Response {
                                         break;
                                     }
                                 }
-                                SseMode::McpRewrite { rt, profile_id } => {
+                                SseMode::McpRewrite { rt, tenant, profile_id } => {
                                     buffer.extend_from_slice(&chunk);
                                     while let Some((frame_end, delim_len)) = mcp::find_sse_frame_end(&buffer) {
                                         let frame_bytes: Vec<u8> = buffer.drain(..frame_end + delim_len).collect();
                                         let raw_frame = String::from_utf8_lossy(&frame_bytes);
-                                        let (rewritten, truncated) = rewrite_sse_frame(rt, profile_id, &raw_frame);
+                                        let (rewritten, truncated) = mcp::rewrite_sse_frame_for_target(
+                                            rt,
+                                            tenant.as_deref(),
+                                            profile_id,
+                                            &raw_frame,
+                                        );
                                         if truncated {
                                             any_truncated = true;
                                         }
@@ -254,11 +355,13 @@ pub(super) fn stream_sse_response(spec: SseStreamSpec) -> Response {
             && !buffer.is_empty()
             && let SseMode::McpRewrite {
                 ref rt,
+                ref tenant,
                 ref profile_id,
             } = spec.mode
         {
             let tail = String::from_utf8_lossy(&buffer);
-            let (rewritten, truncated) = rewrite_sse_frame(rt, profile_id, &tail);
+            let (rewritten, truncated) =
+                mcp::rewrite_sse_frame_for_target(rt, tenant.as_deref(), profile_id, &tail);
             if truncated {
                 any_truncated = true;
             }
@@ -282,8 +385,10 @@ pub(super) fn stream_sse_response(spec: SseStreamSpec) -> Response {
             ""
         };
         let summary = format!("{}{err_suffix} -> {}", spec.summary_prefix, status.as_u16());
-        emit_gateway_pulse(
+        emit_workspace_pulse(
             &spec.state,
+            spec.workspace_id,
+            spec.used_token_id,
             PulseParams {
                 req_id: Some(spec.req_id),
                 source: spec.source,

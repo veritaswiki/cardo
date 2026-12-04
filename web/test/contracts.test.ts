@@ -3,6 +3,15 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  fetchAuthSession,
+  fetchUserSessions,
+  fetchWorkspaceMembers,
+  fetchWorkspaceResources,
+  parseWorkspaceResourcesJson,
+  postCreateWorkspaceInvite,
+  postCreateWorkspaceToken,
+} from "../src/api/auth.ts";
+import {
   CardoApiError,
   buildLogQueryParams,
   diagnosticSnapshotFilename,
@@ -18,6 +27,7 @@ import {
   postControlApply,
   postControlPlan,
   postControlRollback,
+  setActiveWorkspaceHeader,
   unwrapEnvelope,
   type FetchLike,
 } from "../src/api/client.ts";
@@ -30,6 +40,29 @@ import {
   formatLatencyMs,
   formatUptime,
 } from "../src/lib/format.ts";
+import type {
+  AccountUserView,
+  ApiTokenCreated,
+  ApiTokenView,
+  AuthSessionState,
+  ExternalOAuthKind,
+  PublicOAuthProviderView,
+  RegistrationMode,
+  UserSessionView,
+  WorkspaceAiUpstreamConfig,
+  WorkspaceIngressRouteConfig,
+  WorkspaceInviteCreated,
+  WorkspaceInviteView,
+  WorkspaceMcpProfileConfig,
+  WorkspaceMemberView,
+  WorkspaceModelContractConfig,
+  WorkspaceNodeConfig,
+  WorkspacePortalGroupConfig,
+  WorkspacePortalServiceConfig,
+  WorkspaceResourcesDoc,
+  WorkspaceRole,
+  WorkspaceView,
+} from "../src/types/auth.ts";
 import type {
   AiConnectSnapshot,
   AiPipeProfileView,
@@ -92,6 +125,12 @@ interface WireFixturesFile {
     control_apply_422_rollback: ApiEnvelope<ApplyReceipt>;
     control_rollback: ApiEnvelope<RollbackReceipt>;
     api_error: ApiEnvelope<null>;
+    auth_session: ApiEnvelope<AuthSessionState>;
+    workspace_members: ApiEnvelope<WorkspaceMemberView[]>;
+    workspace_invite_created: ApiEnvelope<WorkspaceInviteCreated>;
+    api_token_created: ApiEnvelope<ApiTokenCreated>;
+    user_sessions: ApiEnvelope<UserSessionView[]>;
+    workspace_resources: ApiEnvelope<WorkspaceResourcesDoc>;
   };
   enums: {
     severity: string[];
@@ -105,6 +144,9 @@ interface WireFixturesFile {
     capability: string[];
     slot_health: unknown[];
     slot_lifecycle_state: string[];
+    workspace_role: string[];
+    registration_mode: string[];
+    external_oauth_kind: string[];
   };
   probe_acks: {
     heartbeat_ack: ApiEnvelope<{ accepted: boolean; node_id: string }>;
@@ -132,7 +174,7 @@ function makeMockFetch(
 
 function assertExactKeys<T extends object>(
   value: unknown,
-  keyMap: Record<keyof T, true>,
+  keyMap: Record<keyof T, true | "optional">,
   label: string,
 ): asserts value is T {
   expect(
@@ -140,10 +182,17 @@ function assertExactKeys<T extends object>(
     `${label} must be a JSON object`,
   ).toBe(true);
   const actualKeys = Object.keys(value as Record<string, unknown>).sort();
-  const expectedKeys = Object.keys(keyMap).sort();
-  expect(actualKeys, `Rust↔TS field drift detected in ${label}`).toEqual(
-    expectedKeys,
-  );
+  const allowed = new Set(Object.keys(keyMap));
+  const required = Object.entries(keyMap)
+    .filter(([, mode]) => mode === true)
+    .map(([k]) => k)
+    .sort();
+  const unexpected = actualKeys.filter((k) => !allowed.has(k));
+  const missing = required.filter((k) => !actualKeys.includes(k));
+  expect(
+    { missing, unexpected },
+    `Rust↔TS field drift detected in ${label}`,
+  ).toEqual({ missing: [], unexpected: [] });
 }
 
 function assertExactEnumVariants<T extends string>(
@@ -252,7 +301,7 @@ const PORTAL_GROUP_KEYS: Record<keyof PortalGroupView, true> = {
   services: true,
 };
 
-const HUB_SNAPSHOT_KEYS: Record<keyof HubSnapshot, true> = {
+const HUB_SNAPSHOT_KEYS: Record<keyof HubSnapshot, true | "optional"> = {
   version: true,
   generated_at: true,
   overall: true,
@@ -262,6 +311,7 @@ const HUB_SNAPSHOT_KEYS: Record<keyof HubSnapshot, true> = {
   groups: true,
   modules: true,
   update: true,
+  workspace_id: "optional",
 };
 
 const DISK_USAGE_KEYS: Record<keyof DiskUsageView, true> = {
@@ -328,13 +378,14 @@ const TAILSCALE_EXPOSURE_KEYS: Record<keyof TailscaleExposure, true> = {
   note: true,
 };
 
-const NETWORK_SNAPSHOT_KEYS: Record<keyof NetworkSnapshot, true> = {
+const NETWORK_SNAPSHOT_KEYS: Record<keyof NetworkSnapshot, true | "optional"> = {
   generated_at: true,
   tailscale_online: true,
   tailscale_self_ip: true,
   nodes: true,
   ingress_routes: true,
   tailscale_exposures: true,
+  workspace_id: "optional",
 };
 
 const AI_PIPE_PROFILE_KEYS: Record<keyof AiPipeProfileView, true> = {
@@ -387,7 +438,7 @@ const CLIENT_SNIPPET_KEYS: Record<keyof ClientSnippetBundle, true> = {
   notes: true,
 };
 
-const AI_CONNECT_SNAPSHOT_KEYS: Record<keyof AiConnectSnapshot, true> = {
+const AI_CONNECT_SNAPSHOT_KEYS: Record<keyof AiConnectSnapshot, true | "optional"> = {
   generated_at: true,
   mcp_profiles: true,
   model_contracts: true,
@@ -395,6 +446,7 @@ const AI_CONNECT_SNAPSHOT_KEYS: Record<keyof AiConnectSnapshot, true> = {
   recent_plans: true,
   control_mcp_path: true,
   can_rollback: true,
+  workspace_id: "optional",
 };
 
 const CONFIG_DIFF_ENTRY_KEYS: Record<keyof ConfigDiffEntry, true> = {
@@ -442,7 +494,7 @@ const ROLLBACK_RECEIPT_KEYS: Record<keyof RollbackReceipt, true> = {
   restored_sha256: true,
 };
 
-const LOG_ENTRY_KEYS: Record<keyof LogEntry, true> = {
+const LOG_ENTRY_KEYS: Record<keyof LogEntry, true | "optional"> = {
   id: true,
   ts: true,
   req_id: true,
@@ -457,6 +509,7 @@ const LOG_ENTRY_KEYS: Record<keyof LogEntry, true> = {
   total_ms: true,
   bytes: true,
   message: true,
+  workspace_id: "optional",
 };
 
 const LOGS_RESPONSE_KEYS: Record<keyof LogsResponse, true> = {
@@ -499,6 +552,188 @@ const PROBE_HEARTBEAT_ACK_KEYS: Record<keyof ProbeHeartbeatAck, true> = {
 const PROBE_LOGS_ACK_KEYS: Record<keyof ProbeLogsAck, true> = {
   ingested: true,
   node_id: true,
+};
+
+// Multi-tenant v0.3.0 Account / Workspace / RBAC / Token / Resource DTO key maps
+const ACCOUNT_USER_KEYS: Record<keyof AccountUserView, true> = {
+  id: true,
+  username: true,
+  email: true,
+  display_name: true,
+  avatar_url: true,
+  is_superadmin: true,
+  providers: true,
+  created_at: true,
+};
+
+const WORKSPACE_VIEW_KEYS: Record<keyof WorkspaceView, true> = {
+  id: true,
+  slug: true,
+  name: true,
+  is_personal: true,
+  role: true,
+  member_count: true,
+  created_at: true,
+};
+
+const PUBLIC_OAUTH_PROVIDER_KEYS: Record<keyof PublicOAuthProviderView, true> = {
+  id: true,
+  kind: true,
+  display_name: true,
+  start_url: true,
+};
+
+const AUTH_SESSION_KEYS: Record<keyof AuthSessionState, true> = {
+  authenticated: true,
+  auth_required: true,
+  setup_required: true,
+  registration_mode: true,
+  legacy_admin_mode: true,
+  user: true,
+  active_workspace: true,
+  workspaces: true,
+  oauth_providers: true,
+};
+
+const WORKSPACE_MEMBER_KEYS: Record<keyof WorkspaceMemberView, true> = {
+  user_id: true,
+  username: true,
+  display_name: true,
+  email: true,
+  role: true,
+  joined_at: true,
+};
+
+const WORKSPACE_INVITE_KEYS: Record<keyof WorkspaceInviteView, true> = {
+  id: true,
+  workspace_id: true,
+  role: true,
+  code_preview: true,
+  expires_at: true,
+  created_by: true,
+  max_uses: true,
+  uses: true,
+  created_at: true,
+};
+
+const WORKSPACE_INVITE_CREATED_KEYS: Record<keyof WorkspaceInviteCreated, true> = {
+  invite: true,
+  code: true,
+};
+
+const API_TOKEN_KEYS: Record<keyof ApiTokenView, true> = {
+  id: true,
+  workspace_id: true,
+  name: true,
+  prefix: true,
+  scopes: true,
+  allowed_routes: true,
+  last_used_at: true,
+  expires_at: true,
+  created_at: true,
+};
+
+const API_TOKEN_CREATED_KEYS: Record<keyof ApiTokenCreated, true> = {
+  token: true,
+  secret: true,
+};
+
+const USER_SESSION_KEYS: Record<keyof UserSessionView, true> = {
+  id: true,
+  active_workspace_id: true,
+  user_agent: true,
+  current: true,
+  created_at: true,
+  last_seen_at: true,
+  expires_at: true,
+};
+
+const WORKSPACE_RESOURCES_KEYS: Record<keyof WorkspaceResourcesDoc, true> = {
+  portal_groups: true,
+  ai_upstreams: true,
+  mcp_profiles: true,
+  model_contracts: true,
+  nodes: true,
+  ingress_routes: true,
+};
+
+const WS_PORTAL_GROUP_KEYS: Record<keyof WorkspacePortalGroupConfig, true> = {
+  id: true,
+  title: true,
+  services: true,
+};
+
+const WS_PORTAL_SERVICE_KEYS: Record<keyof Required<WorkspacePortalServiceConfig>, true> = {
+  id: true,
+  name: true,
+  local_url: true,
+  tailnet_url: true,
+  public_url: true,
+  health_url: true,
+  endpoint_id: true,
+  labels: true,
+};
+
+const WS_AI_UPSTREAM_KEYS: Record<keyof Required<WorkspaceAiUpstreamConfig>, true> = {
+  id: true,
+  kind: true,
+  url: true,
+  auth_mode: true,
+  auth_header: true,
+  auth_secret_ref: true,
+  disable_keepalive: true,
+  timeout_secs: true,
+};
+
+const WS_MCP_PROFILE_KEYS: Record<keyof Required<WorkspaceMcpProfileConfig>, true> = {
+  id: true,
+  path: true,
+  upstream_id: true,
+  auth_scheme: true,
+  read_only: true,
+  allow_tools: true,
+  deny_tools: true,
+  write_tool_prefixes: true,
+  strip_headers: true,
+  inject_headers: true,
+  max_response_bytes: true,
+  rate_limit_rpm: true,
+  resource_name: true,
+  scopes: true,
+};
+
+const WS_MODEL_CONTRACT_KEYS: Record<keyof Required<WorkspaceModelContractConfig>, true> = {
+  alias: true,
+  upstream_id: true,
+  upstream_model: true,
+  context_window: true,
+  max_output_tokens: true,
+  allowed_efforts: true,
+  denied_efforts: true,
+  rpm_limit: true,
+  daily_budget_usd: true,
+  enabled: true,
+  phase_note: true,
+};
+
+const WS_NODE_KEYS: Record<keyof Required<WorkspaceNodeConfig>, true> = {
+  id: true,
+  display_name: true,
+  role: true,
+  tailscale_ip: true,
+  address: true,
+  expected_services: true,
+};
+
+const WS_INGRESS_ROUTE_KEYS: Record<keyof Required<WorkspaceIngressRouteConfig>, true> = {
+  id: true,
+  host: true,
+  path_prefix: true,
+  exposure: true,
+  auth_mode: true,
+  target_url: true,
+  endpoint_id: true,
+  track: true,
 };
 
 // ---------------------------------------------------------------------------
@@ -591,6 +826,22 @@ describe("Rust <-> TypeScript golden wire contract lock (contracts/wire-fixtures
       rolled_back: true,
       disabled: true,
     };
+    const WORKSPACE_ROLE_VARIANTS: Record<WorkspaceRole, true> = {
+      owner: true,
+      admin: true,
+      member: true,
+      viewer: true,
+    };
+    const REGISTRATION_MODE_VARIANTS: Record<RegistrationMode, true> = {
+      open: true,
+      invite_only: true,
+      disabled: true,
+    };
+    const EXTERNAL_OAUTH_KIND_VARIANTS: Record<ExternalOAuthKind, true> = {
+      google: true,
+      github: true,
+      oidc: true,
+    };
 
     assertExactEnumVariants(FIXTURES.enums.severity, SEVERITY_VARIANTS, "Severity");
     assertExactEnumVariants(
@@ -617,6 +868,21 @@ describe("Rust <-> TypeScript golden wire contract lock (contracts/wire-fixtures
       FIXTURES.enums.slot_lifecycle_state,
       SLOT_LIFECYCLE_VARIANTS,
       "SlotLifecycleState",
+    );
+    assertExactEnumVariants(
+      FIXTURES.enums.workspace_role,
+      WORKSPACE_ROLE_VARIANTS,
+      "WorkspaceRole",
+    );
+    assertExactEnumVariants(
+      FIXTURES.enums.registration_mode,
+      REGISTRATION_MODE_VARIANTS,
+      "RegistrationMode",
+    );
+    assertExactEnumVariants(
+      FIXTURES.enums.external_oauth_kind,
+      EXTERNAL_OAUTH_KIND_VARIANTS,
+      "ExternalOAuthKind",
     );
 
     // Exhaustive tagged SlotHealth check covering all 3 discriminated variants.
@@ -812,13 +1078,110 @@ describe("Rust <-> TypeScript golden wire contract lock (contracts/wire-fixtures
     );
     expect(logsAckData.ingested).toBe(12);
     expect(typeof logsAckData.node_id).toBe("string");
+
+    // Multi-tenant v0.3.0 golden envelopes & nested DTOs
+    assertExactKeys<AuthSessionState>(
+      env.auth_session.data,
+      AUTH_SESSION_KEYS,
+      "AuthSessionState",
+    );
+    assertExactKeys<AccountUserView>(
+      env.auth_session.data.user,
+      ACCOUNT_USER_KEYS,
+      "AccountUserView",
+    );
+    assertExactKeys<WorkspaceView>(
+      env.auth_session.data.active_workspace,
+      WORKSPACE_VIEW_KEYS,
+      "WorkspaceView(active)",
+    );
+    assertExactKeys<WorkspaceView>(
+      env.auth_session.data.workspaces[0],
+      WORKSPACE_VIEW_KEYS,
+      "WorkspaceView[0]",
+    );
+    assertExactKeys<PublicOAuthProviderView>(
+      env.auth_session.data.oauth_providers[0],
+      PUBLIC_OAUTH_PROVIDER_KEYS,
+      "PublicOAuthProviderView[0]",
+    );
+    assertExactKeys<WorkspaceMemberView>(
+      env.workspace_members.data?.[0],
+      WORKSPACE_MEMBER_KEYS,
+      "WorkspaceMemberView[0]",
+    );
+    assertExactKeys<WorkspaceInviteCreated>(
+      env.workspace_invite_created.data,
+      WORKSPACE_INVITE_CREATED_KEYS,
+      "WorkspaceInviteCreated",
+    );
+    assertExactKeys<WorkspaceInviteView>(
+      env.workspace_invite_created.data.invite,
+      WORKSPACE_INVITE_KEYS,
+      "WorkspaceInviteView",
+    );
+    assertExactKeys<ApiTokenCreated>(
+      env.api_token_created.data,
+      API_TOKEN_CREATED_KEYS,
+      "ApiTokenCreated",
+    );
+    assertExactKeys<ApiTokenView>(
+      env.api_token_created.data.token,
+      API_TOKEN_KEYS,
+      "ApiTokenView",
+    );
+    assertExactKeys<UserSessionView>(
+      env.user_sessions.data?.[0],
+      USER_SESSION_KEYS,
+      "UserSessionView[0]",
+    );
+    assertExactKeys<WorkspaceResourcesDoc>(
+      env.workspace_resources.data,
+      WORKSPACE_RESOURCES_KEYS,
+      "WorkspaceResourcesDoc",
+    );
+    assertExactKeys<WorkspacePortalGroupConfig>(
+      env.workspace_resources.data.portal_groups[0],
+      WS_PORTAL_GROUP_KEYS,
+      "WorkspacePortalGroupConfig",
+    );
+    assertExactKeys<Required<WorkspacePortalServiceConfig>>(
+      env.workspace_resources.data.portal_groups[0]?.services[0],
+      WS_PORTAL_SERVICE_KEYS,
+      "WorkspacePortalServiceConfig",
+    );
+    assertExactKeys<Required<WorkspaceAiUpstreamConfig>>(
+      env.workspace_resources.data.ai_upstreams[0],
+      WS_AI_UPSTREAM_KEYS,
+      "WorkspaceAiUpstreamConfig",
+    );
+    assertExactKeys<Required<WorkspaceMcpProfileConfig>>(
+      env.workspace_resources.data.mcp_profiles[0],
+      WS_MCP_PROFILE_KEYS,
+      "WorkspaceMcpProfileConfig",
+    );
+    assertExactKeys<Required<WorkspaceModelContractConfig>>(
+      env.workspace_resources.data.model_contracts[0],
+      WS_MODEL_CONTRACT_KEYS,
+      "WorkspaceModelContractConfig",
+    );
+    assertExactKeys<Required<WorkspaceNodeConfig>>(
+      env.workspace_resources.data.nodes[0],
+      WS_NODE_KEYS,
+      "WorkspaceNodeConfig",
+    );
+    assertExactKeys<Required<WorkspaceIngressRouteConfig>>(
+      env.workspace_resources.data.ingress_routes[0],
+      WS_INGRESS_ROUTE_KEYS,
+      "WorkspaceIngressRouteConfig",
+    );
   });
 });
 
 describe("ApiEnvelope & client.ts parsing against Rust golden envelopes", () => {
   it("unwraps valid Rust golden ApiEnvelope with warnings", () => {
     const unwrapped = unwrapEnvelope<HubSnapshot>(FIXTURES.envelopes.hub, 200);
-    expect(unwrapped.data.version).toBe("0.2.0");
+    expect(unwrapped.data.version).toBe("0.3.0");
     expect(unwrapped.data.modules[1]?.health).toEqual({
       status: "degraded",
       reason: "upstream latency elevated",
@@ -979,6 +1342,71 @@ describe("ApiEnvelope & client.ts parsing against Rust golden envelopes", () => 
       { url: "/api/control/rollback", method: "POST", body: "{}" },
     ]);
   });
+
+  it("consumes multi-tenant auth/workspace golden envelopes and injects X-Cardo-Workspace header", async () => {
+    const seenHeaders: Array<Record<string, string>> = [];
+    setActiveWorkspaceHeader("ws-team-002");
+    try {
+      await fetchHub(
+        undefined,
+        makeMockFetch(200, FIXTURES.envelopes.hub, (_u, init) => {
+          seenHeaders.push((init?.headers as Record<string, string>) ?? {});
+        }),
+      );
+      expect(seenHeaders[0]?.["X-Cardo-Workspace"]).toBe("ws-team-002");
+    } finally {
+      setActiveWorkspaceHeader(null);
+    }
+
+    const sess = await fetchAuthSession(
+      undefined,
+      makeMockFetch(200, FIXTURES.envelopes.auth_session),
+    );
+    expect(sess.data.authenticated).toBe(true);
+    expect(sess.data.oauth_providers.map((p) => p.kind)).toEqual(["google", "github"]);
+
+    const members = await fetchWorkspaceMembers(
+      "ws-team-002",
+      undefined,
+      makeMockFetch(200, FIXTURES.envelopes.workspace_members),
+    );
+    expect(members.data[0]?.role).toBe("owner");
+
+    const inv = await postCreateWorkspaceInvite(
+      "ws-team-002",
+      { role: "member", max_uses: 5 },
+      undefined,
+      makeMockFetch(200, FIXTURES.envelopes.workspace_invite_created),
+    );
+    expect(inv.data.code).toBe("cardo_inv_example_code_001");
+
+    const tok = await postCreateWorkspaceToken(
+      "ws-personal-001",
+      { name: "Desktop IDE MCP", scopes: ["mcp:tools"] },
+      undefined,
+      makeMockFetch(200, FIXTURES.envelopes.api_token_created),
+    );
+    expect(tok.data.secret.startsWith("cardo_pat_")).toBe(true);
+
+    const sessions = await fetchUserSessions(
+      undefined,
+      makeMockFetch(200, FIXTURES.envelopes.user_sessions),
+    );
+    expect(sessions.data[0]?.current).toBe(true);
+
+    const resources = await fetchWorkspaceResources(
+      "ws-team-002",
+      undefined,
+      makeMockFetch(200, FIXTURES.envelopes.workspace_resources),
+    );
+    const parsed = parseWorkspaceResourcesJson(JSON.stringify(resources.data));
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.doc.portal_groups).toHaveLength(1);
+      expect(parsed.doc.mcp_profiles[0]?.id).toBe("ws-nmem-ro");
+    }
+    expect(parseWorkspaceResourcesJson('{"unknown_key":[]}').ok).toBe(false);
+  });
 });
 
 describe("buildLogQueryParams & formatDiagnosticSnapshot", () => {
@@ -1015,7 +1443,7 @@ describe("buildLogQueryParams & formatDiagnosticSnapshot", () => {
     const formatted = formatDiagnosticSnapshot(bundle);
     expect(formatted.endsWith("\n")).toBe(true);
     const roundTrip = JSON.parse(formatted) as DiagnosticBundle;
-    expect(roundTrip.cardo_version).toBe("0.2.0");
+    expect(roundTrip.cardo_version).toBe("0.3.0");
     expect(roundTrip.recent_errors[0]?.err_class).toBe("policy_blocked");
 
     expect(diagnosticSnapshotFilename(bundle)).toBe(

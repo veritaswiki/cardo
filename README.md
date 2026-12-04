@@ -13,6 +13,7 @@
 
 - **对人**：把每天要打开的十几个网站、项目、AI 工具与多台服务器收口到**一个极度克制精美的枢纽站点**，并统一接管所有服务的脱敏日志。
 - **对所有 Agent**：无论是当前还是未来的任意 Agent，只需连接 **Cardo 一个入口**，即可按声明式法则接入被授权的 MCP 工具、模型北向契约、网络拓扑与全服务诊断日志。
+- **多租户与零信任身份（`v0.3.0`）**：原生支持多租户 Workspaces 严格隔离、基于角色的 RBAC、作用域受限 PAT（Scoped PATs）、Argon2id 本地账户及 Google / GitHub OAuth 2.0 SSO 单点登录。
 
 > 支持 **Linux (`x86_64`)**、**macOS (`aarch64` / `x86_64`)** 与 **Android (`aarch64` 方案二：零 `VpnService` 本机 `127.0.0.1` 回环引擎 + 三车道出站路由，原生与 Bettbox / Mihomo / sing-box 共存)**。
 

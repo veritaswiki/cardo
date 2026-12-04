@@ -1206,7 +1206,7 @@ a {
 }
 
 .drawer-panel-wide {
-  width: 620px;
+  width: min(560px, 92vw);
 }
 
 .drawer-head {
@@ -1243,7 +1243,7 @@ a {
 .drawer-body {
   flex: 1;
   overflow-y: auto;
-  padding: 16px 18px 24px;
+  padding: 16px 18px 36px;
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -1858,6 +1858,505 @@ a {
 }
 
 /* -------------------------------------------------------------------------
+ * Multi-Tenant Auth Gate, Workspace Switcher & Account Drawer (v0.3.0)
+ * ------------------------------------------------------------------------- */
+
+.auth-shell {
+  position: relative;
+  min-height: 100dvh;
+  overflow-y: auto;
+  background-color: var(--bg-canvas);
+}
+
+.auth-theme-bar {
+  position: absolute;
+  top: max(14px, env(safe-area-inset-top));
+  right: max(16px, env(safe-area-inset-right));
+  z-index: var(--z-header);
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.auth-gate {
+  min-height: 100dvh;
+  overflow-y: auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(60px + env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) calc(32px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+}
+
+.auth-card,
+.auth-head,
+.auth-oauth-list,
+.auth-form,
+.auth-field,
+.ws-popover-list,
+.ws-option-main,
+.ws-popover-foot,
+.account-list,
+.account-row-main,
+.account-panel,
+.secret-callout {
+  display: flex;
+  flex-direction: column;
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 400px;
+  padding: 28px 24px 22px;
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-palette);
+  gap: 16px;
+  animation: cardo-modal-in var(--dur-modal) var(--ease-out-expo);
+}
+
+.auth-head {
+  gap: 7px;
+}
+
+.auth-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  margin-bottom: 4px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background-color: var(--bg-elevated);
+  color: var(--accent-ink);
+  pointer-events: none;
+}
+
+.auth-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 1.28;
+  text-wrap: balance;
+  color: var(--ink-primary);
+}
+
+.auth-subtitle {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.45;
+  text-wrap: pretty;
+  color: var(--ink-secondary);
+}
+
+.auth-mode-tabs,
+.account-tabs {
+  width: 100%;
+  display: flex;
+}
+
+.auth-mode-tabs .segment-btn,
+.account-tabs .segment-btn {
+  flex: 1;
+  min-width: 0;
+  padding: 0 8px;
+  white-space: nowrap;
+}
+
+.auth-mode-tabs .segment-btn-active,
+.account-tabs .segment-btn-active {
+  background-color: var(--bg-elevated);
+  color: var(--ink-primary);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.auth-oauth-list {
+  gap: 8px;
+}
+
+.auth-oauth-btn,
+.auth-submit {
+  width: 100%;
+  height: 38px;
+}
+
+.auth-oauth-btn {
+  gap: 8px;
+  background-color: var(--bg-elevated);
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.auth-submit {
+  margin-top: 2px;
+}
+
+.auth-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  color: var(--ink-muted);
+  user-select: none;
+}
+
+.auth-divider::before,
+.auth-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background-color: var(--border-hairline);
+}
+
+.auth-form {
+  gap: 12px;
+}
+
+.auth-field {
+  gap: 5px;
+  min-width: 0;
+}
+
+.auth-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
+.auth-field .control-input,
+.auth-field .control-select {
+  width: 100%;
+  min-width: 0;
+}
+
+.auth-foot {
+  padding-top: 12px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.ws-switcher {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex-shrink: 0;
+}
+
+.ws-trigger,
+.ws-avatar-btn,
+.ws-option,
+.ws-action-btn {
+  cursor: pointer;
+  user-select: none;
+  transition-timing-function: var(--ease-out-expo);
+  transition-duration: var(--dur-fast);
+}
+
+.ws-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  max-width: 184px;
+  min-width: 0;
+  padding: 0 8px 0 9px;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-inset);
+  color: var(--ink-primary);
+  font-size: 12px;
+  font-weight: 500;
+  transition-property: border-color, background-color, color, transform;
+}
+
+.ws-trigger:active:not(:disabled),
+.ws-avatar-btn:active,
+.ws-option:active:not(:disabled),
+.ws-action-btn:active {
+  transform: scale(0.97);
+}
+
+.ws-trigger:disabled,
+.ws-option:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.ws-kind-icon,
+.ws-trigger-chevron,
+.ws-option-check {
+  flex-shrink: 0;
+  pointer-events: none;
+}
+
+.ws-kind-icon,
+.ws-trigger-chevron {
+  color: var(--ink-muted);
+}
+
+.ws-option-check {
+  color: var(--accent-ink);
+}
+
+.ws-trigger-name,
+.ws-option-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ws-avatar-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  flex-shrink: 0;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  background-color: var(--bg-elevated);
+  overflow: hidden;
+  transition-property: border-color, background-color, transform;
+}
+
+.ws-avatar-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.ws-avatar-initials {
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--accent-ink);
+  pointer-events: none;
+}
+
+.ws-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: var(--z-popover);
+  width: 268px;
+  max-width: calc(100vw - 24px);
+  background-color: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-palette);
+  overflow: hidden;
+  animation: cardo-modal-in var(--dur-fast) var(--ease-out-expo);
+}
+
+.ws-popover-head {
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border-hairline);
+  background-color: var(--bg-subtle);
+}
+
+.ws-popover-list {
+  gap: 2px;
+  padding: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+
+.ws-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-primary);
+  text-align: left;
+  transition-property: background-color, border-color, transform;
+}
+
+.ws-option-active {
+  background-color: var(--bg-elevated);
+  border-color: var(--border-hairline);
+}
+
+.ws-option-main,
+.account-row-main {
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ws-option-name {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--ink-primary);
+}
+
+.ws-popover-foot {
+  gap: 2px;
+  padding: 6px;
+  border-top: 1px solid var(--border-hairline);
+  background-color: var(--bg-subtle);
+}
+
+.ws-action-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 9px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  transition-property: background-color, color, transform;
+}
+
+.account-identity-bar,
+.account-row,
+.secret-callout-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-width: 0;
+}
+
+.account-identity-bar {
+  gap: 12px;
+  padding: 10px 12px;
+  background-color: var(--bg-inset);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+}
+
+.account-list {
+  border-top: 1px solid var(--border-hairline);
+}
+
+.account-row {
+  gap: 10px;
+  padding: 10px 2px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.account-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.account-panel {
+  gap: 10px;
+  padding: 12px;
+  background-color: var(--bg-inset);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+}
+
+.account-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.account-inline-form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.account-panel .control-input,
+.account-panel .control-select,
+.account-panel .btn,
+.account-inline-form .control-input,
+.account-inline-form .btn {
+  height: 36px;
+}
+
+.account-inline-form .control-input {
+  flex: 1;
+  min-width: 0;
+}
+
+.account-role-select {
+  min-width: 104px;
+  height: 28px;
+  font-size: 12px;
+}
+
+.scope-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.account-resource-summary {
+  display: flex;
+  flex-wrap: wrap;
+}
+
+.secret-callout {
+  gap: 8px;
+  padding: 12px;
+  background-color: var(--sem-ok-soft);
+  border: 1px solid var(--sem-ok-border);
+  border-radius: var(--radius-sm);
+}
+
+.secret-callout .pane-head {
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.secret-callout .pane-head .btn {
+  flex-shrink: 0;
+}
+
+.secret-callout-row {
+  gap: 8px;
+  padding: 8px 10px;
+  background-color: var(--bg-inset);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-xs);
+}
+
+.secret-value {
+  font-size: 12px;
+  color: var(--ink-primary);
+  overflow-wrap: anywhere;
+  user-select: all;
+  min-width: 0;
+  flex: 1;
+}
+
+.account-resource-summary {
+  gap: 6px 12px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.account-json-editor {
+  min-height: 260px;
+  white-space: pre;
+  overflow-x: auto;
+}
+
+/* -------------------------------------------------------------------------
  * Fine-Pointer Hover Feedback Only (Zero Sticky Touch Hover on Mobile)
  * ------------------------------------------------------------------------- */
 
@@ -1933,6 +2432,25 @@ a {
   .vlog-row:hover {
     background-color: var(--bg-subtle);
   }
+
+  .ws-trigger:hover:not(:disabled) {
+    border-color: var(--border-strong);
+    background-color: var(--bg-elevated);
+  }
+
+  .ws-avatar-btn:hover {
+    border-color: var(--border-strong);
+    background-color: var(--bg-hover);
+  }
+
+  .ws-option:hover:not(:disabled) {
+    background-color: var(--bg-hover);
+  }
+
+  .ws-action-btn:hover {
+    background-color: var(--bg-hover);
+    color: var(--ink-primary);
+  }
 }
 
 /* -------------------------------------------------------------------------
@@ -1940,6 +2458,14 @@ a {
  * ------------------------------------------------------------------------- */
 
 @media (max-width: 1180px) {
+  .shell-header-inner {
+    gap: 14px;
+  }
+
+  .ws-trigger {
+    max-width: 148px;
+  }
+
   .split-surface {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -2375,7 +2901,13 @@ a {
   }
 
   .drawer-body {
-    padding: 14px 14px calc(24px + env(safe-area-inset-bottom));
+    padding: 14px 14px calc(36px + env(safe-area-inset-bottom));
+  }
+
+  .drawer-body .section-title-group {
+    flex-direction: row;
+    align-items: baseline;
+    gap: 8px;
   }
 
   .drawer-body .code-block {
@@ -2427,6 +2959,118 @@ a {
   .palette-foot {
     display: none;
   }
+
+  .auth-gate {
+    align-items: flex-start;
+    padding: calc(68px + env(safe-area-inset-top)) 14px calc(28px + env(safe-area-inset-bottom));
+  }
+
+  .auth-card {
+    padding: 20px 18px 18px;
+    gap: 13px;
+  }
+
+  .auth-form {
+    gap: 10px;
+  }
+
+  .auth-oauth-btn,
+  .auth-submit,
+  .account-panel .control-input,
+  .account-panel .control-select,
+  .account-panel .btn,
+  .account-inline-form .control-input,
+  .account-inline-form .btn {
+    height: 44px;
+  }
+
+  .scope-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .ws-trigger,
+  .ws-avatar-btn {
+    height: 44px;
+    min-width: 44px;
+  }
+
+  .ws-option,
+  .ws-action-btn {
+    min-height: 44px;
+  }
+
+  .account-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .account-inline-form {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .account-inline-form .control-input {
+    flex: 0 0 auto;
+  }
+
+  .account-role-select {
+    height: 44px;
+    min-width: 112px;
+  }
+
+  .account-identity-bar,
+  .account-row {
+    flex-wrap: wrap;
+    align-items: flex-start;
+  }
+
+  .account-row-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .secret-callout-row {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
+@media (max-width: 560px) {
+  .brand-version,
+  .status-pill .cell-inline > span:last-child {
+    display: none;
+  }
+
+  .status-pill {
+    padding: 0 2px;
+    gap: 0;
+  }
+
+  .shell-right {
+    gap: 4px;
+  }
+
+  .ws-switcher {
+    gap: 4px;
+  }
+
+  .ws-trigger {
+    width: 44px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .ws-trigger-name {
+    display: none;
+  }
+
+  .ws-popover {
+    position: fixed;
+    left: 12px;
+    right: 12px;
+    top: calc(56px + env(safe-area-inset-top));
+    width: auto;
+    max-width: none;
+  }
 }
 
 @media (max-width: 359px) {
@@ -2454,7 +3098,9 @@ a {
   .drawer-scrim,
   .drawer-panel,
   .palette-scrim,
-  .palette-dialog {
+  .palette-dialog,
+  .ws-popover,
+  .auth-card {
     animation: none;
   }
 }

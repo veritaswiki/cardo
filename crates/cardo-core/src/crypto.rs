@@ -2,6 +2,8 @@
 //! probe signing/verification, and strict `0700`/`0600` atomic file IO utilities.
 
 use anyhow::{Context, Result, bail};
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::{Algorithm, Argon2, Params, Version};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
@@ -69,6 +71,77 @@ pub fn random_base64url(num_bytes: usize) -> String {
     let mut buf = vec![0u8; num_bytes];
     rand::rngs::OsRng.fill_bytes(&mut buf);
     base64url_encode(&buf)
+}
+
+/// Generates a prefixed high-entropy opaque token (`<prefix>_<43-char base64url>`,
+/// 256 bits of OS entropy), such as `cardo_pat_<43-char>` or `cardo_sid_<43-char>`.
+///
+/// Accepts either `"cardo_pat"` or `"cardo_pat_"` without duplicating the separator.
+pub fn generate_prefixed_token(prefix: &str) -> String {
+    let clean = prefix.trim();
+    let secret = random_base64url(32);
+    if clean.is_empty() {
+        secret
+    } else if clean.ends_with('_') || clean.ends_with('-') {
+        format!("{clean}{secret}")
+    } else {
+        format!("{clean}_{secret}")
+    }
+}
+
+/// Computes lowercase hex SHA-256 over an opaque token string for constant-time DB lookup
+/// without persisting plaintext session or API token secrets.
+pub fn hash_token_sha256_hex(token: &str) -> String {
+    sha256_hex(token.as_bytes())
+}
+
+const ARGON2ID_MEMORY_KIB: u32 = 19_456;
+const ARGON2ID_ITERATIONS: u32 = 2;
+const ARGON2ID_PARALLELISM: u32 = 1;
+const MAX_PASSWORD_BYTES: usize = 1024;
+
+/// Hashes a user password with Argon2id (OWASP baseline: `m=19456 KiB`, `t=2`, `p=1`,
+/// fresh 128-bit CSPRNG salt) and returns a standard PHC string (`$argon2id$v=19$...`).
+pub fn hash_password_argon2id(password: &str) -> Result<String> {
+    if password.is_empty() {
+        bail!("password must not be empty");
+    }
+    if password.len() > MAX_PASSWORD_BYTES {
+        bail!("password exceeds maximum allowed length of {MAX_PASSWORD_BYTES} bytes");
+    }
+    let params = Params::new(
+        ARGON2ID_MEMORY_KIB,
+        ARGON2ID_ITERATIONS,
+        ARGON2ID_PARALLELISM,
+        None,
+    )
+    .map_err(|e| anyhow::anyhow!("invalid argon2id parameters: {e}"))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut salt_bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut salt_bytes);
+    let salt = SaltString::encode_b64(&salt_bytes)
+        .map_err(|e| anyhow::anyhow!("failed encoding argon2 salt: {e}"))?;
+    let phc = argon2
+        .hash_password(password.as_bytes(), &salt)
+        .map_err(|e| anyhow::anyhow!("failed hashing password with argon2id: {e}"))?;
+    Ok(phc.to_string())
+}
+
+/// Verifies a plaintext password against an Argon2id PHC hash string in constant time.
+/// Rejects malformed hashes and non-Argon2id algorithms fail-closed.
+pub fn verify_password_argon2id(password: &str, phc_hash: &str) -> bool {
+    if password.is_empty() || password.len() > MAX_PASSWORD_BYTES || phc_hash.trim().is_empty() {
+        return false;
+    }
+    let Ok(parsed) = PasswordHash::new(phc_hash.trim()) else {
+        return false;
+    };
+    if parsed.algorithm.as_str() != Algorithm::Argon2id.as_str() {
+        return false;
+    }
+    Argon2::default()
+        .verify_password(password.as_bytes(), &parsed)
+        .is_ok()
 }
 
 /// Computes HMAC-SHA256 over `data` using `key` and encodes the digest as unpadded base64url.
@@ -507,5 +580,57 @@ mod tests {
                 .verify_and_record(secret, now - 30, "n-skew", body, &old_sig, now)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn argon2id_password_hashing_and_prefixed_tokens_work() {
+        let phc1 = hash_password_argon2id("correct horse battery staple").unwrap();
+        let phc2 = hash_password_argon2id("correct horse battery staple").unwrap();
+        assert!(phc1.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"));
+        assert_ne!(phc1, phc2, "fresh CSPRNG salt must differ across hashes");
+        assert!(verify_password_argon2id(
+            "correct horse battery staple",
+            &phc1
+        ));
+        assert!(verify_password_argon2id(
+            "correct horse battery staple",
+            &phc2
+        ));
+        assert!(!verify_password_argon2id("wrong password", &phc1));
+        assert!(!verify_password_argon2id("", &phc1));
+        assert!(!verify_password_argon2id(
+            "correct horse battery staple",
+            "not-a-phc-hash"
+        ));
+        assert!(hash_password_argon2id("").is_err());
+        assert!(hash_password_argon2id(&"a".repeat(MAX_PASSWORD_BYTES + 1)).is_err());
+
+        // Reject algorithm downgrade from argon2id to argon2i
+        let downgraded = phc1.replacen("$argon2id$", "$argon2i$", 1);
+        assert!(!verify_password_argon2id(
+            "correct horse battery staple",
+            &downgraded
+        ));
+
+        // Prefixed tokens (`cardo_pat_` / `cardo_sid_`) + SHA-256 hex digest
+        let pat_a = generate_prefixed_token("cardo_pat");
+        let pat_b = generate_prefixed_token("cardo_pat_");
+        let sid_a = generate_prefixed_token("cardo_sid");
+        let sid_b = generate_prefixed_token("cardo_sid_");
+        assert!(pat_a.starts_with("cardo_pat_"));
+        assert!(pat_b.starts_with("cardo_pat_"));
+        assert!(!pat_b.starts_with("cardo_pat__"));
+        assert_eq!(pat_a.len(), "cardo_pat_".len() + 43);
+        assert_eq!(pat_b.len(), "cardo_pat_".len() + 43);
+        assert!(sid_a.starts_with("cardo_sid_"));
+        assert!(sid_b.starts_with("cardo_sid_"));
+        assert_eq!(sid_a.len(), "cardo_sid_".len() + 43);
+        assert_eq!(sid_b.len(), "cardo_sid_".len() + 43);
+        assert_ne!(pat_a, pat_b);
+        assert_ne!(sid_a, sid_b);
+
+        let digest = hash_token_sha256_hex(&pat_a);
+        assert_eq!(digest.len(), 64);
+        assert_eq!(digest, sha256_hex(pat_a.as_bytes()));
     }
 }

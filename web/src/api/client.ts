@@ -1,3 +1,4 @@
+import { invalidateResourceCache } from "../lib/useResource.ts";
 import type {
   AiConnectSnapshot,
   ApiEnvelope,
@@ -14,6 +15,23 @@ import type {
   RollbackReceipt,
   UpdateStatusView,
 } from "../types/cardo.ts";
+
+export { invalidateResourceCache };
+
+let activeWorkspaceId: string | null = null;
+
+/**
+ * Sets or clears the active workspace ID sent via `X-Cardo-Workspace`
+ * on management API requests alongside same-origin session cookies.
+ */
+export function setActiveWorkspaceHeader(workspaceId: string | null): void {
+  const clean = workspaceId?.trim() || null;
+  activeWorkspaceId = clean;
+}
+
+export function getActiveWorkspaceHeader(): string | null {
+  return activeWorkspaceId;
+}
 
 export interface UnwrappedEnvelope<T> {
   data: T;
@@ -184,6 +202,9 @@ async function requestEnvelope<T>(
   const headers: Record<string, string> = {
     Accept: "application/json",
   };
+  if (activeWorkspaceId && path.startsWith("/api/")) {
+    headers["X-Cardo-Workspace"] = activeWorkspaceId;
+  }
   let body: string | undefined;
   if (options.body !== undefined) {
     headers["Content-Type"] = "application/json";

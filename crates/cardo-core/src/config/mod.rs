@@ -9,12 +9,12 @@ mod validate;
 
 pub use diff::{ConfigDiff, ConfigDiffChange, ConfigDiffEntry, diff_configs};
 pub use schema::{
-    AiPipeConfig, AiUpstreamConfig, AmpJwtConfig, AuthSchemeRequirement, CardoConfig,
-    ControlMcpConfig, IdentityConfig, IngressConfig, IngressRouteConfig, LedgerConfig,
-    LogFileSource, McpProfileConfig, MeshConfig, MeshNodeConfig, ModelAliasConfig, OAuth21Config,
-    OutboundConfig, OutboundLane, PortalConfig, PortalGroupConfig, PortalServiceConfig,
-    ServerConfig, StaticBearerClient, UpdateConfig, UpstreamAuthMode, VaultConfig,
-    classify_outbound_lane,
+    AccountsConfig, AiPipeConfig, AiUpstreamConfig, AmpJwtConfig, AuthSchemeRequirement,
+    CardoConfig, ControlMcpConfig, ExternalOAuthKind, ExternalOAuthProviderConfig, IdentityConfig,
+    IngressConfig, IngressRouteConfig, LedgerConfig, LogFileSource, McpProfileConfig, MeshConfig,
+    MeshNodeConfig, ModelAliasConfig, OAuth21Config, OutboundConfig, OutboundLane, PortalConfig,
+    PortalGroupConfig, PortalServiceConfig, RegistrationMode, ServerConfig, StaticBearerClient,
+    UpdateConfig, UpstreamAuthMode, VaultConfig, classify_outbound_lane,
 };
 pub use secret_ref::{SecretFileExtractor, SecretRef, SecretRefKind};
 pub use validate::{ValidationReport, validate_bind_host};

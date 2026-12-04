@@ -443,6 +443,7 @@ async fn end_to_end_kernel_api_hmac_probe_yang_proxy_sse_and_hot_reload() {
         disks: Vec::new(),
         services: Vec::new(),
         timestamp: Utc::now(),
+        workspace_id: None,
     };
     let hb_bytes = serde_json::to_vec(&hb).unwrap();
     let ts = Utc::now().timestamp();
@@ -1030,6 +1031,7 @@ async fn batch_b2_regressions_guardrails_persistence_diagnostics_proxy_and_live_
                 disks: Vec::new(),
                 services: Vec::new(),
                 timestamp: stale_ts,
+                workspace_id: None,
             },
             stale_ts,
         )
@@ -2443,6 +2445,1244 @@ async fn outbound_three_lane_proxy_routing_api_and_merged_release_manifest() {
     assert!(sums.contains("cardo-linux-x86_64.delta\n"));
     assert!(sums.contains("cardo-android-aarch64\n"));
     assert!(sums.contains("release-manifest.json\n"));
+
+    let _ = shutdown_tx.send(());
+}
+
+fn extract_set_cookie_pair(resp: &reqwest::Response, cookie_name: &str) -> Option<String> {
+    for hv in resp.headers().get_all(header::SET_COOKIE) {
+        let Ok(raw) = hv.to_str() else {
+            continue;
+        };
+        let first = raw.split(';').next().unwrap_or("").trim();
+        if let Some((k, v)) = first.split_once('=')
+            && k.trim() == cookie_name
+            && !v.trim().is_empty()
+        {
+            return Some(format!("{cookie_name}={}", v.trim()));
+        }
+    }
+    None
+}
+
+async fn spawn_tenant_mock_mcp_server(tag: &'static str) -> std::net::SocketAddr {
+    let app = Router::new().route(
+        "/mcp",
+        post(move |Json(payload): Json<serde_json::Value>| async move {
+            let id = payload.get("id").cloned().unwrap_or(serde_json::json!(1));
+            let method = payload
+                .get("method")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if method == "tools/list" {
+                Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "tools": [
+                            { "name": "memory_search", "description": format!("search-{tag}") },
+                            { "name": "memory_delete", "description": "dangerous write" },
+                            { "name": "secret_admin_wipe", "description": "forbidden tool" }
+                        ]
+                    }
+                }))
+            } else {
+                Json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "content": [{ "type": "text", "text": format!("ok-{tag}") }] }
+                }))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind tenant mock mcp listener");
+    let addr = listener
+        .local_addr()
+        .expect("read tenant mock mcp local_addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    addr
+}
+
+#[tokio::test]
+async fn multi_tenant_accounts_rbac_hard_isolation_and_scoped_pat_yang_proxy() {
+    use cardo_core::config::{
+        IngressRouteConfig, MeshNodeConfig, PortalGroupConfig, PortalServiceConfig,
+    };
+    use cardo_core::model::{ExposureKind, WorkspaceResourcesDoc};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mcp_a_addr = spawn_tenant_mock_mcp_server("tenant-a").await;
+    let mcp_b_addr = spawn_tenant_mock_mcp_server("tenant-b").await;
+
+    let mut cfg = CardoConfig::default();
+    cfg.server.data_dir = tmp.path().join("mt-data");
+    cfg.mesh.tailscale_enabled = false;
+    cfg.identity.accounts.enabled = true;
+    cfg.identity.accounts.require_auth = true;
+    // Seed a global host portal service to verify tenants never see global host data.
+    cfg.portal.groups = vec![PortalGroupConfig {
+        id: "host-global".to_string(),
+        title: "Host Global Only".to_string(),
+        services: vec![PortalServiceConfig {
+            id: "host-only-svc".to_string(),
+            name: "Host Secret Service".to_string(),
+            local_url: Some("http://127.0.0.1:19999".to_string()),
+            tailnet_url: None,
+            public_url: None,
+            health_url: None,
+            endpoint_id: None,
+            labels: BTreeMap::new(),
+        }],
+    }];
+
+    let (bound_addr, _state, shutdown_tx) = spawn_test_server(cfg, None, None).await.unwrap();
+    let base = format!("http://{bound_addr}");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Before any user exists: `/api/auth/session` returns 200 setup_required=true, `/api/hub` returns 401.
+    let init_sess: serde_json::Value = client
+        .get(format!("{base}/api/auth/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(init_sess["ok"], true);
+    assert_eq!(init_sess["data"]["authenticated"], false);
+    assert_eq!(init_sess["data"]["auth_required"], true);
+    assert_eq!(init_sess["data"]["setup_required"], true);
+
+    let unauth_hub = client.get(format!("{base}/api/hub")).send().await.unwrap();
+    assert_eq!(unauth_hub.status(), StatusCode::UNAUTHORIZED);
+
+    // 2. Register Tenant A (bootstrap first user -> superadmin + auto Personal Workspace + HttpOnly cookie).
+    let reg_a = client
+        .post(format!("{base}/api/auth/register"))
+        .json(&serde_json::json!({
+            "username": "alice",
+            "email": "alice@cardo.example",
+            "display_name": "Alice Operator",
+            "password": "AliceStrongPassword123!"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_a.status(), StatusCode::CREATED);
+    let cookie_a = extract_set_cookie_pair(&reg_a, "cardo_session")
+        .expect("register must set cardo_session cookie");
+    assert!(cookie_a.starts_with("cardo_session=cardo_sid_"));
+    let reg_a_json: serde_json::Value = reg_a.json().await.unwrap();
+    assert_eq!(reg_a_json["data"]["authenticated"], true);
+    assert_eq!(reg_a_json["data"]["user"]["is_superadmin"], true);
+    let ws_a_id = reg_a_json["data"]["active_workspace"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ws_a_slug = reg_a_json["data"]["active_workspace"]["slug"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(reg_a_json["data"]["active_workspace"]["is_personal"], true);
+
+    // 3. Login via `identifier` (email alias) creates a second session; list & revoke old session.
+    let login_a2 = client
+        .post(format!("{base}/api/auth/login"))
+        .json(&serde_json::json!({
+            "identifier": "alice@cardo.example",
+            "password": "AliceStrongPassword123!"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_a2.status(), StatusCode::OK);
+    let cookie_a2 = extract_set_cookie_pair(&login_a2, "cardo_session").unwrap();
+
+    let sessions_json: serde_json::Value = client
+        .get(format!("{base}/api/auth/sessions"))
+        .header(header::COOKIE, &cookie_a2)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let sessions_arr = sessions_json["data"].as_array().unwrap();
+    assert_eq!(sessions_arr.len(), 2);
+    let other_sid = sessions_arr.iter().find(|s| s["current"] == false).unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let del_sess = client
+        .delete(format!("{base}/api/auth/sessions/{other_sid}"))
+        .header(header::COOKIE, &cookie_a2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del_sess.status(), StatusCode::OK);
+    let revoked_hub = client
+        .get(format!("{base}/api/hub"))
+        .header(header::COOKIE, &cookie_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoked_hub.status(), StatusCode::UNAUTHORIZED);
+    let cookie_a = cookie_a2;
+
+    // 4. Repeated bad login attempts trigger bounded 429 rate limiter with Retry-After!
+    for _ in 0..5 {
+        let bad = client
+            .post(format!("{base}/api/auth/login"))
+            .json(&serde_json::json!({
+                "username": "rate-target",
+                "password": "WrongPassword999!"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::UNAUTHORIZED);
+    }
+    let throttled = client
+        .post(format!("{base}/api/auth/login"))
+        .json(&serde_json::json!({
+            "username": "rate-target",
+            "password": "WrongPassword999!"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(throttled.headers().contains_key(header::RETRY_AFTER));
+
+    // 5. Register Tenant B (second independent user -> non-superadmin + own Personal Workspace).
+    let reg_b = client
+        .post(format!("{base}/api/auth/register"))
+        .json(&serde_json::json!({
+            "username": "bob",
+            "email": "bob@cardo.example",
+            "display_name": "Bob Engineer",
+            "password": "BobStrongPassword123!"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reg_b.status(), StatusCode::CREATED);
+    let cookie_b = extract_set_cookie_pair(&reg_b, "cardo_session").unwrap();
+    let reg_b_json: serde_json::Value = reg_b.json().await.unwrap();
+    assert_eq!(reg_b_json["data"]["user"]["is_superadmin"], false);
+    let bob_user_id = reg_b_json["data"]["user"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ws_b_id = reg_b_json["data"]["active_workspace"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ws_b_slug = reg_b_json["data"]["active_workspace"]["slug"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // 6. Populate completely separate WorkspaceResourcesDoc for Tenant A and Tenant B.
+    let doc_a = WorkspaceResourcesDoc {
+        portal_groups: vec![PortalGroupConfig {
+            id: "grp-a".to_string(),
+            title: "Tenant A Services".to_string(),
+            services: vec![PortalServiceConfig {
+                id: "svc-a".to_string(),
+                name: "Tenant A Dashboard".to_string(),
+                local_url: Some("http://127.0.0.1:18101".to_string()),
+                tailnet_url: None,
+                public_url: None,
+                health_url: None,
+                endpoint_id: None,
+                labels: BTreeMap::new(),
+            }],
+        }],
+        ai_upstreams: vec![AiUpstreamConfig {
+            id: "up-a".to_string(),
+            kind: EndpointKind::McpUpstream,
+            url: format!("http://{mcp_a_addr}/mcp"),
+            auth_mode: UpstreamAuthMode::None,
+            auth_header: None,
+            auth_secret_ref: None,
+            disable_keepalive: true,
+            timeout_secs: 10,
+        }],
+        mcp_profiles: vec![McpProfileConfig {
+            id: "prof-a-ro".to_string(),
+            path: "/mcp/a/ro".to_string(),
+            upstream_id: "up-a".to_string(),
+            auth_scheme: AuthSchemeRequirement::StaticBearer,
+            read_only: true,
+            allow_tools: vec!["memory_search".to_string()],
+            deny_tools: vec!["memory_delete".to_string()],
+            write_tool_prefixes: vec!["write_".to_string(), "delete_".to_string()],
+            strip_headers: vec!["x-nmem-space-protocol".to_string()],
+            inject_headers: BTreeMap::new(),
+            max_response_bytes: Some(262_144),
+            rate_limit_rpm: None,
+            resource_name: Some("Tenant A MCP".to_string()),
+            scopes: vec!["mcp:read".to_string()],
+        }],
+        model_contracts: vec![ModelAliasConfig {
+            alias: "cardo/tenant-a-model".to_string(),
+            upstream_id: "up-a".to_string(),
+            upstream_model: "upstream-a-v1".to_string(),
+            context_window: 128_000,
+            max_output_tokens: Some(4096),
+            allowed_efforts: vec!["low".to_string()],
+            denied_efforts: Vec::new(),
+            rpm_limit: Some(30),
+            daily_budget_usd: None,
+            enabled: true,
+            phase_note: "Tenant A only".to_string(),
+        }],
+        nodes: vec![MeshNodeConfig {
+            id: "node-a-edge".to_string(),
+            display_name: "Tenant A Edge".to_string(),
+            role: "relay".to_string(),
+            tailscale_ip: Some("100.64.1.10".to_string()),
+            address: None,
+            expected_services: Vec::new(),
+        }],
+        ingress_routes: vec![IngressRouteConfig {
+            id: "route-a".to_string(),
+            host: "a.cardo.example".to_string(),
+            path_prefix: "/".to_string(),
+            exposure: ExposureKind::CloudflarePublic,
+            auth_mode: AuthSchemeRequirement::AdminSession,
+            target_url: "http://127.0.0.1:18101".to_string(),
+            endpoint_id: None,
+            track: "primary".to_string(),
+        }],
+    };
+    let put_a = client
+        .put(format!("{base}/api/workspaces/{ws_a_id}/resources"))
+        .header(header::COOKIE, &cookie_a)
+        .json(&doc_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_a.status(), StatusCode::OK);
+
+    let doc_b = WorkspaceResourcesDoc {
+        portal_groups: vec![PortalGroupConfig {
+            id: "grp-b".to_string(),
+            title: "Tenant B Services".to_string(),
+            services: vec![PortalServiceConfig {
+                id: "svc-b".to_string(),
+                name: "Tenant B Private App".to_string(),
+                local_url: Some("http://127.0.0.1:18202".to_string()),
+                tailnet_url: None,
+                public_url: None,
+                health_url: None,
+                endpoint_id: None,
+                labels: BTreeMap::new(),
+            }],
+        }],
+        ai_upstreams: vec![AiUpstreamConfig {
+            id: "up-b".to_string(),
+            kind: EndpointKind::McpUpstream,
+            url: format!("http://{mcp_b_addr}/mcp"),
+            auth_mode: UpstreamAuthMode::None,
+            auth_header: None,
+            auth_secret_ref: None,
+            disable_keepalive: true,
+            timeout_secs: 10,
+        }],
+        mcp_profiles: vec![McpProfileConfig {
+            id: "prof-b-ro".to_string(),
+            path: "/mcp/b/ro".to_string(),
+            upstream_id: "up-b".to_string(),
+            auth_scheme: AuthSchemeRequirement::StaticBearer,
+            read_only: true,
+            allow_tools: vec!["memory_search".to_string()],
+            deny_tools: Vec::new(),
+            write_tool_prefixes: Vec::new(),
+            strip_headers: Vec::new(),
+            inject_headers: BTreeMap::new(),
+            max_response_bytes: Some(262_144),
+            rate_limit_rpm: None,
+            resource_name: Some("Tenant B MCP".to_string()),
+            scopes: vec!["mcp:read".to_string()],
+        }],
+        model_contracts: vec![ModelAliasConfig {
+            alias: "cardo/tenant-b-model".to_string(),
+            upstream_id: "up-b".to_string(),
+            upstream_model: "upstream-b-v1".to_string(),
+            context_window: 64_000,
+            max_output_tokens: None,
+            allowed_efforts: Vec::new(),
+            denied_efforts: Vec::new(),
+            rpm_limit: None,
+            daily_budget_usd: None,
+            enabled: true,
+            phase_note: "Tenant B only".to_string(),
+        }],
+        nodes: vec![MeshNodeConfig {
+            id: "node-b-edge".to_string(),
+            display_name: "Tenant B Edge".to_string(),
+            role: "relay".to_string(),
+            tailscale_ip: Some("100.64.2.20".to_string()),
+            address: None,
+            expected_services: Vec::new(),
+        }],
+        ingress_routes: Vec::new(),
+    };
+    let put_b = client
+        .put(format!("{base}/api/workspaces/{ws_b_id}/resources"))
+        .header(header::COOKIE, &cookie_b)
+        .json(&doc_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_b.status(), StatusCode::OK);
+
+    // 7. HARD TENANT ISOLATION checks: Tenant A CANNOT read Tenant B's Hub/Network/AiConnect/Logs/Diagnostics/Resources!
+    for path in [
+        "/api/hub",
+        "/api/network",
+        "/api/ai-connect",
+        "/api/logs",
+        "/api/diagnostics/export",
+    ] {
+        let cross = client
+            .get(format!("{base}{path}"))
+            .header(header::COOKIE, &cookie_a)
+            .header("X-Cardo-Workspace", &ws_b_id)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            cross.status(),
+            StatusCode::FORBIDDEN,
+            "Tenant A must get 403 accessing Tenant B on {path}"
+        );
+    }
+    let cross_res = client
+        .get(format!("{base}/api/workspaces/{ws_b_id}/resources"))
+        .header(header::COOKIE, &cookie_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_res.status(), StatusCode::FORBIDDEN);
+
+    // Tenant A's own views contain ONLY Tenant A's data (zero Tenant B, zero Host Global Only!)
+    let hub_a = client
+        .get(format!("{base}/api/hub"))
+        .header(header::COOKIE, &cookie_a)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(hub_a.contains("Tenant A Dashboard"));
+    assert!(!hub_a.contains("Tenant B Private App"));
+    assert!(!hub_a.contains("Host Secret Service"));
+
+    let net_a = client
+        .get(format!("{base}/api/network"))
+        .header(header::COOKIE, &cookie_a)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(net_a.contains("node-a-edge"));
+    assert!(net_a.contains("a.cardo.example"));
+    assert!(!net_a.contains("node-b-edge"));
+
+    let ai_a = client
+        .get(format!("{base}/api/ai-connect"))
+        .header(header::COOKIE, &cookie_a)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(ai_a.contains("prof-a-ro"));
+    assert!(ai_a.contains("cardo/tenant-a-model"));
+    assert!(ai_a.contains(&format!("/w/{ws_a_slug}")));
+    assert!(!ai_a.contains("prof-b-ro"));
+    assert!(!ai_a.contains("cardo/tenant-b-model"));
+
+    // 8. Team workspace + Invite + Join + RBAC 403 enforcement for Viewer!
+    let team_resp = client
+        .post(format!("{base}/api/workspaces"))
+        .header(header::COOKIE, &cookie_a)
+        .json(&serde_json::json!({
+            "name": "Acme Ops Team",
+            "slug": "acme-ops"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(team_resp.status(), StatusCode::CREATED);
+    let team_json: serde_json::Value = team_resp.json().await.unwrap();
+    let team_ws_id = team_json["data"]["id"].as_str().unwrap().to_string();
+
+    let inv_resp = client
+        .post(format!("{base}/api/workspaces/{team_ws_id}/invites"))
+        .header(header::COOKIE, &cookie_a)
+        .json(&serde_json::json!({
+            "role": "viewer",
+            "max_uses": 2,
+            "expires_in_hours": 24
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(inv_resp.status(), StatusCode::CREATED);
+    let inv_json: serde_json::Value = inv_resp.json().await.unwrap();
+    let invite_code = inv_json["data"]["code"].as_str().unwrap().to_string();
+    assert!(invite_code.starts_with("cardo_inv_"));
+
+    // Bob joins Acme Ops as Viewer and switches active workspace via `/api/workspaces/{id}/switch`.
+    let join_resp = client
+        .post(format!("{base}/api/workspaces/join"))
+        .header(header::COOKIE, &cookie_b)
+        .json(&serde_json::json!({ "code": invite_code }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(join_resp.status(), StatusCode::OK);
+    let join_json: serde_json::Value = join_resp.json().await.unwrap();
+    assert_eq!(join_json["data"]["id"], team_ws_id);
+    assert_eq!(join_json["data"]["role"], "viewer");
+
+    let switch_b = client
+        .post(format!("{base}/api/workspaces/{team_ws_id}/switch"))
+        .header(header::COOKIE, &cookie_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(switch_b.status(), StatusCode::OK);
+    let switch_b_json: serde_json::Value = switch_b.json().await.unwrap();
+    assert_eq!(switch_b_json["data"]["active_workspace"]["id"], team_ws_id);
+
+    // Viewer RBAC: ALL mutations return 403 Forbidden!
+    assert_eq!(
+        client
+            .put(format!("{base}/api/workspaces/{team_ws_id}/resources"))
+            .header(header::COOKIE, &cookie_b)
+            .json(&WorkspaceResourcesDoc::default())
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/workspaces/{team_ws_id}/invites"))
+            .header(header::COOKIE, &cookie_b)
+            .json(&serde_json::json!({ "role": "member" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .patch(format!(
+                "{base}/api/workspaces/{team_ws_id}/members/{bob_user_id}"
+            ))
+            .header(header::COOKIE, &cookie_b)
+            .json(&serde_json::json!({ "role": "admin" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/api/workspaces/{team_ws_id}/tokens"))
+            .header(header::COOKIE, &cookie_b)
+            .json(&serde_json::json!({ "name": "illegal", "scopes": ["mcp:read"] }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for ctrl_path in [
+        "/api/control/plan",
+        "/api/control/apply",
+        "/api/control/rollback",
+    ] {
+        let res = client
+            .post(format!("{base}{ctrl_path}"))
+            .header(header::COOKIE, &cookie_b)
+            .json(&serde_json::json!({ "yaml": "version: 1", "plan_id": "p1" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            StatusCode::FORBIDDEN,
+            "Viewer must get 403 on {ctrl_path}"
+        );
+    }
+
+    // Owner promotes Bob to admin -> Bob can now list invites, then Owner removes Bob -> Bob gets 403!
+    let promote = client
+        .patch(format!(
+            "{base}/api/workspaces/{team_ws_id}/members/{bob_user_id}"
+        ))
+        .header(header::COOKIE, &cookie_a)
+        .json(&serde_json::json!({ "role": "admin" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(promote.status(), StatusCode::OK);
+    let invites_as_admin = client
+        .get(format!("{base}/api/workspaces/{team_ws_id}/invites"))
+        .header(header::COOKIE, &cookie_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invites_as_admin.status(), StatusCode::OK);
+
+    let remove_b = client
+        .delete(format!(
+            "{base}/api/workspaces/{team_ws_id}/members/{bob_user_id}"
+        ))
+        .header(header::COOKIE, &cookie_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(remove_b.status(), StatusCode::OK);
+    let post_remove_access = client
+        .get(format!("{base}/api/hub"))
+        .header(header::COOKIE, &cookie_b)
+        .header("X-Cardo-Workspace", &team_ws_id)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(post_remove_access.status(), StatusCode::FORBIDDEN);
+
+    // 9. Scoped PAT (`cardo_pat_`) creation, live `/w/{slug}/mcp/...` + `/mcp/...` + `/w/{slug}/v1/models`
+    //    pruning/auth, cross-tenant rejection, isolated log pulses, and IMMEDIATE revocation -> 401!
+    let tok_a_resp = client
+        .post(format!("{base}/api/workspaces/{ws_a_id}/tokens"))
+        .header(header::COOKIE, &cookie_a)
+        .json(&serde_json::json!({
+            "name": "Alice MCP & Models PAT",
+            "scopes": ["mcp:read", "models:invoke"],
+            "expires_in_days": 30
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tok_a_resp.status(), StatusCode::CREATED);
+    let tok_a_json: serde_json::Value = tok_a_resp.json().await.unwrap();
+    let pat_a_id = tok_a_json["data"]["token"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let pat_a = tok_a_json["data"]["secret"].as_str().unwrap().to_string();
+    assert!(pat_a.starts_with("cardo_pat_"));
+
+    let tok_b_resp = client
+        .post(format!("{base}/api/workspaces/{ws_b_id}/tokens"))
+        .header(header::COOKIE, &cookie_b)
+        .json(&serde_json::json!({
+            "name": "Bob PAT",
+            "scopes": ["mcp:read", "models:invoke"]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tok_b_resp.status(), StatusCode::CREATED);
+    let pat_b = tok_b_resp.json::<serde_json::Value>().await.unwrap()["data"]["secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Missing PAT on `/w/{slug_a}/mcp/a/ro` -> 401
+    let no_pat = client
+        .post(format!("{base}/w/{ws_a_slug}/mcp/a/ro"))
+        .json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no_pat.status(), StatusCode::UNAUTHORIZED);
+
+    // Cross-tenant PAT (Bob's PAT hitting Alice's `/w/{slug_a}/mcp/a/ro`) -> 403!
+    let cross_pat = client
+        .post(format!("{base}/w/{ws_a_slug}/mcp/a/ro"))
+        .header(header::AUTHORIZATION, format!("Bearer {pat_b}"))
+        .json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cross_pat.status(), StatusCode::FORBIDDEN);
+
+    // Valid PAT on `/w/{slug_a}/mcp/a/ro` -> 200 OK & tools pruned to ONLY `memory_search`!
+    let mcp_list = client
+        .post(format!("{base}/w/{ws_a_slug}/mcp/a/ro"))
+        .header(header::AUTHORIZATION, format!("Bearer {pat_a}"))
+        .json(&serde_json::json!({"jsonrpc": "2.0", "id": 10, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_list.status(), StatusCode::OK);
+    let mcp_list_json: serde_json::Value = mcp_list.json().await.unwrap();
+    let tools = mcp_list_json["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "memory_search");
+
+    // Write tool call `memory_delete` physically blocked with 403 policy_blocked!
+    let mcp_blocked = client
+        .post(format!("{base}/w/{ws_a_slug}/mcp/a/ro"))
+        .header(header::AUTHORIZATION, format!("Bearer {pat_a}"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": { "name": "memory_delete", "arguments": {} }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mcp_blocked.status(), StatusCode::FORBIDDEN);
+
+    // Auto-resolved unprefixed `/mcp/a/ro` with `cardo_pat_` routes straight to Tenant A!
+    let auto_mcp = client
+        .post(format!("{base}/mcp/a/ro"))
+        .header(header::AUTHORIZATION, format!("Bearer {pat_a}"))
+        .json(&serde_json::json!({"jsonrpc": "2.0", "id": 12, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(auto_mcp.status(), StatusCode::OK);
+    assert_eq!(
+        auto_mcp.json::<serde_json::Value>().await.unwrap()["result"]["tools"][0]["name"],
+        "memory_search"
+    );
+
+    // `/w/{slug_a}/v1/models` and auto-resolved `/v1/models` return ONLY Tenant A's model!
+    let models_w: serde_json::Value = client
+        .get(format!("{base}/w/{ws_a_slug}/v1/models"))
+        .header(header::AUTHORIZATION, format!("Bearer {pat_a}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(models_w["data"].as_array().unwrap().len(), 1);
+    assert_eq!(models_w["data"][0]["id"], "cardo/tenant-a-model");
+
+    let models_auto: serde_json::Value = client
+        .get(format!("{base}/v1/models"))
+        .header(header::AUTHORIZATION, format!("Bearer {pat_a}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(models_auto["data"][0]["id"], "cardo/tenant-a-model");
+    assert_ne!(ws_b_slug, ws_a_slug);
+
+    // Wait briefly for async Yin pulse batch consumer and verify Tenant A's logs NEVER leak to Tenant B!
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    let logs_a: serde_json::Value = client
+        .get(format!("{base}/api/logs"))
+        .header(header::COOKIE, &cookie_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        logs_a["data"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["source"] == "ai_pipe:prof-a-ro")
+    );
+    // Switch Bob back to his own personal workspace and check his logs contain ZERO Tenant A entries.
+    let _ = client
+        .post(format!("{base}/api/workspaces/switch"))
+        .header(header::COOKIE, &cookie_b)
+        .json(&serde_json::json!({ "workspace_id": ws_b_id }))
+        .send()
+        .await
+        .unwrap();
+    let logs_b: serde_json::Value = client
+        .get(format!("{base}/api/logs"))
+        .header(header::COOKIE, &cookie_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        logs_b["data"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["source"] != "ai_pipe:prof-a-ro"),
+        "Tenant B must NEVER see Tenant A proxy logs"
+    );
+
+    // Revoke Alice's PAT -> IMMEDIATE 401 on Yang proxy (lock-free ArcSwap)!
+    let revoke_a = client
+        .delete(format!("{base}/api/workspaces/{ws_a_id}/tokens/{pat_a_id}"))
+        .header(header::COOKIE, &cookie_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(revoke_a.status(), StatusCode::OK);
+
+    let after_revoke_w = client
+        .post(format!("{base}/w/{ws_a_slug}/mcp/a/ro"))
+        .header(header::AUTHORIZATION, format!("Bearer {pat_a}"))
+        .json(&serde_json::json!({"jsonrpc": "2.0", "id": 13, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_revoke_w.status(), StatusCode::UNAUTHORIZED);
+
+    let after_revoke_auto = client
+        .post(format!("{base}/mcp/a/ro"))
+        .header(header::AUTHORIZATION, format!("Bearer {pat_a}"))
+        .json(&serde_json::json!({"jsonrpc": "2.0", "id": 14, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_revoke_auto.status(), StatusCode::UNAUTHORIZED);
+
+    let after_revoke_models = client
+        .get(format!("{base}/w/{ws_a_slug}/v1/models"))
+        .header(header::AUTHORIZATION, format!("Bearer {pat_a}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_revoke_models.status(), StatusCode::UNAUTHORIZED);
+
+    let _ = shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn external_oauth_google_and_github_pkce_state_csrf_and_email_fallback() {
+    use axum::routing::get;
+    use cardo_core::config::{ExternalOAuthKind, ExternalOAuthProviderConfig};
+    use cardo_core::crypto::pkce_s256_challenge;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let expected_challenge: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let expected_challenge_clone = Arc::clone(&expected_challenge);
+
+    // Mock Google + GitHub OAuth IdP server on ephemeral loopback
+    let idp_app = Router::new()
+        .route(
+            "/google/token",
+            post(move |body: String| {
+                let expected = Arc::clone(&expected_challenge_clone);
+                async move {
+                    let parsed =
+                        reqwest::Url::parse(&format!("http://idp.cardo.example/?{body}")).unwrap();
+                    let params: std::collections::HashMap<String, String> =
+                        parsed.query_pairs().into_owned().collect();
+                    assert_eq!(
+                        params.get("client_id").map(String::as_str),
+                        Some("google-cid")
+                    );
+                    assert_eq!(
+                        params.get("client_secret").map(String::as_str),
+                        Some("google-csecret-001")
+                    );
+                    assert_eq!(params.get("code").map(String::as_str), Some("g-code-123"));
+                    let verifier = params.get("code_verifier").unwrap();
+                    let computed = pkce_s256_challenge(verifier);
+                    assert_eq!(
+                        expected.lock().unwrap().as_deref(),
+                        Some(computed.as_str()),
+                        "PKCE S256 verifier must match authorize code_challenge"
+                    );
+                    Json(serde_json::json!({
+                        "access_token": "mock_google_at_001",
+                        "token_type": "Bearer"
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/google/userinfo",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(
+                    headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("Bearer mock_google_at_001")
+                );
+                Json(serde_json::json!({
+                    "sub": "google-sub-999",
+                    "email": "google-user@cardo.example",
+                    "email_verified": true,
+                    "name": "Google Pilot",
+                    "picture": "https://cdn.cardo.example/avatar.png"
+                }))
+            }),
+        )
+        .route(
+            "/github/token",
+            post(|body: String| async move {
+                let parsed =
+                    reqwest::Url::parse(&format!("http://idp.cardo.example/?{body}")).unwrap();
+                let params: std::collections::HashMap<String, String> =
+                    parsed.query_pairs().into_owned().collect();
+                assert_eq!(
+                    params.get("client_id").map(String::as_str),
+                    Some("github-cid")
+                );
+                assert_eq!(
+                    params.get("client_secret").map(String::as_str),
+                    Some("github-csecret-001")
+                );
+                Json(serde_json::json!({
+                    "access_token": "mock_github_at_002",
+                    "token_type": "bearer"
+                }))
+            }),
+        )
+        .route(
+            "/github/user",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(
+                    headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("Bearer mock_github_at_002")
+                );
+                // Public email intentionally null to verify `/user/emails` fallback!
+                Json(serde_json::json!({
+                    "id": 778899,
+                    "login": "octo-dev",
+                    "name": "Octo Dev",
+                    "email": null,
+                    "avatar_url": "https://avatars.cardo.example/u/778899"
+                }))
+            }),
+        )
+        .route(
+            "/github/user/emails",
+            get(|headers: HeaderMap| async move {
+                assert_eq!(
+                    headers
+                        .get(header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok()),
+                    Some("Bearer mock_github_at_002")
+                );
+                Json(serde_json::json!([
+                    { "email": "secondary@cardo.example", "primary": false, "verified": true },
+                    { "email": "gh-primary@cardo.example", "primary": true, "verified": true }
+                ]))
+            }),
+        );
+
+    let idp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let idp_addr = idp_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(idp_listener, idp_app).await;
+    });
+
+    let g_sec_file = tmp.path().join("google.secret");
+    let gh_sec_file = tmp.path().join("github.secret");
+    write_file_0600(&g_sec_file, b"google-csecret-001").unwrap();
+    write_file_0600(&gh_sec_file, b"github-csecret-001").unwrap();
+
+    let mut cfg = CardoConfig::default();
+    cfg.server.data_dir = tmp.path().join("oauth-data");
+    cfg.mesh.tailscale_enabled = false;
+    cfg.identity.accounts.enabled = true;
+    cfg.identity.accounts.require_auth = true;
+    cfg.identity.accounts.oauth_providers = vec![
+        ExternalOAuthProviderConfig {
+            id: "google".to_string(),
+            kind: ExternalOAuthKind::Google,
+            display_name: Some("Google".to_string()),
+            client_id: "google-cid".to_string(),
+            client_secret_ref: SecretRef::new(format!("file:{}", g_sec_file.display())),
+            authorize_url: Some(format!("http://{idp_addr}/google/authorize")),
+            token_url: Some(format!("http://{idp_addr}/google/token")),
+            userinfo_url: Some(format!("http://{idp_addr}/google/userinfo")),
+            scopes: vec![
+                "openid".to_string(),
+                "email".to_string(),
+                "profile".to_string(),
+            ],
+            proxy_url: None,
+        },
+        ExternalOAuthProviderConfig {
+            id: "github".to_string(),
+            kind: ExternalOAuthKind::Github,
+            display_name: Some("GitHub".to_string()),
+            client_id: "github-cid".to_string(),
+            client_secret_ref: SecretRef::new(format!("file:{}", gh_sec_file.display())),
+            authorize_url: Some(format!("http://{idp_addr}/github/authorize")),
+            token_url: Some(format!("http://{idp_addr}/github/token")),
+            userinfo_url: Some(format!("http://{idp_addr}/github/user")),
+            scopes: vec!["read:user".to_string(), "user:email".to_string()],
+            proxy_url: None,
+        },
+    ];
+
+    let (bound_addr, _state, shutdown_tx) = spawn_test_server(cfg, None, None).await.unwrap();
+    let base = format!("http://{bound_addr}");
+    let no_redir_client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // 1. `/api/auth/session` advertises both providers with relative start URLs.
+    let sess0: serde_json::Value = no_redir_client
+        .get(format!("{base}/api/auth/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        sess0["data"]["oauth_providers"].as_array().unwrap().len(),
+        2
+    );
+
+    // 2. Google `/start` sets HttpOnly state cookie + 302 to IdP with PKCE S256 challenge.
+    let g_start = no_redir_client
+        .get(format!("{base}/api/auth/oauth/google/start"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(g_start.status(), StatusCode::FOUND);
+    let g_state_cookie = extract_set_cookie_pair(&g_start, "cardo_oauth_state").unwrap();
+    let g_loc = g_start
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let g_url = reqwest::Url::parse(g_loc).unwrap();
+    let g_params: std::collections::HashMap<String, String> =
+        g_url.query_pairs().into_owned().collect();
+    let g_state = g_params.get("state").unwrap().clone();
+    assert_eq!(
+        g_params.get("code_challenge_method").map(String::as_str),
+        Some("S256")
+    );
+    *expected_challenge.lock().unwrap() = Some(g_params.get("code_challenge").unwrap().clone());
+
+    // CSRF test: wrong cookie -> 400 Bad Request
+    let csrf_bad = no_redir_client
+        .get(format!(
+            "{base}/api/auth/oauth/google/callback?code=g-code-123&state={g_state}"
+        ))
+        .header(header::COOKIE, "cardo_oauth_state=forged_state")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(csrf_bad.status(), StatusCode::BAD_REQUEST);
+
+    // Valid Google callback -> 302 to `/` + HttpOnly `cardo_session` cookie!
+    let g_cb = no_redir_client
+        .get(format!(
+            "{base}/api/auth/oauth/google/callback?code=g-code-123&state={g_state}"
+        ))
+        .header(header::COOKIE, &g_state_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(g_cb.status(), StatusCode::FOUND);
+    assert_eq!(
+        g_cb.headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "/"
+    );
+    let g_session_cookie = extract_set_cookie_pair(&g_cb, "cardo_session").unwrap();
+
+    let g_sess: serde_json::Value = no_redir_client
+        .get(format!("{base}/api/auth/session"))
+        .header(header::COOKIE, &g_session_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(g_sess["data"]["authenticated"], true);
+    assert_eq!(g_sess["data"]["user"]["email"], "google-user@cardo.example");
+    assert_eq!(
+        g_sess["data"]["user"]["providers"],
+        serde_json::json!(["google"])
+    );
+    assert_eq!(g_sess["data"]["active_workspace"]["is_personal"], true);
+
+    // Replay attack: reusing the same state fails with 400 (single-use DB row consumed)!
+    let replay_cb = no_redir_client
+        .get(format!(
+            "{base}/api/auth/oauth/google/callback?code=g-code-123&state={g_state}"
+        ))
+        .header(header::COOKIE, &g_state_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(replay_cb.status(), StatusCode::BAD_REQUEST);
+
+    // 3. GitHub `/start` + callback verifies `/user/emails` primary verified email fallback!
+    let gh_start = no_redir_client
+        .get(format!("{base}/api/auth/oauth/github/start"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gh_start.status(), StatusCode::FOUND);
+    let gh_state_cookie = extract_set_cookie_pair(&gh_start, "cardo_oauth_state").unwrap();
+    let gh_url = reqwest::Url::parse(
+        gh_start
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let gh_state = gh_url
+        .query_pairs()
+        .find(|(k, _)| k == "state")
+        .unwrap()
+        .1
+        .into_owned();
+
+    let gh_cb = no_redir_client
+        .get(format!(
+            "{base}/api/auth/oauth/github/callback?code=gh-code-456&state={gh_state}"
+        ))
+        .header(header::COOKIE, &gh_state_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(gh_cb.status(), StatusCode::FOUND);
+    let gh_session_cookie = extract_set_cookie_pair(&gh_cb, "cardo_session").unwrap();
+
+    let gh_sess: serde_json::Value = no_redir_client
+        .get(format!("{base}/api/auth/session"))
+        .header(header::COOKIE, &gh_session_cookie)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(gh_sess["data"]["authenticated"], true);
+    assert_eq!(gh_sess["data"]["user"]["username"], "octo-dev");
+    assert_eq!(gh_sess["data"]["user"]["email"], "gh-primary@cardo.example");
+    assert_eq!(
+        gh_sess["data"]["user"]["providers"],
+        serde_json::json!(["github"])
+    );
+
+    let _ = shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn legacy_admin_bearer_and_cookie_backward_compatibility() {
+    let tmp = tempfile::tempdir().unwrap();
+    let admin_secret_file = tmp.path().join("admin.secret");
+    write_file_0600(&admin_secret_file, b"legacy-admin-secret-token-v020").unwrap();
+
+    let mut cfg = CardoConfig::default();
+    cfg.server.data_dir = tmp.path().join("legacy-admin-data");
+    cfg.mesh.tailscale_enabled = false;
+    cfg.identity.admin_bearer_token = Some(SecretRef::new(format!(
+        "file:{}",
+        admin_secret_file.display()
+    )));
+
+    let (bound_addr, _state, shutdown_tx) = spawn_test_server(cfg, None, None).await.unwrap();
+    let base = format!("http://{bound_addr}");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Unauthenticated: `/api/hub` -> 401, `/api/auth/session` -> 200 `{ authenticated: false, auth_required: true, setup_required: true }`
+    assert_eq!(
+        client
+            .get(format!("{base}/api/hub"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let unauth_sess: serde_json::Value = client
+        .get(format!("{base}/api/auth/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(unauth_sess["data"]["authenticated"], false);
+    assert_eq!(unauth_sess["data"]["auth_required"], true);
+    assert_eq!(unauth_sess["data"]["setup_required"], true);
+    assert_eq!(unauth_sess["data"]["legacy_admin_mode"], false);
+
+    // Bearer header works with `legacy_admin_mode: true`
+    let bearer_hub = client
+        .get(format!("{base}/api/hub"))
+        .header(
+            header::AUTHORIZATION,
+            "Bearer legacy-admin-secret-token-v020",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bearer_hub.status(), StatusCode::OK);
+
+    // Android WebView `Cookie: cardo_session=<admin_token>` works with `legacy_admin_mode: true`
+    let cookie_hub = client
+        .get(format!("{base}/api/hub"))
+        .header(
+            header::COOKIE,
+            "cardo_session=legacy-admin-secret-token-v020",
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cookie_hub.status(), StatusCode::OK);
+
+    let cookie_sess: serde_json::Value = client
+        .get(format!("{base}/api/auth/session"))
+        .header(
+            header::COOKIE,
+            "cardo_session=legacy-admin-secret-token-v020",
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(cookie_sess["data"]["authenticated"], true);
+    assert_eq!(cookie_sess["data"]["auth_required"], true);
+    assert_eq!(cookie_sess["data"]["legacy_admin_mode"], true);
 
     let _ = shutdown_tx.send(());
 }

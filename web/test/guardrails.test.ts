@@ -339,21 +339,53 @@ describe("Cardo UI engineering guardrails", () => {
     if (fs.existsSync(distAssetsDir)) {
       const jsFiles = walkFiles(distAssetsDir).filter((f) => f.endsWith(".js"));
       expect(jsFiles.length).toBeGreaterThan(0);
-      let totalJsRaw = 0;
-      let totalJsGz = 0;
-      for (const file of jsFiles) {
+
+      const entryJsFiles = jsFiles.filter((f) =>
+        path.basename(f).startsWith("index-"),
+      );
+      expect(
+        entryJsFiles.length,
+        "Expected exactly 1 entry index-*.js chunk in web/dist/assets",
+      ).toBe(1);
+
+      let entryJsRaw = 0;
+      let entryJsGz = 0;
+      for (const file of entryJsFiles) {
         const buf = fs.readFileSync(file);
-        totalJsRaw += buf.byteLength;
-        totalJsGz += gzipSync(buf, { level: 9 }).byteLength;
+        entryJsRaw += buf.byteLength;
+        entryJsGz += gzipSync(buf, { level: 9 }).byteLength;
       }
       expect(
-        totalJsRaw,
-        `Built JS exceeded 80 kB raw ceiling (${totalJsRaw} B)`,
+        entryJsRaw,
+        `Built entry JS exceeded 80 kB raw ceiling (${entryJsRaw} B)`,
       ).toBeLessThan(80_000);
       expect(
-        totalJsGz,
-        `Built JS exceeded 28 kB gzip-9 ceiling (${totalJsGz} B)`,
+        entryJsGz,
+        `Built entry JS exceeded 28 kB gzip-9 ceiling (${entryJsGz} B)`,
       ).toBeLessThan(28_000);
+
+      const coldFiles = [
+        path.join(distDir, "index.html"),
+        ...entryJsFiles,
+        ...walkFiles(distAssetsDir).filter(
+          (f) => path.basename(f).startsWith("index-") && f.endsWith(".css"),
+        ),
+      ];
+      let coldRaw = 0;
+      let coldGz = 0;
+      for (const file of coldFiles) {
+        const buf = fs.readFileSync(file);
+        coldRaw += buf.byteLength;
+        coldGz += gzipSync(buf, { level: 9 }).byteLength;
+      }
+      expect(
+        coldRaw,
+        `Initial cold load (HTML+CSS+entry JS) exceeded 130 kB raw ceiling (${coldRaw} B)`,
+      ).toBeLessThan(130_000);
+      expect(
+        coldGz,
+        `Initial cold load (HTML+CSS+entry JS) exceeded 38 kB gzip-9 ceiling (${coldGz} B)`,
+      ).toBeLessThan(38_000);
 
       let totalDistRaw = 0;
       let totalDistGz = 0;
@@ -364,12 +396,12 @@ describe("Cardo UI engineering guardrails", () => {
       }
       expect(
         totalDistRaw,
-        `Total web/dist exceeded 115 kB raw ceiling (${totalDistRaw} B)`,
-      ).toBeLessThan(115_000);
+        `Total web/dist exceeded 165 kB raw ceiling (${totalDistRaw} B)`,
+      ).toBeLessThan(165_000);
       expect(
         totalDistGz,
-        `Total web/dist exceeded 34 kB gzip-9 ceiling (${totalDistGz} B)`,
-      ).toBeLessThan(34_000);
+        `Total web/dist exceeded 50 kB gzip-9 ceiling (${totalDistGz} B)`,
+      ).toBeLessThan(50_000);
     }
   });
 

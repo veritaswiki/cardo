@@ -65,6 +65,29 @@ identity:
       allowed_routes:
         - "/mcp/nmem/ro"
         - "/mcp/ov/ro"
+  # Multi-tenant accounts, workspaces, RBAC & Google/GitHub/OIDC SSO (v0.3.0):
+  # Uncomment to enable user sign-in and optional external OAuth SSO providers.
+  # All client secrets MUST use `env:` or `file:` references (zero plaintext).
+  # accounts:
+  #   enabled: true
+  #   require_auth: true
+  #   registration_mode: "open" # open | invite_only | disabled
+  #   session_ttl_hours: 168
+  #   cookie_secure: true
+  #   public_base_url: "https://hub.cardo.example"
+  #   oauth_providers:
+  #     - id: "google"
+  #       kind: "google"
+  #       display_name: "Google"
+  #       client_id: "example-google-client-id.apps.cardo.example"
+  #       client_secret_ref: "env:CARDO_OAUTH_GOOGLE_CLIENT_SECRET"
+  #       proxy_url: "http://127.0.0.1:7891"
+  #     - id: "github"
+  #       kind: "github"
+  #       display_name: "GitHub"
+  #       client_id: "example-github-client-id"
+  #       client_secret_ref: "env:CARDO_OAUTH_GITHUB_CLIENT_SECRET"
+  #       proxy_url: "http://127.0.0.1:7891"
 
 vault:
   enforce_mode_0600: true

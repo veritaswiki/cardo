@@ -186,15 +186,22 @@ pub(super) async fn api_probe_heartbeat_handler(
         }
     };
 
-    let _ = rt
-        .modules
-        .mesh()
-        .ingest_probe_heartbeat_at(hb.clone(), received_at);
-    if let Ok(mut net_guard) = state.network_snapshot.write() {
-        *net_guard = None;
-    }
-    if let Ok(mut hub_guard) = state.hub_snapshot.write() {
-        *hub_guard = None;
+    let is_default_ws = hb
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(|w| w.is_empty() || w == crate::store::DEFAULT_WORKSPACE_ID);
+    if is_default_ws {
+        let _ = rt
+            .modules
+            .mesh()
+            .ingest_probe_heartbeat_at(hb.clone(), received_at);
+        if let Ok(mut net_guard) = state.network_snapshot.write() {
+            *net_guard = None;
+        }
+        if let Ok(mut hub_guard) = state.hub_snapshot.write() {
+            *hub_guard = None;
+        }
     }
 
     Json(ApiEnvelope::ok(ProbeHeartbeatAck {

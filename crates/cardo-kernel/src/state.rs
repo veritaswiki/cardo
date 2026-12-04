@@ -2,7 +2,8 @@
 //! Yin-plane SQLite store, bounded non-blocking pulse channel, collector, and
 //! atomic self-checked config hot-swap with auto-rollback).
 
-use crate::store::{KernelStore, MetricPoint};
+use crate::store::{DEFAULT_WORKSPACE_ID, KernelStore, MetricPoint};
+use crate::tenant::{LoginRateLimiter, TenantRouteTable};
 use crate::updater::build_update_status_view;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
@@ -17,7 +18,7 @@ use cardo_core::model::{
 };
 use cardo_core::module::{RollbackReceipt, RuntimeContext, SlotHealth};
 use cardo_core::redact::{redact_json_value, redact_text, redact_text_cow};
-use cardo_modules::{CardoModules, build_default_modules};
+use cardo_modules::{CardoModules, VaultRefHandle, build_default_modules};
 use chrono::Utc;
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
@@ -235,8 +236,17 @@ impl Drop for ConfigTxGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct PulseEnvelope {
+    pub event: StreamEvent,
+    pub workspace_id: Option<String>,
+    pub used_token_id: Option<String>,
+}
+
 pub struct KernelState {
     pub runtime: Arc<ArcSwap<RuntimeState>>,
+    pub tenant_routes: Arc<ArcSwap<TenantRouteTable>>,
+    pub login_limiter: Arc<LoginRateLimiter>,
     pub active_streams: Arc<AtomicUsize>,
     boot_instant: Instant,
     pub last_activity_offset_ms: Arc<AtomicU64>,
@@ -247,7 +257,7 @@ pub struct KernelState {
     pub data_dir: PathBuf,
     pub store: Arc<KernelStore>,
     pub replay_guard: Arc<ReplayGuard>,
-    pub pulse_tx: mpsc::Sender<StreamEvent>,
+    pub pulse_tx: mpsc::Sender<PulseEnvelope>,
     shutdown_tx: watch::Sender<bool>,
     pulse_shutdown_tx: watch::Sender<bool>,
     pub hub_snapshot: Arc<RwLock<Option<HubSnapshot>>>,
@@ -260,7 +270,7 @@ impl KernelState {
     pub fn initialize(
         config: CardoConfig,
         config_path: Option<PathBuf>,
-    ) -> Result<(Arc<Self>, mpsc::Receiver<StreamEvent>)> {
+    ) -> Result<(Arc<Self>, mpsc::Receiver<PulseEnvelope>)> {
         let builder: ModuleBuilder = Arc::new(build_default_modules);
         Self::initialize_with_builder(config, config_path, builder)
     }
@@ -269,7 +279,7 @@ impl KernelState {
         config: CardoConfig,
         config_path: Option<PathBuf>,
         module_builder: ModuleBuilder,
-    ) -> Result<(Arc<Self>, mpsc::Receiver<StreamEvent>)> {
+    ) -> Result<(Arc<Self>, mpsc::Receiver<PulseEnvelope>)> {
         config.validate()?;
         let data_dir = config.server.data_dir.clone();
         ensure_dir_0700(&data_dir)?;
@@ -280,13 +290,27 @@ impl KernelState {
             config.ledger.retention_days,
         )?);
 
-        let initial_hbs = store.load_heartbeats().unwrap_or_default();
+        let initial_hbs = store
+            .list_heartbeats(Some(DEFAULT_WORKSPACE_ID))
+            .unwrap_or_default();
         let modules = (module_builder)(&config, data_dir.clone())?;
         for (hb, received_at) in initial_hbs.into_values() {
             let _ = modules.mesh().ingest_probe_heartbeat_at(hb, received_at);
         }
 
         let initial_rt = Arc::new(RuntimeState::new(config.clone(), modules)?);
+        let initial_workspaces = store.load_all_workspaces().unwrap_or_default();
+        let initial_tokens = store.load_active_api_tokens().unwrap_or_default();
+        let vault_handle: Arc<dyn cardo_core::module::VaultRefSlot> = Arc::new(
+            VaultRefHandle::new(Arc::clone(&initial_rt.modules.registry().vault_ref)),
+        );
+        let initial_tenant_routes = Arc::new(TenantRouteTable::build(
+            &initial_workspaces,
+            &initial_tokens,
+            &initial_rt.config,
+            vault_handle,
+        ));
+
         if let Ok(yaml) = config.to_yaml_string() {
             let _ = store.record_config_snapshot(
                 &initial_rt.config_sha256,
@@ -298,7 +322,7 @@ impl KernelState {
         }
 
         let pulse_cap = config.server.pulse_channel_capacity.max(1);
-        let (pulse_tx, pulse_rx) = mpsc::channel::<StreamEvent>(pulse_cap);
+        let (pulse_tx, pulse_rx) = mpsc::channel::<PulseEnvelope>(pulse_cap);
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let (pulse_shutdown_tx, _pulse_shutdown_rx) = watch::channel(false);
 
@@ -306,6 +330,8 @@ impl KernelState {
 
         let state = Arc::new(Self {
             runtime: Arc::new(ArcSwap::from(initial_rt)),
+            tenant_routes: Arc::new(ArcSwap::from(initial_tenant_routes)),
+            login_limiter: Arc::new(LoginRateLimiter::default()),
             active_streams: Arc::new(AtomicUsize::new(0)),
             boot_instant: Instant::now(),
             last_activity_offset_ms: Arc::new(AtomicU64::new(0)),
@@ -326,6 +352,25 @@ impl KernelState {
         });
 
         Ok((state, pulse_rx))
+    }
+
+    /// Reloads all workspaces and active PATs from SQLite and atomically swaps
+    /// `ArcSwap<TenantRouteTable>` so Yang proxy traffic reflects changes lock-free.
+    pub async fn refresh_tenant_routes(&self) -> Result<()> {
+        let rt = self.runtime.load_full();
+        let (workspaces, tokens) = self
+            .with_store(|s| {
+                let ws = s.load_all_workspaces()?;
+                let toks = s.load_active_api_tokens()?;
+                Ok((ws, toks))
+            })
+            .await?;
+        let vault_handle: Arc<dyn cardo_core::module::VaultRefSlot> = Arc::new(
+            VaultRefHandle::new(Arc::clone(&rt.modules.registry().vault_ref)),
+        );
+        let table = TenantRouteTable::build(&workspaces, &tokens, &rt.config, vault_handle);
+        self.tenant_routes.store(Arc::new(table));
+        Ok(())
     }
 
     /// Runs a blocking SQLite `KernelStore` operation on Tokio's dedicated blocking pool
@@ -398,24 +443,40 @@ impl KernelState {
         self.config_tx_active.load(Ordering::Acquire)
     }
 
-    /// Non-blocking Yang -> Yin pulse emission. On full bounded channel, increments
-    /// `dropped_events` and NEVER blocks the Yang data plane.
-    pub fn emit_pulse(&self, mut event: StreamEvent) {
+    /// Non-blocking Yang -> Yin pulse emission on the default workspace. On full bounded
+    /// channel, increments `dropped_events` and NEVER blocks the Yang data plane.
+    pub fn emit_pulse(&self, event: StreamEvent) {
+        self.emit_pulse_for_workspace(event, None, None);
+    }
+
+    /// Non-blocking Yang -> Yin pulse emission tagged with an optional tenant `workspace_id`
+    /// and optional API `used_token_id` for asynchronous `last_used_at` tracking.
+    pub fn emit_pulse_for_workspace(
+        &self,
+        mut event: StreamEvent,
+        workspace_id: Option<String>,
+        used_token_id: Option<String>,
+    ) {
         if let Cow::Owned(clean) = redact_text_cow(&event.redacted_summary) {
             event.redacted_summary = clean;
         }
-        if self.pulse_tx.try_send(event).is_err() {
+        let env = PulseEnvelope {
+            event,
+            workspace_id,
+            used_token_id,
+        };
+        if self.pulse_tx.try_send(env).is_err() {
             self.dropped_events.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     /// Spawns the Yin-plane bounded pulse consumer task that micro-batches up to
     /// 256 queued pulses into a single `BEGIN IMMEDIATE ... COMMIT` SQLite
-    /// transaction via `insert_pulses_batch` and flushes all remaining buffered
-    /// pulses cleanly on shutdown.
+    /// transaction via `insert_pulses_batch_for_node_with_workspace` and flushes
+    /// all remaining buffered pulses cleanly on shutdown.
     pub fn spawn_pulse_consumer(
         self: &Arc<Self>,
-        mut pulse_rx: mpsc::Receiver<StreamEvent>,
+        mut pulse_rx: mpsc::Receiver<PulseEnvelope>,
     ) -> tokio::task::JoinHandle<()> {
         const PULSE_BATCH_MAX: usize = 256;
         const PULSE_STAGING_CAP: usize = 2048;
@@ -428,7 +489,7 @@ impl KernelState {
             fn spawn_persist_batch(
                 runtime: &Arc<ArcSwap<RuntimeState>>,
                 store: &Arc<KernelStore>,
-                mut batch: Vec<StreamEvent>,
+                mut batch: Vec<PulseEnvelope>,
             ) -> tokio::task::JoinHandle<()> {
                 let (node_id, vault_for_extra) = {
                     let rt = runtime.load();
@@ -442,15 +503,35 @@ impl KernelState {
                 let store_bg = Arc::clone(store);
                 tokio::task::spawn_blocking(move || {
                     if let Some(vault) = vault_for_extra {
-                        for ev in &mut batch {
-                            ev.redacted_summary = vault.redact_text(&ev.redacted_summary);
+                        for item in &mut batch {
+                            item.event.redacted_summary =
+                                vault.redact_text(&item.event.redacted_summary);
                         }
                     }
-                    if let Err(err) = store_bg.insert_pulses_batch_for_node(&batch, Some(&node_id))
+                    let mut used_tokens: Vec<String> = Vec::new();
+                    let mut records: Vec<(StreamEvent, Option<String>)> =
+                        Vec::with_capacity(batch.len());
+                    for item in batch {
+                        if let Some(tid) = item.used_token_id {
+                            used_tokens.push(tid);
+                        }
+                        records.push((item.event, item.workspace_id));
+                    }
+                    if let Err(err) = store_bg
+                        .insert_pulses_batch_for_node_with_workspace(&records, Some(&node_id))
                     {
                         warn!(
                             error = %redact_text(&err.to_string()),
                             "sqlite insert_pulses_batch failed"
+                        );
+                    }
+                    if !used_tokens.is_empty()
+                        && let Err(err) =
+                            store_bg.touch_api_tokens_last_used(&used_tokens, Utc::now())
+                    {
+                        warn!(
+                            error = %redact_text(&err.to_string()),
+                            "sqlite touch_api_tokens_last_used failed"
                         );
                     }
                 })
@@ -465,7 +546,7 @@ impl KernelState {
                 }
             }
 
-            let mut pending: Vec<StreamEvent> = Vec::with_capacity(PULSE_BATCH_MAX);
+            let mut pending: Vec<PulseEnvelope> = Vec::with_capacity(PULSE_BATCH_MAX);
             let mut in_flight: Option<tokio::task::JoinHandle<()>> = None;
             let mut channel_closed = false;
 
@@ -475,7 +556,7 @@ impl KernelState {
                     if in_flight.is_none() {
                         if !pending.is_empty() {
                             let take_n = pending.len().min(PULSE_BATCH_MAX);
-                            let batch: Vec<StreamEvent> = pending.drain(..take_n).collect();
+                            let batch: Vec<PulseEnvelope> = pending.drain(..take_n).collect();
                             in_flight = Some(spawn_persist_batch(&runtime, &store, batch));
                         } else if pending.capacity() > PULSE_BATCH_MAX * 2 {
                             pending.shrink_to(PULSE_BATCH_MAX);
@@ -581,7 +662,7 @@ impl KernelState {
                     break;
                 }
                 let take_n = pending.len().min(PULSE_BATCH_MAX);
-                let batch: Vec<StreamEvent> = pending.drain(..take_n).collect();
+                let batch: Vec<PulseEnvelope> = pending.drain(..take_n).collect();
                 await_persist(spawn_persist_batch(&runtime, &store, batch)).await;
             }
         })
@@ -630,6 +711,7 @@ impl KernelState {
                     nodes: Vec::new(),
                     ingress_routes,
                     tailscale_exposures: Vec::new(),
+                    workspace_id: None,
                 }
             }
         };
@@ -685,6 +767,7 @@ impl KernelState {
                     groups: Vec::new(),
                     modules,
                     update: update_view,
+                    workspace_id: None,
                 }
             }
         };
@@ -765,10 +848,27 @@ impl KernelState {
 
     /// Queries merged, deduplicated redacted logs from canonical SQLite `KernelStore`
     /// and live `LedgerSlot` (tailed local files & journalctl).
+    /// Non-default tenant workspaces are strictly isolated to SQLite rows tagged with
+    /// their own `workspace_id` and NEVER see host `LedgerSlot` streams.
     pub async fn query_merged_logs(&self, query: &LogQuery) -> Result<LogsResponse> {
         let rt = self.runtime.load();
         let max_limit = rt.config.ledger.max_query_limit.max(1);
         let effective_limit = query.limit.clamp(1, max_limit);
+
+        let is_non_default_tenant = query
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|w| !w.is_empty() && w != DEFAULT_WORKSPACE_ID);
+
+        let query_owned = query.clone();
+        let store_res = self
+            .with_store(move |s| s.query_logs(&query_owned, max_limit))
+            .await?;
+
+        if is_non_default_tenant {
+            return Ok(store_res);
+        }
 
         let slot_res = match rt.modules.ledger().query_logs(query).await {
             Ok(res) => {
@@ -780,10 +880,6 @@ impl KernelState {
                 None
             }
         };
-        let query_owned = query.clone();
-        let store_res = self
-            .with_store(move |s| s.query_logs(&query_owned, max_limit))
-            .await?;
 
         let mut available_sources: BTreeSet<String> =
             store_res.available_sources.into_iter().collect();
@@ -865,7 +961,7 @@ impl KernelState {
             None => Vec::new(),
         };
         let recent_pulses = self
-            .with_store(|s| s.recent_pulses(100))
+            .with_store(|s| s.recent_pulses_for_workspace(100, Some(DEFAULT_WORKSPACE_ID)))
             .await
             .unwrap_or_default();
         let modules = rt.modules.status_views();
@@ -885,11 +981,97 @@ impl KernelState {
 
     /// Exports a fully redacted diagnostic bundle safe to share with any AI agent.
     pub async fn export_redacted_diagnostics(&self) -> Result<DiagnosticBundle> {
+        self.export_redacted_diagnostics_for_workspace(None).await
+    }
+
+    /// Exports a strictly workspace-isolated, fully redacted diagnostic bundle.
+    pub async fn export_redacted_diagnostics_for_workspace(
+        &self,
+        workspace_id: Option<&str>,
+    ) -> Result<DiagnosticBundle> {
         let rt = self.runtime.load();
+        let tenant_ws = workspace_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != DEFAULT_WORKSPACE_ID);
+
+        if let Some(ws_id) = tenant_ws {
+            let ws_owned = ws_id.to_string();
+            let ws_for_hb = ws_owned.clone();
+            let ws_for_pulses = ws_owned.clone();
+            let tenant_hbs = self
+                .with_store(move |s| s.list_heartbeats(Some(&ws_for_hb)))
+                .await
+                .unwrap_or_default();
+            let recent_errors = self
+                .query_merged_logs(&LogQuery {
+                    only_errors: true,
+                    limit: 100,
+                    workspace_id: Some(ws_owned.clone()),
+                    ..LogQuery::default()
+                })
+                .await
+                .map(|r| r.entries)
+                .unwrap_or_default();
+            let recent_pulses = self
+                .with_store(move |s| s.recent_pulses_for_workspace(100, Some(&ws_for_pulses)))
+                .await
+                .unwrap_or_default();
+
+            let table = self.tenant_routes.load();
+            let stale_secs = rt.config.mesh.probe_stale_after_secs;
+            let (nodes, alerts, config_sha256, mut overall) =
+                if let Some(tenant) = table.workspaces_by_id.get(ws_id) {
+                    let net = tenant.build_network_snapshot(&tenant_hbs, stale_secs);
+                    let update = self
+                        .update_status
+                        .read()
+                        .ok()
+                        .map(|u| u.clone())
+                        .unwrap_or_default();
+                    let hub = tenant.build_hub_snapshot(
+                        self.active_stream_count(),
+                        self.dropped_event_count(),
+                        rt.modules.status_views(),
+                        update,
+                    );
+                    (
+                        net.nodes,
+                        hub.alerts,
+                        tenant.resources_sha256.clone(),
+                        hub.overall,
+                    )
+                } else {
+                    (Vec::new(), Vec::new(), String::new(), Severity::Ok)
+                };
+
+            for err in &recent_errors {
+                overall = Severity::max_severity(overall, err.severity);
+            }
+            let bundle = DiagnosticBundle {
+                generated_at: Utc::now(),
+                cardo_version: cardo_core::CARDO_VERSION.to_string(),
+                overall,
+                active_streams: self.active_stream_count(),
+                dropped_events: self.dropped_event_count(),
+                config_sha256,
+                alerts,
+                nodes,
+                modules: rt.modules.status_views(),
+                recent_errors,
+                recent_pulses,
+            };
+            let mut val = serde_json::to_value(&bundle)?;
+            rt.modules.vault_ref().redact_json(&mut val);
+            redact_json_value(&mut val);
+            return serde_json::from_value(val)
+                .context("failed re-decoding redacted diagnostic bundle");
+        }
+
         let ctx = self
             .build_runtime_context_for_logs(Some(LogQuery {
                 only_errors: true,
                 limit: 100,
+                workspace_id: Some(DEFAULT_WORKSPACE_ID.to_string()),
                 ..LogQuery::default()
             }))
             .await;
@@ -959,10 +1141,10 @@ impl KernelState {
             }
         }
 
-        // Re-hydrate persisted probe heartbeats preserving original received_at timestamps
-        // so dead edge nodes never resurrect as reachable after hot-reload or rollback.
+        // Re-hydrate persisted default-workspace probe heartbeats preserving original
+        // received_at timestamps so dead edge nodes never resurrect as reachable after hot-reload or rollback.
         let persisted_hbs = self
-            .with_store(|s| s.load_heartbeats())
+            .with_store(|s| s.list_heartbeats(Some(DEFAULT_WORKSPACE_ID)))
             .await
             .unwrap_or_default();
         for (hb, received_at) in persisted_hbs.into_values() {
@@ -1073,6 +1255,7 @@ impl KernelState {
         self.replay_guard
             .set_window_secs(new_rt.config.identity.probe_replay_window_secs);
         self.invalidate_snapshots();
+        let _ = self.refresh_tenant_routes().await;
 
         // Finalize plan as `applied` on the active runtime (persisted to `0600` control-plans.json).
         if let Some(pid) = plan_id {
@@ -1191,6 +1374,7 @@ impl KernelState {
         self.replay_guard
             .set_window_secs(new_rt.config.identity.probe_replay_window_secs);
         self.invalidate_snapshots();
+        let _ = self.refresh_tenant_routes().await;
 
         let sha_for_db = restored_sha.clone();
         let summary_db = format!("rolled back from {restored_from} via {via}");

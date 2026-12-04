@@ -7,6 +7,7 @@ pub mod http_util;
 pub mod proxy;
 pub mod state;
 pub mod store;
+pub mod tenant;
 pub mod updater;
 
 use anyhow::{Context, Result};
@@ -20,8 +21,11 @@ use tokio::net::TcpListener;
 use tracing::info;
 
 pub use api::build_router;
-pub use state::{ActiveStreamGuard, KernelState, ModuleBuilder, RollbackError, RuntimeState};
-pub use store::{ConfigAuditRow, KernelStore, MetricPoint};
+pub use state::{
+    ActiveStreamGuard, KernelState, ModuleBuilder, PulseEnvelope, RollbackError, RuntimeState,
+};
+pub use store::{ConfigAuditRow, DEFAULT_WORKSPACE_ID, KernelStore, MetricPoint};
+pub use tenant::{LoginRateLimiter, TenantRouteTable, TenantRuntime, TenantTokenEntry};
 
 /// Spawns a live Cardo HTTP listener on `addr` (e.g., `127.0.0.1:0` in tests),
 /// starts Yin-plane background pulse consumer and returns `(bound_addr, state, shutdown_tx)`.

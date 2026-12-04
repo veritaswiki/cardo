@@ -110,6 +110,7 @@ impl DefaultLedger {
                     total_ms: None,
                     bytes: None,
                     message: redacted,
+                    workspace_id: Some("default".to_string()),
                 });
             }
         }
@@ -180,6 +181,7 @@ impl DefaultLedger {
                         total_ms: None,
                         bytes: None,
                         message: redacted,
+                        workspace_id: Some("default".to_string()),
                     });
                 }
             }
@@ -247,6 +249,7 @@ impl LedgerSlot for DefaultLedger {
             total_ms: event.total_ms,
             bytes: event.bytes,
             message: event.redacted_summary.clone(),
+            workspace_id: Some("default".to_string()),
         };
 
         self.push_entry(entry)
@@ -282,6 +285,7 @@ impl LedgerSlot for DefaultLedger {
                 total_ms: None,
                 bytes: None,
                 message: redacted,
+                workspace_id: Some("default".to_string()),
             })?;
             ingested += 1;
         }

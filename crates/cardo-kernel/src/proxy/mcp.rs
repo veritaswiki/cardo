@@ -1,15 +1,18 @@
-//! Virtual MCP Streamable HTTP / SSE Data-Plane Proxy.
+//! Virtual MCP Streamable HTTP / SSE Data-Plane Proxy (global & multi-tenant workspaces).
 
 use super::{
-    BodyReadError, DROP_REQUEST_HEADERS, MAX_NON_STREAM_RESPONSE_BYTES, SseMode, SseStreamSpec,
-    contains_ascii_ci, copy_safe_response_headers, read_non_stream_body_with_timeout,
-    select_upstream_client, starts_with_ascii_ci, stream_sse_response,
+    BodyReadError, DROP_REQUEST_HEADERS, MAX_NON_STREAM_RESPONSE_BYTES, PatScopeKind, SseMode,
+    SseStreamSpec, authenticate_tenant_pat, contains_ascii_ci, copy_safe_response_headers,
+    read_non_stream_body_with_timeout, select_upstream_client, starts_with_ascii_ci,
+    stream_sse_response,
 };
 use crate::http_util::{
-    PulseParams, api_err, auth_error_response, build_resource_uri, emit_gateway_pulse,
-    headers_to_btreemap, overloaded_503_response, read_body_bounded, scrub_text,
+    PulseParams, api_err, auth_error_response, build_resource_uri, emit_workspace_pulse,
+    extract_bearer_token, headers_to_btreemap, overloaded_503_response, read_body_bounded,
+    scrub_text,
 };
 use crate::state::{KernelState, RuntimeState, resolve_secret_value};
+use crate::tenant::{TenantRuntime, TenantTokenEntry};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::Request;
@@ -22,24 +25,196 @@ use cardo_core::config::{
     normalize_route_path,
 };
 use cardo_core::model::{ErrorClass, Severity, StreamKind};
-use cardo_core::module::{AuthRequest, McpInspectDecision};
+use cardo_core::module::{AiPipeSlot, AuthRequest, McpInspectDecision};
 use cardo_core::redact::redact_json_value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Handles a dynamically matched Virtual MCP Data-Plane request (Streamable HTTP + SSE).
+/// Handles a dynamically matched global Virtual MCP Data-Plane request (Streamable HTTP + SSE).
 pub async fn handle_mcp_proxy(
     state: Arc<KernelState>,
     rt: Arc<RuntimeState>,
     profile: McpProfileConfig,
     req: Request,
 ) -> Response {
+    let norm_path = normalize_route_path(req.uri().path());
+    handle_mcp_proxy_inner(state, rt, None, None, profile, norm_path, req).await
+}
+
+/// Checks if an unprefixed `/mcp/*` request presents a `cardo_pat_` token and, if so,
+/// resolves its bound workspace lock-free from `ArcSwap<TenantRouteTable>` and handles it.
+/// Returns `None` when no `cardo_pat_` bearer token is presented.
+pub async fn handle_pat_auto_mcp_proxy(
+    state: Arc<KernelState>,
+    rt: Arc<RuntimeState>,
+    req: Request,
+) -> Option<Response> {
+    let bearer = extract_bearer_token(req.headers())?;
+    if !bearer.starts_with("cardo_pat_") {
+        return None;
+    }
+
+    let norm_path = normalize_route_path(req.uri().path());
+    let (tenant, token) = match authenticate_tenant_pat(
+        &state,
+        &rt,
+        req.headers(),
+        None,
+        &norm_path,
+        &norm_path,
+        PatScopeKind::Mcp,
+    ) {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return None,
+        Err(resp) => return Some(resp),
+    };
+
+    let Some(profile) = tenant.ai_pipe.match_profile(&norm_path) else {
+        return Some(api_err(
+            &rt,
+            StatusCode::NOT_FOUND,
+            "mcp_profile_not_found",
+            ErrorClass::None,
+            "workspace MCP profile not found",
+        ));
+    };
+
+    Some(
+        handle_mcp_proxy_inner(
+            state,
+            rt,
+            Some(tenant),
+            Some(token),
+            profile,
+            norm_path,
+            req,
+        )
+        .await,
+    )
+}
+
+/// Handles a workspace-scoped Virtual MCP request at `/w/{workspace_slug}/mcp/{*rest}`.
+pub async fn handle_tenant_mcp_proxy(
+    state: Arc<KernelState>,
+    rt: Arc<RuntimeState>,
+    workspace_slug: String,
+    inner_path: String,
+    req: Request,
+) -> Response {
+    let started = Instant::now();
+    let full_path = normalize_route_path(req.uri().path());
+    let norm_inner = normalize_route_path(&inner_path);
+
+    let tenant = {
+        let table = state.tenant_routes.load();
+        table.workspaces_by_slug.get(workspace_slug.trim()).cloned()
+    };
+    let Some(tenant) = tenant else {
+        return api_err(
+            &rt,
+            StatusCode::NOT_FOUND,
+            "workspace_not_found",
+            ErrorClass::None,
+            "workspace not found",
+        );
+    };
+
+    let Some(profile) = tenant.ai_pipe.match_profile(&norm_inner) else {
+        return api_err(
+            &rt,
+            StatusCode::NOT_FOUND,
+            "mcp_profile_not_found",
+            ErrorClass::None,
+            "workspace MCP profile not found",
+        );
+    };
+
+    let token_opt = match authenticate_tenant_pat(
+        &state,
+        &rt,
+        req.headers(),
+        Some(&tenant.workspace_id),
+        &norm_inner,
+        &full_path,
+        PatScopeKind::Mcp,
+    ) {
+        Ok(Some((_resolved_tenant, tok))) => Some(tok),
+        Ok(None) => {
+            if profile.auth_scheme.is_anonymous() {
+                None
+            } else {
+                let summary = format!("{} {full_path} workspace PAT required", req.method());
+                emit_workspace_pulse(
+                    &state,
+                    Some(tenant.workspace_id.clone()),
+                    None,
+                    PulseParams {
+                        req_id: None,
+                        source: format!("ai_pipe:{}", profile.id),
+                        endpoint_id: Some(profile.upstream_id.clone()),
+                        kind: StreamKind::GatewayPulse,
+                        severity: Severity::Warn,
+                        status: Some(StatusCode::UNAUTHORIZED.as_u16()),
+                        err_class: ErrorClass::AuthDenied,
+                        ttft_ms: None,
+                        total_ms: Some(started.elapsed().as_millis() as u64),
+                        bytes: None,
+                        summary: &summary,
+                    },
+                );
+                return api_err(
+                    &rt,
+                    StatusCode::UNAUTHORIZED,
+                    "auth_denied",
+                    ErrorClass::AuthDenied,
+                    "workspace API token (cardo_pat_) required",
+                );
+            }
+        }
+        Err(resp) => {
+            let status = resp.status().as_u16();
+            let summary = format!("{} {full_path} workspace PAT denied", req.method());
+            emit_workspace_pulse(
+                &state,
+                Some(tenant.workspace_id.clone()),
+                None,
+                PulseParams {
+                    req_id: None,
+                    source: format!("ai_pipe:{}", profile.id),
+                    endpoint_id: Some(profile.upstream_id.clone()),
+                    kind: StreamKind::GatewayPulse,
+                    severity: Severity::Warn,
+                    status: Some(status),
+                    err_class: ErrorClass::AuthDenied,
+                    ttft_ms: None,
+                    total_ms: Some(started.elapsed().as_millis() as u64),
+                    bytes: None,
+                    summary: &summary,
+                },
+            );
+            return resp;
+        }
+    };
+
+    handle_mcp_proxy_inner(state, rt, Some(tenant), token_opt, profile, full_path, req).await
+}
+
+async fn handle_mcp_proxy_inner(
+    state: Arc<KernelState>,
+    rt: Arc<RuntimeState>,
+    tenant: Option<Arc<TenantRuntime>>,
+    token: Option<TenantTokenEntry>,
+    profile: McpProfileConfig,
+    norm_path: String,
+    req: Request,
+) -> Response {
     let started = Instant::now();
     let req_id = uuid::Uuid::new_v4().simple().to_string();
     let method = req.method().clone();
-    let norm_path = normalize_route_path(req.uri().path());
     let pulse_source = format!("ai_pipe:{}", profile.id);
+    let workspace_id = tenant.as_ref().map(|t| t.workspace_id.clone());
+    let used_token_id = token.as_ref().map(|t| t.token_id.clone());
 
     if !matches!(method, Method::POST | Method::GET | Method::DELETE) {
         let mut resp = api_err(
@@ -56,8 +231,8 @@ pub async fn handle_mcp_proxy(
 
     let req_headers_map = headers_to_btreemap(req.headers());
 
-    // 1. Mandatory authentication via IdentitySlot (unless profile explicitly declares anonymous/none).
-    if !profile.auth_scheme.is_anonymous() {
+    // 1. Global IdentitySlot authentication (only for global non-tenant profiles).
+    if tenant.is_none() && !profile.auth_scheme.is_anonymous() {
         let auth_req = AuthRequest {
             method: method.as_str().to_string(),
             path: norm_path.clone(),
@@ -68,8 +243,10 @@ pub async fn handle_mcp_proxy(
         };
         if let Err(auth_err) = rt.modules.identity().authenticate(&auth_req).await {
             let summary = format!("{method} {norm_path} auth denied");
-            emit_gateway_pulse(
+            emit_workspace_pulse(
                 &state,
+                workspace_id,
+                used_token_id,
                 PulseParams {
                     req_id: Some(req_id),
                     source: pulse_source,
@@ -91,8 +268,10 @@ pub async fn handle_mcp_proxy(
     // 2. Bounded Yang-plane inflight limiter + active_streams RAII tracking.
     let Some(stream_guard) = state.try_acquire_stream_guard(&rt) else {
         let summary = format!("{method} {norm_path} overloaded (max_inflight_streams reached)");
-        emit_gateway_pulse(
+        emit_workspace_pulse(
             &state,
+            workspace_id,
+            used_token_id,
             PulseParams {
                 req_id: Some(req_id),
                 source: pulse_source,
@@ -116,8 +295,10 @@ pub async fn handle_mcp_proxy(
         Ok(b) => b,
         Err(resp) => {
             let summary = format!("{method} {norm_path} request body exceeds limit");
-            emit_gateway_pulse(
+            emit_workspace_pulse(
                 &state,
+                workspace_id,
+                used_token_id,
                 PulseParams {
                     req_id: Some(req_id),
                     source: pulse_source,
@@ -142,12 +323,18 @@ pub async fn handle_mcp_proxy(
         None
     };
 
-    // 4. Inspect request via AiPipeSlot (strip bad headers, inject profile headers, block disallowed tools).
-    let decision = rt.modules.ai_pipe().inspect_mcp_request(
-        &profile.id,
-        &req_headers_map,
-        parsed_json.as_ref(),
-    );
+    // 4. Inspect request via tenant's or global AiPipeSlot (strip bad headers, inject headers, block disallowed tools).
+    let decision = match &tenant {
+        Some(t) => {
+            t.ai_pipe
+                .inspect_mcp_request(&profile.id, &req_headers_map, parsed_json.as_ref())
+        }
+        None => rt.modules.ai_pipe().inspect_mcp_request(
+            &profile.id,
+            &req_headers_map,
+            parsed_json.as_ref(),
+        ),
+    };
 
     let (outbound_body, stripped_headers, injected_headers, tool_name) = match decision {
         McpInspectDecision::Block {
@@ -158,8 +345,10 @@ pub async fn handle_mcp_proxy(
         } => {
             let clean_reason = scrub_text(&rt, &reason);
             let summary = format!("{method} {norm_path} blocked: {clean_reason}");
-            emit_gateway_pulse(
+            emit_workspace_pulse(
                 &state,
+                workspace_id,
+                used_token_id,
                 PulseParams {
                     req_id: Some(req_id),
                     source: pulse_source,
@@ -196,18 +385,23 @@ pub async fn handle_mcp_proxy(
         }
     };
 
-    // 5. Resolve configured upstream & build HTTP request.
-    let Some(upstream) = rt
-        .config
-        .ai_pipe
-        .upstreams
-        .iter()
-        .find(|u| u.id == profile.upstream_id)
-        .cloned()
-    else {
+    // 5. Resolve configured upstream (tenant-isolated or global) & build HTTP request.
+    let upstream_opt = match &tenant {
+        Some(t) => t.upstreams_by_id.get(&profile.upstream_id).cloned(),
+        None => rt
+            .config
+            .ai_pipe
+            .upstreams
+            .iter()
+            .find(|u| u.id == profile.upstream_id)
+            .cloned(),
+    };
+    let Some(upstream) = upstream_opt else {
         let summary = format!("unknown upstream_id '{}'", profile.upstream_id);
-        emit_gateway_pulse(
+        emit_workspace_pulse(
             &state,
+            workspace_id,
+            used_token_id,
             PulseParams {
                 req_id: Some(req_id),
                 source: pulse_source,
@@ -242,8 +436,10 @@ pub async fn handle_mcp_proxy(
         Ok(h) => h,
         Err(_) => {
             let summary = format!("upstream '{}' credentials unavailable", upstream.id);
-            emit_gateway_pulse(
+            emit_workspace_pulse(
                 &state,
+                workspace_id,
+                used_token_id,
                 PulseParams {
                     req_id: Some(req_id),
                     source: pulse_source,
@@ -286,8 +482,10 @@ pub async fn handle_mcp_proxy(
         Ok(Ok(resp)) => resp,
         Ok(Err(_)) => {
             let summary = format!("{method} {norm_path} upstream unreachable");
-            emit_gateway_pulse(
+            emit_workspace_pulse(
                 &state,
+                workspace_id,
+                used_token_id,
                 PulseParams {
                     req_id: Some(req_id),
                     source: pulse_source,
@@ -312,8 +510,10 @@ pub async fn handle_mcp_proxy(
         }
         Err(_) => {
             let summary = format!("{method} {norm_path} upstream timed out");
-            emit_gateway_pulse(
+            emit_workspace_pulse(
                 &state,
+                workspace_id,
+                used_token_id,
                 PulseParams {
                     req_id: Some(req_id),
                     source: pulse_source,
@@ -366,11 +566,14 @@ pub async fn handle_mcp_proxy(
             req_id,
             source: pulse_source,
             endpoint_id: Some(upstream.id),
+            workspace_id,
+            used_token_id,
             summary_prefix: format!("{method} {norm_path} [sse]{tool_suffix}"),
             started,
             ttft_ms,
             mode: SseMode::McpRewrite {
                 rt,
+                tenant,
                 profile_id: profile.id,
             },
             force_sse_headers: true,
@@ -389,8 +592,10 @@ pub async fn handle_mcp_proxy(
         Err(BodyReadError::ReadFailed) => {
             drop(stream_guard);
             let summary = format!("{method} {norm_path} upstream body read error");
-            emit_gateway_pulse(
+            emit_workspace_pulse(
                 &state,
+                workspace_id,
+                used_token_id,
                 PulseParams {
                     req_id: Some(req_id),
                     source: pulse_source,
@@ -416,8 +621,10 @@ pub async fn handle_mcp_proxy(
         Err(BodyReadError::Timeout) => {
             drop(stream_guard);
             let summary = format!("{method} {norm_path} upstream body read timed out");
-            emit_gateway_pulse(
+            emit_workspace_pulse(
                 &state,
+                workspace_id,
+                used_token_id,
                 PulseParams {
                     req_id: Some(req_id),
                     source: pulse_source,
@@ -444,14 +651,20 @@ pub async fn handle_mcp_proxy(
 
     let (final_bytes, truncated) =
         if is_json && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw_resp_bytes) {
-            let rewrite = rt.modules.ai_pipe().rewrite_mcp_response(&profile.id, val);
+            let rewrite = match &tenant {
+                Some(t) => t.ai_pipe.rewrite_mcp_response(&profile.id, val),
+                None => rt.modules.ai_pipe().rewrite_mcp_response(&profile.id, val),
+            };
             let encoded = serde_json::to_vec(&rewrite.body).unwrap_or(raw_resp_bytes);
             (encoded, rewrite.truncated)
         } else if is_text && let Ok(text) = std::str::from_utf8(&raw_resp_bytes) {
-            let (clean, trunc) = rt
-                .modules
-                .ai_pipe()
-                .truncate_text_response(&profile.id, text);
+            let (clean, trunc) = match &tenant {
+                Some(t) => t.ai_pipe.truncate_text_response(&profile.id, text),
+                None => rt
+                    .modules
+                    .ai_pipe()
+                    .truncate_text_response(&profile.id, text),
+            };
             (clean.into_bytes(), trunc)
         } else {
             (raw_resp_bytes, false)
@@ -468,8 +681,10 @@ pub async fn handle_mcp_proxy(
 
     drop(stream_guard);
     let summary = format!("{method} {norm_path}{tool_suffix} -> {}", status.as_u16());
-    emit_gateway_pulse(
+    emit_workspace_pulse(
         &state,
+        workspace_id,
+        used_token_id,
         PulseParams {
             req_id: Some(req_id),
             source: pulse_source,
@@ -598,8 +813,17 @@ pub(super) fn find_sse_frame_end(buf: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-/// Rewrites JSON-RPC `data:` frames inside an SSE event block via `AiPipeSlot::rewrite_mcp_response`.
+/// Rewrites JSON-RPC `data:` frames inside an SSE event block via global `AiPipeSlot::rewrite_mcp_response`.
 pub fn rewrite_sse_frame(rt: &RuntimeState, profile_id: &str, raw_frame: &str) -> (String, bool) {
+    rewrite_sse_frame_for_target(rt, None, profile_id, raw_frame)
+}
+
+pub(super) fn rewrite_sse_frame_for_target(
+    rt: &RuntimeState,
+    tenant: Option<&TenantRuntime>,
+    profile_id: &str,
+    raw_frame: &str,
+) -> (String, bool) {
     let mut meta_lines: Vec<String> = Vec::new();
     let mut data_lines: Vec<String> = Vec::new();
     let normalized = raw_frame.replace("\r\n", "\n");
@@ -621,10 +845,13 @@ pub fn rewrite_sse_frame(rt: &RuntimeState, profile_id: &str, raw_frame: &str) -
         return (raw_frame.to_string(), false);
     };
 
-    let rewrite = rt
-        .modules
-        .ai_pipe()
-        .rewrite_mcp_response(profile_id, json_val);
+    let rewrite = match tenant {
+        Some(t) => t.ai_pipe.rewrite_mcp_response(profile_id, json_val),
+        None => rt
+            .modules
+            .ai_pipe()
+            .rewrite_mcp_response(profile_id, json_val),
+    };
     let Ok(encoded) = serde_json::to_string(&rewrite.body) else {
         return (raw_frame.to_string(), rewrite.truncated);
     };

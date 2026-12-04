@@ -1,9 +1,19 @@
 //! Yin-plane SQLite WAL persistence store for Cardo:
 //! - Strict `0700` data directory and `0600` SQLite file permissions
-//! - Edge probe heartbeats (survives restarts)
+//! - Multi-tenant users, OAuth identities, workspaces, RBAC members, invites, sessions, and scoped PATs
+//! - Edge probe heartbeats (survives restarts, workspace-scoped)
 //! - 7-day rolling metric history
-//! - Unified redacted stream logs & gateway pulses
+//! - Unified redacted stream logs & gateway pulses (workspace-scoped)
 //! - Declarative configuration audit snapshots
+
+mod tenants;
+
+pub use tenants::{
+    ActiveApiTokenRow, OAuthLoginStateRow, OAuthUpsertParams, RegisterUserParams,
+    SessionAuthRecord, TenantStoreError, UserRow, WorkspaceRow,
+};
+
+pub const DEFAULT_WORKSPACE_ID: &str = "default";
 
 use anyhow::{Context, Result};
 use cardo_core::crypto::{ensure_dir_0700, set_file_0600};
@@ -56,6 +66,12 @@ pub struct KernelStore {
     /// Dedicated read-only WAL connection so `/api/logs` & metric reads NEVER
     /// block Yang-to-Yin pulse batch ingestion.
     read_conn: Mutex<Connection>,
+}
+
+fn normalize_workspace_id(ws: Option<&str>) -> &str {
+    ws.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_WORKSPACE_ID)
 }
 
 fn format_utc_ts(ts: DateTime<Utc>) -> String {
@@ -216,9 +232,132 @@ impl KernelStore {
                  summary TEXT NOT NULL,
                  yaml_content TEXT NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_config_snapshots_id ON config_snapshots(id DESC);",
+             CREATE INDEX IF NOT EXISTS idx_config_snapshots_id ON config_snapshots(id DESC);
+
+             CREATE TABLE IF NOT EXISTS users (
+                 id TEXT PRIMARY KEY,
+                 username TEXT NOT NULL UNIQUE,
+                 email TEXT UNIQUE,
+                 display_name TEXT NOT NULL,
+                 avatar_url TEXT,
+                 password_hash TEXT,
+                 is_superadmin INTEGER NOT NULL DEFAULT 0,
+                 disabled INTEGER NOT NULL DEFAULT 0,
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_users_username_nocase ON users(username COLLATE NOCASE);
+             CREATE INDEX IF NOT EXISTS idx_users_email_nocase
+                 ON users(email COLLATE NOCASE)
+                 WHERE email IS NOT NULL;
+
+             CREATE TABLE IF NOT EXISTS oauth_identities (
+                 provider TEXT NOT NULL,
+                 provider_sub TEXT NOT NULL,
+                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 email TEXT,
+                 login TEXT,
+                 avatar_url TEXT,
+                 created_at TEXT NOT NULL,
+                 PRIMARY KEY (provider, provider_sub)
+             );
+             CREATE INDEX IF NOT EXISTS idx_oauth_identities_user ON oauth_identities(user_id);
+
+             CREATE TABLE IF NOT EXISTS workspaces (
+                 id TEXT PRIMARY KEY,
+                 slug TEXT NOT NULL UNIQUE,
+                 name TEXT NOT NULL,
+                 is_personal INTEGER NOT NULL DEFAULT 0,
+                 owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 resources_json TEXT NOT NULL DEFAULT '{}',
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_workspaces_owner ON workspaces(owner_user_id);
+
+             CREATE TABLE IF NOT EXISTS workspace_members (
+                 workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 role TEXT NOT NULL,
+                 joined_at TEXT NOT NULL,
+                 PRIMARY KEY (workspace_id, user_id)
+             );
+             CREATE INDEX IF NOT EXISTS idx_workspace_members_user ON workspace_members(user_id);
+
+             CREATE TABLE IF NOT EXISTS workspace_invites (
+                 id TEXT PRIMARY KEY,
+                 workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                 code_hash TEXT NOT NULL UNIQUE,
+                 code_preview TEXT NOT NULL,
+                 role TEXT NOT NULL,
+                 created_by TEXT NOT NULL,
+                 max_uses INTEGER NOT NULL DEFAULT 1,
+                 uses INTEGER NOT NULL DEFAULT 0,
+                 expires_at TEXT NOT NULL,
+                 created_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_workspace_invites_ws
+                 ON workspace_invites(workspace_id, created_at DESC);
+
+             CREATE TABLE IF NOT EXISTS user_sessions (
+                 id TEXT PRIMARY KEY,
+                 token_hash TEXT NOT NULL UNIQUE,
+                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 active_workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                 user_agent TEXT,
+                 expires_at TEXT NOT NULL,
+                 created_at TEXT NOT NULL,
+                 last_seen_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
+             CREATE INDEX IF NOT EXISTS idx_user_sessions_expires ON user_sessions(expires_at);
+
+             CREATE TABLE IF NOT EXISTS workspace_api_tokens (
+                 id TEXT PRIMARY KEY,
+                 workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                 name TEXT NOT NULL,
+                 token_hash TEXT NOT NULL UNIQUE,
+                 prefix TEXT NOT NULL,
+                 scopes_json TEXT NOT NULL DEFAULT '[]',
+                 allowed_routes_json TEXT NOT NULL DEFAULT '[]',
+                 expires_at TEXT,
+                 last_used_at TEXT,
+                 revoked_at TEXT,
+                 created_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_workspace_api_tokens_ws
+                 ON workspace_api_tokens(workspace_id)
+                 WHERE revoked_at IS NULL;
+
+             CREATE TABLE IF NOT EXISTS oauth_login_states (
+                 state TEXT PRIMARY KEY,
+                 provider TEXT NOT NULL,
+                 pkce_verifier TEXT NOT NULL,
+                 redirect_to TEXT NOT NULL,
+                 expires_at TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS idx_oauth_login_states_expires
+                 ON oauth_login_states(expires_at);",
         )
         .context("failed initializing Cardo SQLite schema")?;
+
+        // Backward-compatible upgrade for pre-existing v0.2.0 databases:
+        // guarded ALTER TABLE adding `workspace_id` to `stream_logs`, `probe_heartbeats`, `config_snapshots`.
+        for table in ["stream_logs", "probe_heartbeats", "config_snapshots"] {
+            let has_ws = {
+                let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+                stmt.query_map([], |r| r.get::<_, String>(1))?
+                    .filter_map(std::result::Result::ok)
+                    .any(|col| col == "workspace_id")
+            };
+            if !has_ws {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN workspace_id TEXT NOT NULL DEFAULT 'default';"
+                ))
+                .with_context(|| format!("failed adding workspace_id column to {table}"))?;
+            }
+        }
 
         // Backward-compatible upgrade for pre-existing databases lacking the
         // virtual `is_error` column (`table_xinfo` includes generated columns).
@@ -241,7 +380,7 @@ impl KernelStore {
         }
 
         // Lean, high-selectivity index set minimizing write amplification while
-        // giving <1ms indexed plans for unfiltered, source, node, and only_errors queries.
+        // giving <1ms indexed plans for unfiltered, source, node, workspace, and only_errors queries.
         conn.execute_batch(
             "DROP INDEX IF EXISTS idx_stream_logs_err_source_ts;
              DROP INDEX IF EXISTS idx_stream_logs_kind;
@@ -254,7 +393,16 @@ impl KernelStore {
                  WHERE is_error = 1;
              CREATE INDEX IF NOT EXISTS idx_stream_logs_node_ts
                  ON stream_logs(node_id, ts DESC, id DESC)
-                 WHERE node_id IS NOT NULL;",
+                 WHERE node_id IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_stream_logs_ws_ts
+                 ON stream_logs(workspace_id, ts DESC, id DESC);
+             CREATE INDEX IF NOT EXISTS idx_stream_logs_ws_err_ts
+                 ON stream_logs(workspace_id, ts DESC, id DESC)
+                 WHERE is_error = 1;
+             CREATE INDEX IF NOT EXISTS idx_probe_heartbeats_ws
+                 ON probe_heartbeats(workspace_id, node_id);
+             CREATE INDEX IF NOT EXISTS idx_config_snapshots_ws_id
+                 ON config_snapshots(workspace_id, id DESC);",
         )
         .context("failed creating Cardo stream_logs indexes")?;
 
@@ -303,13 +451,13 @@ impl KernelStore {
         &self.db_path
     }
 
-    fn lock_conn(&self) -> MutexGuard<'_, Connection> {
+    pub(super) fn lock_conn(&self) -> MutexGuard<'_, Connection> {
         self.conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn lock_read_conn(&self) -> MutexGuard<'_, Connection> {
+    pub(super) fn lock_read_conn(&self) -> MutexGuard<'_, Connection> {
         self.read_conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -327,33 +475,68 @@ impl KernelStore {
         received_at: DateTime<Utc>,
     ) -> Result<()> {
         let conn = self.lock_conn();
+        let ws_id = normalize_workspace_id(hb.workspace_id.as_deref());
         let payload = serde_json::to_string(hb).context("failed serializing probe heartbeat")?;
         conn.execute(
-            "INSERT INTO probe_heartbeats (node_id, payload, updated_at)
-             VALUES (?1, ?2, ?3)
+            "INSERT INTO probe_heartbeats (node_id, payload, updated_at, workspace_id)
+             VALUES (?1, ?2, ?3, ?4)
              ON CONFLICT(node_id) DO UPDATE SET
                  payload = excluded.payload,
-                 updated_at = excluded.updated_at",
-            params![hb.node_id, payload, format_utc_ts(received_at)],
+                 updated_at = excluded.updated_at,
+                 workspace_id = excluded.workspace_id",
+            params![hb.node_id, payload, format_utc_ts(received_at), ws_id],
         )
         .context("failed upserting probe heartbeat")?;
         Ok(())
     }
 
     pub fn load_heartbeats(&self) -> Result<HashMap<String, (ProbeHeartbeat, DateTime<Utc>)>> {
+        self.list_heartbeats(None)
+    }
+
+    pub fn list_heartbeats(
+        &self,
+        workspace_id: Option<&str>,
+    ) -> Result<HashMap<String, (ProbeHeartbeat, DateTime<Utc>)>> {
         let conn = self.lock_read_conn();
-        let mut stmt =
-            conn.prepare_cached("SELECT node_id, payload, updated_at FROM probe_heartbeats")?;
         let mut out = HashMap::new();
-        let rows = stmt.query_map([], |row| {
-            let id: String = row.get(0)?;
-            let payload: String = row.get(1)?;
-            let updated_at: String = row.get(2)?;
-            Ok((id, payload, updated_at))
-        })?;
-        for row in rows.flatten() {
-            if let Ok(hb) = serde_json::from_str::<ProbeHeartbeat>(&row.1) {
-                out.insert(row.0, (hb, parse_utc_ts(&row.2)));
+        let ws_filter = workspace_id.map(str::trim).filter(|s| !s.is_empty());
+        let rows_vec: Vec<(String, String, String, String)> = if let Some(ws) = ws_filter {
+            let mut stmt = conn.prepare_cached(
+                "SELECT node_id, payload, updated_at, workspace_id
+                 FROM probe_heartbeats
+                 WHERE workspace_id = ?1",
+            )?;
+            let mapped = stmt.query_map(params![ws], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            mapped.flatten().collect()
+        } else {
+            let mut stmt = conn.prepare_cached(
+                "SELECT node_id, payload, updated_at, workspace_id
+                 FROM probe_heartbeats",
+            )?;
+            let mapped = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?;
+            mapped.flatten().collect()
+        };
+        for (id, payload, updated_at, ws_col) in rows_vec {
+            if let Ok(mut hb) = serde_json::from_str::<ProbeHeartbeat>(&payload) {
+                if hb.workspace_id.is_none() {
+                    hb.workspace_id = Some(ws_col);
+                }
+                out.insert(id, (hb, parse_utc_ts(&updated_at)));
             }
         }
         Ok(out)
@@ -388,10 +571,19 @@ impl KernelStore {
     pub fn prune_expired(&self, now: DateTime<Utc>) -> Result<(usize, usize)> {
         let conn = self.lock_conn();
         let cutoff = format_utc_ts(now - Duration::days(self.retention_days));
+        let now_str = format_utc_ts(now);
         let deleted_logs =
             conn.execute("DELETE FROM stream_logs WHERE ts < ?1", params![cutoff])?;
         let deleted_metrics =
             conn.execute("DELETE FROM metrics_history WHERE ts < ?1", params![cutoff])?;
+        let _ = conn.execute(
+            "DELETE FROM oauth_login_states WHERE expires_at < ?1",
+            params![now_str],
+        );
+        let _ = conn.execute(
+            "DELETE FROM user_sessions WHERE expires_at < ?1",
+            params![now_str],
+        );
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         Ok((deleted_logs, deleted_metrics))
     }
@@ -437,12 +629,13 @@ impl KernelStore {
         let conn = self.lock_conn();
         let ts = format_utc_ts(entry.ts);
         let clean_msg = redact_text_cow(&entry.message);
+        let ws_id = normalize_workspace_id(entry.workspace_id.as_deref());
 
         let mut stmt = conn.prepare_cached(
             "INSERT INTO stream_logs
              (ts, req_id, source, node_id, service, kind, severity, status,
-              err_class, ttft_ms, total_ms, bytes, message)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+              err_class, ttft_ms, total_ms, bytes, message, workspace_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         )?;
         stmt.execute(params![
             ts,
@@ -458,22 +651,33 @@ impl KernelStore {
             entry.total_ms.map(|v| v as i64),
             entry.bytes.map(|v| v as i64),
             clean_msg.as_ref(),
+            ws_id,
         ])?;
         let id = conn.last_insert_rowid();
         Ok(id)
     }
 
     pub fn insert_stream_event(&self, ev: &StreamEvent, node_id: Option<&str>) -> Result<i64> {
+        self.insert_pulse(ev, node_id, None)
+    }
+
+    pub fn insert_pulse(
+        &self,
+        ev: &StreamEvent,
+        node_id: Option<&str>,
+        workspace_id: Option<&str>,
+    ) -> Result<i64> {
         let conn = self.lock_conn();
         let mut ts_buf = [0u8; 24];
         let ts = format_utc_ts_cow(ev.ts, &mut ts_buf);
         let clean_msg = redact_text_cow(&ev.redacted_summary);
+        let ws_id = normalize_workspace_id(workspace_id);
 
         let mut stmt = conn.prepare_cached(
             "INSERT INTO stream_logs
              (ts, req_id, source, node_id, service, kind, severity, status,
-              err_class, ttft_ms, total_ms, bytes, message)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+              err_class, ttft_ms, total_ms, bytes, message, workspace_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
         )?;
         stmt.execute(params![
             ts.as_ref(),
@@ -489,6 +693,7 @@ impl KernelStore {
             ev.total_ms.map(|v| v as i64),
             ev.bytes.map(|v| v as i64),
             clean_msg.as_ref(),
+            ws_id,
         ])?;
         let id = conn.last_insert_rowid();
         Ok(id)
@@ -508,8 +713,8 @@ impl KernelStore {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO stream_logs
                  (ts, req_id, source, node_id, service, kind, severity, status,
-                  err_class, ttft_ms, total_ms, bytes, message)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                  err_class, ttft_ms, total_ms, bytes, message, workspace_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'default')",
             )?;
             for (ev, node_id) in events {
                 let ts = format_utc_ts_cow(ev.ts, &mut ts_buf);
@@ -537,10 +742,22 @@ impl KernelStore {
     }
 
     /// Same-node batched pulse persistence avoiding per-event `node_id` clones in
-    /// the Yin-plane pulse consumer.
+    /// the Yin-plane pulse consumer, preserving per-event `workspace_id` isolation.
     pub fn insert_pulses_batch_for_node(
         &self,
         events: &[StreamEvent],
+        node_id: Option<&str>,
+    ) -> Result<usize> {
+        let wrapped: Vec<(StreamEvent, Option<String>)> =
+            events.iter().cloned().map(|ev| (ev, None)).collect();
+        self.insert_pulses_batch_for_node_with_workspace(&wrapped, node_id)
+    }
+
+    /// Same-node batched pulse persistence tagging every `StreamEvent` with its
+    /// workspace (`'default'` when `None`).
+    pub fn insert_pulses_batch_for_node_with_workspace(
+        &self,
+        events: &[(StreamEvent, Option<String>)],
         node_id: Option<&str>,
     ) -> Result<usize> {
         if events.is_empty() {
@@ -554,12 +771,13 @@ impl KernelStore {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO stream_logs
                  (ts, req_id, source, node_id, service, kind, severity, status,
-                  err_class, ttft_ms, total_ms, bytes, message)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                  err_class, ttft_ms, total_ms, bytes, message, workspace_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             )?;
-            for ev in events {
+            for (ev, ws_opt) in events {
                 let ts = format_utc_ts_cow(ev.ts, &mut ts_buf);
                 let clean_msg = redact_text_cow(&ev.redacted_summary);
+                let ws_id = normalize_workspace_id(ws_opt.as_deref());
                 stmt.execute(params![
                     ts.as_ref(),
                     &ev.req_id,
@@ -574,6 +792,7 @@ impl KernelStore {
                     ev.total_ms.map(|v| v as i64),
                     ev.bytes.map(|v| v as i64),
                     clean_msg.as_ref(),
+                    ws_id,
                 ])?;
                 count += 1;
             }
@@ -583,15 +802,24 @@ impl KernelStore {
     }
 
     pub fn insert_probe_logs(&self, batch: &ProbeLogBatch) -> Result<usize> {
+        self.insert_probe_logs_for_workspace(batch, None)
+    }
+
+    pub fn insert_probe_logs_for_workspace(
+        &self,
+        batch: &ProbeLogBatch,
+        workspace_id: Option<&str>,
+    ) -> Result<usize> {
         let mut conn = self.lock_conn();
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ws_id = normalize_workspace_id(workspace_id);
         let mut count = 0usize;
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT INTO stream_logs
                  (ts, req_id, source, node_id, service, kind, severity, status,
-                  err_class, ttft_ms, total_ms, bytes, message)
-                 VALUES (?1, NULL, ?2, ?3, ?4, 'probe_log', ?5, NULL, 'none', NULL, NULL, NULL, ?6)",
+                  err_class, ttft_ms, total_ms, bytes, message, workspace_id)
+                 VALUES (?1, NULL, ?2, ?3, ?4, 'probe_log', ?5, NULL, 'none', NULL, NULL, NULL, ?6, ?7)",
             )?;
             let source = format!("probe:{}", batch.node_id);
             for rec in &batch.records {
@@ -603,6 +831,7 @@ impl KernelStore {
                     &rec.service,
                     rec.severity.as_str(),
                     clean.as_ref(),
+                    ws_id,
                 ])?;
                 count += 1;
             }
@@ -616,6 +845,15 @@ impl KernelStore {
         let mut clauses: Vec<String> = Vec::new();
         let mut binds: Vec<Value> = Vec::new();
 
+        let ws_filter = query
+            .workspace_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(ws) = ws_filter {
+            binds.push(Value::Text(ws.to_string()));
+            clauses.push(format!("workspace_id = ?{}", binds.len()));
+        }
         if let Some(ref source) = query.source
             && !source.trim().is_empty()
         {
@@ -670,8 +908,10 @@ impl KernelStore {
             format!("WHERE {}", clauses.join(" AND "))
         };
 
-        let from_sql = if query.only_errors {
+        let from_sql = if query.only_errors && ws_filter.is_none() {
             "FROM stream_logs INDEXED BY idx_stream_logs_err_ts"
+        } else if query.only_errors && ws_filter.is_some() {
+            "FROM stream_logs INDEXED BY idx_stream_logs_ws_err_ts"
         } else {
             "FROM stream_logs"
         };
@@ -688,7 +928,7 @@ impl KernelStore {
         query_binds.push(Value::Integer(effective_limit as i64));
         let select_sql = format!(
             "SELECT id, ts, req_id, source, node_id, service, kind, severity, status,
-                    err_class, ttft_ms, total_ms, bytes, message
+                    err_class, ttft_ms, total_ms, bytes, message, workspace_id
              {from_sql}
              {where_sql}
              ORDER BY ts DESC, id DESC
@@ -708,6 +948,7 @@ impl KernelStore {
                 let ttft: Option<i64> = r.get(10)?;
                 let total: Option<i64> = r.get(11)?;
                 let bytes: Option<i64> = r.get(12)?;
+                let ws_col: String = r.get(14)?;
                 Ok(LogEntry {
                     id: Some(id),
                     ts: parse_utc_ts(&ts_raw),
@@ -723,28 +964,44 @@ impl KernelStore {
                     total_ms: total.and_then(|v| u64::try_from(v).ok()),
                     bytes: bytes.and_then(|v| u64::try_from(v).ok()),
                     message: r.get(13)?,
+                    workspace_id: Some(ws_col),
                 })
             })?
             .filter_map(std::result::Result::ok)
             .collect::<Vec<_>>();
 
-        // Loose index skip-scan via `idx_stream_logs_source` (O(K log N) B-tree seeks instead of full scan).
-        let mut src_stmt = conn.prepare_cached(
-            "WITH RECURSIVE distinct_sources(s) AS (
-                 SELECT MIN(source) FROM stream_logs
-                 UNION ALL
-                 SELECT (SELECT MIN(source) FROM stream_logs WHERE source > s)
-                 FROM distinct_sources
-                 WHERE s IS NOT NULL
-             )
-             SELECT s FROM distinct_sources WHERE s IS NOT NULL ORDER BY s ASC",
-        )?;
-        let available_sources: Vec<String> = src_stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .filter_map(std::result::Result::ok)
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect();
+        // Strictly isolate `available_sources` to the queried workspace when `workspace_id` is set.
+        let available_sources: Vec<String> = if let Some(ws) = ws_filter {
+            let mut src_stmt = conn.prepare_cached(
+                "SELECT DISTINCT source FROM stream_logs
+                 WHERE workspace_id = ?1
+                 ORDER BY source ASC",
+            )?;
+            src_stmt
+                .query_map(params![ws], |r| r.get::<_, String>(0))?
+                .filter_map(std::result::Result::ok)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        } else {
+            // Loose index skip-scan via `idx_stream_logs_source` (O(K log N) B-tree seeks instead of full scan).
+            let mut src_stmt = conn.prepare_cached(
+                "WITH RECURSIVE distinct_sources(s) AS (
+                     SELECT MIN(source) FROM stream_logs
+                     UNION ALL
+                     SELECT (SELECT MIN(source) FROM stream_logs WHERE source > s)
+                     FROM distinct_sources
+                     WHERE s IS NOT NULL
+                 )
+                 SELECT s FROM distinct_sources WHERE s IS NOT NULL ORDER BY s ASC",
+            )?;
+            src_stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .filter_map(std::result::Result::ok)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect()
+        };
 
         let truncated = total_matched > entries.len();
         Ok(LogsResponse {
@@ -757,43 +1014,66 @@ impl KernelStore {
     }
 
     pub fn recent_pulses(&self, limit: usize) -> Result<Vec<StreamEvent>> {
+        self.recent_pulses_for_workspace(limit, None)
+    }
+
+    pub fn recent_pulses_for_workspace(
+        &self,
+        limit: usize,
+        workspace_id: Option<&str>,
+    ) -> Result<Vec<StreamEvent>> {
         let conn = self.lock_read_conn();
-        let mut stmt = conn.prepare_cached(
-            "SELECT ts, req_id, source, service, kind, severity, status,
-                    err_class, ttft_ms, total_ms, bytes, message
-             FROM stream_logs
-             WHERE kind IN ('gateway_pulse', 'audit_event')
-             ORDER BY ts DESC, id DESC
-             LIMIT ?1",
-        )?;
-        let rows = stmt
-            .query_map(params![limit.max(1) as i64], |r| {
-                let ts_raw: String = r.get(0)?;
-                let req_id: Option<String> = r.get(1)?;
-                let kind_raw: String = r.get(4)?;
-                let sev_raw: String = r.get(5)?;
-                let status: Option<i64> = r.get(6)?;
-                let err_raw: String = r.get(7)?;
-                let ttft: Option<i64> = r.get(8)?;
-                let total: Option<i64> = r.get(9)?;
-                let bytes: Option<i64> = r.get(10)?;
-                Ok(StreamEvent {
-                    ts: parse_utc_ts(&ts_raw),
-                    req_id: req_id.unwrap_or_default(),
-                    source: r.get(2)?,
-                    endpoint_id: r.get(3)?,
-                    kind: kind_raw.parse().unwrap_or(StreamKind::GatewayPulse),
-                    severity: sev_raw.parse().unwrap_or(Severity::Unknown),
-                    status: status.and_then(|v| u16::try_from(v).ok()),
-                    err_class: err_raw.parse().unwrap_or(ErrorClass::None),
-                    ttft_ms: ttft.and_then(|v| u64::try_from(v).ok()),
-                    total_ms: total.and_then(|v| u64::try_from(v).ok()),
-                    bytes: bytes.and_then(|v| u64::try_from(v).ok()),
-                    redacted_summary: r.get(11)?,
-                })
-            })?
-            .filter_map(std::result::Result::ok)
-            .collect();
+        let ws_filter = workspace_id.map(str::trim).filter(|s| !s.is_empty());
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<StreamEvent> {
+            let ts_raw: String = r.get(0)?;
+            let req_id: Option<String> = r.get(1)?;
+            let kind_raw: String = r.get(4)?;
+            let sev_raw: String = r.get(5)?;
+            let status: Option<i64> = r.get(6)?;
+            let err_raw: String = r.get(7)?;
+            let ttft: Option<i64> = r.get(8)?;
+            let total: Option<i64> = r.get(9)?;
+            let bytes: Option<i64> = r.get(10)?;
+            Ok(StreamEvent {
+                ts: parse_utc_ts(&ts_raw),
+                req_id: req_id.unwrap_or_default(),
+                source: r.get(2)?,
+                endpoint_id: r.get(3)?,
+                kind: kind_raw.parse().unwrap_or(StreamKind::GatewayPulse),
+                severity: sev_raw.parse().unwrap_or(Severity::Unknown),
+                status: status.and_then(|v| u16::try_from(v).ok()),
+                err_class: err_raw.parse().unwrap_or(ErrorClass::None),
+                ttft_ms: ttft.and_then(|v| u64::try_from(v).ok()),
+                total_ms: total.and_then(|v| u64::try_from(v).ok()),
+                bytes: bytes.and_then(|v| u64::try_from(v).ok()),
+                redacted_summary: r.get(11)?,
+            })
+        };
+        let rows = if let Some(ws) = ws_filter {
+            let mut stmt = conn.prepare_cached(
+                "SELECT ts, req_id, source, service, kind, severity, status,
+                        err_class, ttft_ms, total_ms, bytes, message
+                 FROM stream_logs
+                 WHERE workspace_id = ?1 AND kind IN ('gateway_pulse', 'audit_event')
+                 ORDER BY ts DESC, id DESC
+                 LIMIT ?2",
+            )?;
+            stmt.query_map(params![ws, limit.max(1) as i64], map_row)?
+                .filter_map(std::result::Result::ok)
+                .collect()
+        } else {
+            let mut stmt = conn.prepare_cached(
+                "SELECT ts, req_id, source, service, kind, severity, status,
+                        err_class, ttft_ms, total_ms, bytes, message
+                 FROM stream_logs
+                 WHERE kind IN ('gateway_pulse', 'audit_event')
+                 ORDER BY ts DESC, id DESC
+                 LIMIT ?1",
+            )?;
+            stmt.query_map(params![limit.max(1) as i64], map_row)?
+                .filter_map(std::result::Result::ok)
+                .collect()
+        };
         Ok(rows)
     }
 
@@ -1184,5 +1464,180 @@ mod tests {
             plan_joined.contains("idx_stream_logs_err_ts") && !plan_joined.contains("TEMP B-TREE"),
             "expected ordered idx_stream_logs_err_ts without temp B-tree, got: {plan_joined}"
         );
+    }
+
+    #[test]
+    fn v020_sqlite_database_upgrades_additively_with_workspace_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("legacy-v020");
+        ensure_dir_0700(&data_dir).unwrap();
+        let db_path = data_dir.join("cardo.db");
+
+        // Create a pre-v0.3.0 schema lacking `workspace_id` and all 8 multi-tenant tables.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE probe_heartbeats (
+                     node_id TEXT PRIMARY KEY,
+                     payload TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
+                 );
+                 CREATE TABLE metrics_history (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     ts TEXT NOT NULL,
+                     node_id TEXT NOT NULL,
+                     cpu_user_pct REAL,
+                     cpu_steal_pct REAL,
+                     mem_used_mib INTEGER,
+                     mem_total_mib INTEGER,
+                     root_disk_pct INTEGER,
+                     active_streams INTEGER NOT NULL DEFAULT 0,
+                     dropped_events INTEGER NOT NULL DEFAULT 0,
+                     rss_kib INTEGER
+                 );
+                 CREATE TABLE stream_logs (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     ts TEXT NOT NULL,
+                     req_id TEXT,
+                     source TEXT NOT NULL,
+                     node_id TEXT,
+                     service TEXT,
+                     kind TEXT NOT NULL,
+                     severity TEXT NOT NULL,
+                     status INTEGER,
+                     err_class TEXT NOT NULL,
+                     ttft_ms INTEGER,
+                     total_ms INTEGER,
+                     bytes INTEGER,
+                     message TEXT NOT NULL
+                 );
+                 CREATE TABLE config_snapshots (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     created_at TEXT NOT NULL,
+                     sha256 TEXT NOT NULL,
+                     action TEXT NOT NULL,
+                     plan_id TEXT,
+                     summary TEXT NOT NULL,
+                     yaml_content TEXT NOT NULL
+                 );",
+            )
+            .unwrap();
+            let now_str = format_utc_ts(Utc::now());
+            conn.execute(
+                "INSERT INTO stream_logs
+                 (ts, req_id, source, node_id, service, kind, severity, status, err_class, message)
+                 VALUES (?1, 'req-legacy-1', 'ai_pipe:legacy', 'hub-1', 'ep-1', 'gateway_pulse', 'ok', 200, 'none', 'legacy v0.2.0 log')",
+                params![now_str],
+            )
+            .unwrap();
+            let hb = ProbeHeartbeat {
+                node_id: "legacy-node".to_string(),
+                hostname: "legacy-node".to_string(),
+                role: "relay".to_string(),
+                tailscale_ip: Some("100.64.0.55".to_string()),
+                cpu_cores: 2,
+                cpu_user_pct: 3.0,
+                cpu_system_pct: 1.0,
+                cpu_steal_pct: 0.0,
+                mem_used_mib: 100,
+                mem_total_mib: 512,
+                mem_avail_mib: 412,
+                load_1m: 0.1,
+                uptime_secs: 600,
+                rss_kib: Some(4096),
+                disks: Vec::new(),
+                services: Vec::new(),
+                timestamp: Utc::now(),
+                workspace_id: None,
+            };
+            conn.execute(
+                "INSERT INTO probe_heartbeats (node_id, payload, updated_at) VALUES (?1, ?2, ?3)",
+                params![hb.node_id, serde_json::to_string(&hb).unwrap(), now_str],
+            )
+            .unwrap();
+        }
+
+        // Open with v0.3.0 KernelStore: must migrate cleanly without losing rows.
+        let store = KernelStore::open(&data_dir, None, 7).unwrap();
+        let default_logs = store
+            .query_logs(
+                &LogQuery {
+                    workspace_id: Some("default".to_string()),
+                    ..LogQuery::default()
+                },
+                50,
+            )
+            .unwrap();
+        assert_eq!(default_logs.total_matched, 1);
+        assert_eq!(default_logs.entries[0].message, "legacy v0.2.0 log");
+        assert_eq!(
+            default_logs.entries[0].workspace_id.as_deref(),
+            Some("default")
+        );
+
+        // Tenant workspace query MUST NOT see legacy default rows.
+        let tenant_logs = store
+            .query_logs(
+                &LogQuery {
+                    workspace_id: Some("ws_isolated".to_string()),
+                    ..LogQuery::default()
+                },
+                50,
+            )
+            .unwrap();
+        assert_eq!(tenant_logs.total_matched, 0);
+        assert!(tenant_logs.available_sources.is_empty());
+
+        // Legacy heartbeat defaults to 'default' workspace and is invisible to other workspaces.
+        assert_eq!(store.list_heartbeats(Some("default")).unwrap().len(), 1);
+        assert!(
+            store
+                .list_heartbeats(Some("ws_isolated"))
+                .unwrap()
+                .is_empty()
+        );
+
+        // Tenant pulse insert stays isolated to its workspace.
+        store
+            .insert_pulse(
+                &StreamEvent {
+                    ts: Utc::now(),
+                    req_id: "req-ws-1".to_string(),
+                    source: "ai_pipe:ws".to_string(),
+                    endpoint_id: Some("ws-ep".to_string()),
+                    kind: StreamKind::GatewayPulse,
+                    severity: Severity::Ok,
+                    status: Some(200),
+                    err_class: ErrorClass::None,
+                    ttft_ms: Some(1),
+                    total_ms: Some(2),
+                    bytes: Some(32),
+                    redacted_summary: "tenant scoped event".to_string(),
+                },
+                Some("hub-1"),
+                Some("ws_isolated"),
+            )
+            .unwrap();
+        let tenant_logs_after = store
+            .query_logs(
+                &LogQuery {
+                    workspace_id: Some("ws_isolated".to_string()),
+                    ..LogQuery::default()
+                },
+                50,
+            )
+            .unwrap();
+        assert_eq!(tenant_logs_after.total_matched, 1);
+        assert_eq!(tenant_logs_after.available_sources, vec!["ai_pipe:ws"]);
+        let default_logs_after = store
+            .query_logs(
+                &LogQuery {
+                    workspace_id: Some("default".to_string()),
+                    ..LogQuery::default()
+                },
+                50,
+            )
+            .unwrap();
+        assert_eq!(default_logs_after.total_matched, 1);
     }
 }

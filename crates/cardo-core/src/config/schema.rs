@@ -334,6 +334,227 @@ impl Default for ServerConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrationMode {
+    #[default]
+    Open,
+    InviteOnly,
+    Disabled,
+}
+
+impl RegistrationMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::InviteOnly => "invite_only",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+impl fmt::Display for RegistrationMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for RegistrationMode {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "open" => Ok(Self::Open),
+            "invite_only" => Ok(Self::InviteOnly),
+            "disabled" => Ok(Self::Disabled),
+            other => bail!("unknown registration_mode '{other}'"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalOAuthKind {
+    Google,
+    Github,
+    Oidc,
+}
+
+impl ExternalOAuthKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Google => "google",
+            Self::Github => "github",
+            Self::Oidc => "oidc",
+        }
+    }
+
+    pub const fn default_display_name(self) -> &'static str {
+        match self {
+            Self::Google => "Google",
+            Self::Github => "GitHub",
+            Self::Oidc => "OIDC",
+        }
+    }
+}
+
+impl fmt::Display for ExternalOAuthKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ExternalOAuthKind {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "google" => Ok(Self::Google),
+            "github" => Ok(Self::Github),
+            "oidc" => Ok(Self::Oidc),
+            other => bail!("unknown external oauth provider kind '{other}'"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub struct ExternalOAuthProviderConfig {
+    pub id: String,
+    pub kind: ExternalOAuthKind,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    pub client_id: String,
+    pub client_secret_ref: SecretRef,
+    #[serde(default)]
+    pub authorize_url: Option<String>,
+    #[serde(default)]
+    pub token_url: Option<String>,
+    #[serde(default)]
+    pub userinfo_url: Option<String>,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+}
+
+impl ExternalOAuthProviderConfig {
+    pub const GOOGLE_AUTHORIZE_URL: &'static str = "https://accounts.google.com/o/oauth2/v2/auth";
+    pub const GOOGLE_TOKEN_URL: &'static str = "https://oauth2.googleapis.com/token";
+    pub const GOOGLE_USERINFO_URL: &'static str =
+        "https://openidconnect.googleapis.com/v1/userinfo";
+
+    pub const GITHUB_AUTHORIZE_URL: &'static str = "https://github.com/login/oauth/authorize";
+    pub const GITHUB_TOKEN_URL: &'static str = "https://github.com/login/oauth/access_token";
+    pub const GITHUB_USERINFO_URL: &'static str = "https://api.github.com/user";
+
+    pub fn resolved_display_name(&self) -> String {
+        self.display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .unwrap_or_else(|| self.kind.default_display_name().to_string())
+    }
+
+    pub fn resolved_authorize_url(&self) -> Option<&str> {
+        if let Some(url) = self
+            .authorize_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(url);
+        }
+        match self.kind {
+            ExternalOAuthKind::Google => Some(Self::GOOGLE_AUTHORIZE_URL),
+            ExternalOAuthKind::Github => Some(Self::GITHUB_AUTHORIZE_URL),
+            ExternalOAuthKind::Oidc => None,
+        }
+    }
+
+    pub fn resolved_token_url(&self) -> Option<&str> {
+        if let Some(url) = self
+            .token_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(url);
+        }
+        match self.kind {
+            ExternalOAuthKind::Google => Some(Self::GOOGLE_TOKEN_URL),
+            ExternalOAuthKind::Github => Some(Self::GITHUB_TOKEN_URL),
+            ExternalOAuthKind::Oidc => None,
+        }
+    }
+
+    pub fn resolved_userinfo_url(&self) -> Option<&str> {
+        if let Some(url) = self
+            .userinfo_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(url);
+        }
+        match self.kind {
+            ExternalOAuthKind::Google => Some(Self::GOOGLE_USERINFO_URL),
+            ExternalOAuthKind::Github => Some(Self::GITHUB_USERINFO_URL),
+            ExternalOAuthKind::Oidc => None,
+        }
+    }
+
+    pub fn resolved_scopes(&self) -> Vec<String> {
+        let custom: Vec<String> = self
+            .scopes
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        if !custom.is_empty() {
+            return custom;
+        }
+        match self.kind {
+            ExternalOAuthKind::Google | ExternalOAuthKind::Oidc => vec![
+                "openid".to_string(),
+                "email".to_string(),
+                "profile".to_string(),
+            ],
+            ExternalOAuthKind::Github => {
+                vec!["read:user".to_string(), "user:email".to_string()]
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct AccountsConfig {
+    pub enabled: bool,
+    pub require_auth: bool,
+    pub registration_mode: RegistrationMode,
+    pub session_ttl_hours: u64,
+    pub cookie_secure: Option<bool>,
+    pub public_base_url: Option<String>,
+    pub oauth_providers: Vec<ExternalOAuthProviderConfig>,
+}
+
+impl Default for AccountsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            require_auth: false,
+            registration_mode: RegistrationMode::Open,
+            session_ttl_hours: 168,
+            cookie_secure: None,
+            public_base_url: None,
+            oauth_providers: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "snake_case")]
 pub struct IdentityConfig {
@@ -344,6 +565,8 @@ pub struct IdentityConfig {
     pub amp_jwt: Option<AmpJwtConfig>,
     pub oauth21: Option<OAuth21Config>,
     pub static_bearers: Vec<StaticBearerClient>,
+    #[serde(default)]
+    pub accounts: AccountsConfig,
 }
 
 impl Default for IdentityConfig {
@@ -356,6 +579,7 @@ impl Default for IdentityConfig {
             amp_jwt: None,
             oauth21: None,
             static_bearers: Vec::new(),
+            accounts: AccountsConfig::default(),
         }
     }
 }

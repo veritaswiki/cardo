@@ -2,7 +2,9 @@ use super::*;
 use crate::vault_ref::DefaultVaultRef;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
-use cardo_core::config::{AmpJwtConfig, SecretRef, StaticBearerClient, VaultConfig};
+use cardo_core::config::{
+    AccountsConfig, AmpJwtConfig, SecretRef, StaticBearerClient, VaultConfig,
+};
 use cardo_core::crypto::{
     base64url_decode, pkce_s256_challenge, sha256_hex, verify_mode_0600, write_file_0600,
 };
@@ -177,6 +179,7 @@ async fn oauth21_full_pkce_dcr_refresh_rotation_and_rfc8707_isolation() {
             scopes: vec!["mcp:tools".to_string()],
             allowed_routes: vec!["/mcp/nmem/ro".to_string()],
         }],
+        accounts: AccountsConfig::default(),
     };
 
     let profiles = vec![
@@ -963,6 +966,7 @@ async fn malformed_oauth_authorize_post_returns_http_400_not_err() {
             state_file: PathBuf::from("./data/oauth-state.json"),
         }),
         static_bearers: Vec::new(),
+        accounts: AccountsConfig::default(),
     };
 
     let id = DefaultIdentity::new(

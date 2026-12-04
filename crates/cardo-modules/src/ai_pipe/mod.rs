@@ -251,6 +251,7 @@ impl AiPipeSlot for DefaultAiPipe {
             recent_plans,
             control_mcp_path: self.snippet_ctx.control_mcp_path.clone(),
             can_rollback,
+            workspace_id: None,
         }
     }
 }

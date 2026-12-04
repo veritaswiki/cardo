@@ -2,7 +2,7 @@
 //! Streamable HTTP Control MCP (`/cardo/mcp`) with 100% `vault_ref` error redaction.
 
 use crate::http_util::{
-    PulseParams, api_err, emit_gateway_pulse, jsonrpc_err, read_body_bounded, require_admin_auth,
+    PulseParams, api_err, emit_gateway_pulse, jsonrpc_err, read_body_bounded, require_caller_auth,
     scrub_text,
 };
 use crate::state::{KernelState, RollbackError, RuntimeState};
@@ -36,16 +36,27 @@ pub(super) async fn api_control_plan_handler(
 ) -> Response {
     let rt = state.runtime.load();
     let (parts, body) = req.into_parts();
-    if let Err(resp) = require_admin_auth(
+    let caller = match require_caller_auth(
         &state,
         &rt,
         &Method::POST,
         "/api/control/plan",
         &parts.headers,
+        Some("control:plan"),
     )
     .await
     {
-        return resp;
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if !caller.can_mutate_control_plane() {
+        return api_err(
+            &rt,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            ErrorClass::AuthDenied,
+            "viewer role cannot create configuration plans",
+        );
     }
 
     let raw_body = match read_body_bounded(&rt, &parts.headers, body).await {
@@ -88,16 +99,27 @@ pub(super) async fn api_control_apply_handler(
 ) -> Response {
     let rt = state.runtime.load();
     let (parts, body) = req.into_parts();
-    if let Err(resp) = require_admin_auth(
+    let caller = match require_caller_auth(
         &state,
         &rt,
         &Method::POST,
         "/api/control/apply",
         &parts.headers,
+        Some("control:apply"),
     )
     .await
     {
-        return resp;
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if !caller.can_mutate_control_plane() {
+        return api_err(
+            &rt,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            ErrorClass::AuthDenied,
+            "insufficient privileges to apply configuration plans",
+        );
     }
 
     let raw_body = match read_body_bounded(&rt, &parts.headers, body).await {
@@ -206,16 +228,27 @@ pub(super) async fn api_control_rollback_handler(
     headers: HeaderMap,
 ) -> Response {
     let rt = state.runtime.load();
-    if let Err(resp) = require_admin_auth(
+    let caller = match require_caller_auth(
         &state,
         &rt,
         &Method::POST,
         "/api/control/rollback",
         &headers,
+        Some("control:apply"),
     )
     .await
     {
-        return resp;
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+    if !caller.can_mutate_control_plane() {
+        return api_err(
+            &rt,
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            ErrorClass::AuthDenied,
+            "insufficient privileges to rollback configuration",
+        );
     }
 
     match state.rollback_config("/api/control/rollback").await {
@@ -276,11 +309,12 @@ pub(super) async fn handle_control_mcp(
         return resp;
     }
 
-    let principal = match require_admin_auth(&state, &rt, req.method(), &path, req.headers()).await
-    {
-        Ok(p) => p,
-        Err(resp) => return resp,
-    };
+    let caller =
+        match require_caller_auth(&state, &rt, req.method(), &path, req.headers(), None).await {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
+    let principal = caller.principal.clone();
 
     let _stream_guard = state.acquire_stream_guard();
     let (parts, body) = req.into_parts();
@@ -337,6 +371,25 @@ pub(super) async fn handle_control_mcp(
     } else {
         (None, params)
     };
+
+    // Enforce RBAC for mutating Control MCP tools when called by a Viewer / non-manager user session.
+    if method_name == "tools/call"
+        && matches!(
+            tool_name.as_deref(),
+            Some("cardo_plan_config" | "cardo_apply_plan" | "cardo_rollback")
+        )
+        && !caller.can_mutate_control_plane()
+    {
+        return jsonrpc_err(
+            &rt,
+            StatusCode::FORBIDDEN,
+            jsonrpc_id,
+            -32003,
+            ErrorClass::AuthDenied,
+            "insufficient role to execute mutating Control MCP tools",
+            None,
+        );
+    }
 
     // Route `cardo_rollback` through the single canonical `KernelState::rollback_config` path.
     if method_name == "tools/call" && tool_name.as_deref() == Some("cardo_rollback") {
@@ -638,5 +691,6 @@ fn parse_control_mcp_log_query(args: &serde_json::Value) -> LogQuery {
             .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
             .map(|dt| dt.with_timezone(&Utc)),
         limit,
+        workspace_id: None,
     }
 }

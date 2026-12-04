@@ -306,6 +306,7 @@ impl DefaultControlMcp {
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
                 .map(|dt| dt.with_timezone(&Utc)),
             limit,
+            workspace_id: None,
         };
 
         let mut filtered: Vec<Value> = ctx

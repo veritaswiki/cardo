@@ -1,6 +1,7 @@
-//! Health & 4-page Desktop UI read endpoints (`/healthz`, `/api/{hub,network,ai-connect,logs,diagnostics,modules,update/status}`).
+//! Health & 4-page Desktop UI read endpoints (`/healthz`, `/api/{hub,network,ai-connect,logs,diagnostics,diagnostics/export,modules,outbound,update/status}`)
+//! with strict per-workspace tenant isolation.
 
-use crate::http_util::{api_err, require_admin_auth, scrub_text};
+use crate::http_util::{api_err, require_caller_auth, scrub_text};
 use crate::state::KernelState;
 use crate::updater::{build_update_status_view, evaluate_current_idle_gate};
 use axum::Json;
@@ -10,7 +11,8 @@ use axum::response::{IntoResponse, Response};
 use cardo_core::CARDO_VERSION;
 use cardo_core::model::{
     AiConnectSnapshot, ApiEnvelope, DiagnosticBundle, ErrorClass, HealthzResponse, HubSnapshot,
-    LogQuery, LogsResponse, ModuleStatusView, NetworkSnapshot, StreamKind, UpdateStatusView,
+    LogQuery, LogsResponse, ModuleStatusView, NetworkSnapshot, Severity, StreamKind,
+    UpdateStatusView,
 };
 use cardo_core::telemetry::read_self_rss_kib;
 use cardo_core::update::current_platform;
@@ -54,8 +56,42 @@ pub(super) async fn api_hub_handler(
     headers: HeaderMap,
 ) -> Response {
     let rt = state.runtime.load();
-    if let Err(resp) = require_admin_auth(&state, &rt, &Method::GET, "/api/hub", &headers).await {
-        return resp;
+    let caller =
+        match require_caller_auth(&state, &rt, &Method::GET, "/api/hub", &headers, None).await {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
+
+    if !caller.is_default_workspace() {
+        let update_view = state
+            .update_status
+            .read()
+            .ok()
+            .map(|u| u.clone())
+            .unwrap_or_default();
+        let table = state.tenant_routes.load();
+        let hub = if let Some(tenant) = table.workspaces_by_id.get(&caller.workspace_id) {
+            tenant.build_hub_snapshot(
+                state.active_stream_count(),
+                state.dropped_event_count(),
+                rt.modules.status_views(),
+                update_view,
+            )
+        } else {
+            HubSnapshot {
+                version: CARDO_VERSION.to_string(),
+                generated_at: Utc::now(),
+                overall: Severity::Ok,
+                active_streams: state.active_stream_count(),
+                dropped_events: state.dropped_event_count(),
+                alerts: Vec::new(),
+                groups: Vec::new(),
+                modules: rt.modules.status_views(),
+                update: update_view,
+                workspace_id: Some(caller.workspace_id),
+            }
+        };
+        return Json(ApiEnvelope::ok(hub)).into_response();
     }
 
     let cached = state.hub_snapshot.read().ok().and_then(|g| g.clone());
@@ -74,9 +110,42 @@ pub(super) async fn api_network_handler(
     headers: HeaderMap,
 ) -> Response {
     let rt = state.runtime.load();
-    if let Err(resp) = require_admin_auth(&state, &rt, &Method::GET, "/api/network", &headers).await
+    let caller = match require_caller_auth(
+        &state,
+        &rt,
+        &Method::GET,
+        "/api/network",
+        &headers,
+        None,
+    )
+    .await
     {
-        return resp;
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
+
+    if !caller.is_default_workspace() {
+        let ws_id = caller.workspace_id.clone();
+        let ws_for_db = ws_id.clone();
+        let hbs = state
+            .with_store(move |s| s.list_heartbeats(Some(&ws_for_db)))
+            .await
+            .unwrap_or_default();
+        let table = state.tenant_routes.load();
+        let net = if let Some(tenant) = table.workspaces_by_id.get(&ws_id) {
+            tenant.build_network_snapshot(&hbs, rt.config.mesh.probe_stale_after_secs)
+        } else {
+            NetworkSnapshot {
+                generated_at: Utc::now(),
+                tailscale_online: false,
+                tailscale_self_ip: None,
+                nodes: Vec::new(),
+                ingress_routes: Vec::new(),
+                tailscale_exposures: Vec::new(),
+                workspace_id: Some(ws_id),
+            }
+        };
+        return Json(ApiEnvelope::ok(net)).into_response();
     }
 
     let cached = state.network_snapshot.read().ok().and_then(|g| g.clone());
@@ -92,10 +161,31 @@ pub(super) async fn api_ai_connect_handler(
     headers: HeaderMap,
 ) -> Response {
     let rt = state.runtime.load();
-    if let Err(resp) =
-        require_admin_auth(&state, &rt, &Method::GET, "/api/ai-connect", &headers).await
-    {
-        return resp;
+    let caller =
+        match require_caller_auth(&state, &rt, &Method::GET, "/api/ai-connect", &headers, None)
+            .await
+        {
+            Ok(c) => c,
+            Err(resp) => return resp,
+        };
+
+    if !caller.is_default_workspace() {
+        let table = state.tenant_routes.load();
+        let snap = if let Some(tenant) = table.workspaces_by_id.get(&caller.workspace_id) {
+            tenant.build_ai_connect_snapshot()
+        } else {
+            AiConnectSnapshot {
+                generated_at: Utc::now(),
+                mcp_profiles: Vec::new(),
+                model_contracts: Vec::new(),
+                client_snippets: Vec::new(),
+                recent_plans: Vec::new(),
+                control_mcp_path: rt.config.control_mcp.path.clone(),
+                can_rollback: false,
+                workspace_id: Some(caller.workspace_id),
+            }
+        };
+        return Json(ApiEnvelope::ok(snap)).into_response();
     }
 
     let recent_plans = rt.modules.control_mcp().recent_plans();
@@ -120,9 +210,19 @@ pub(super) async fn api_logs_handler(
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
     let rt = state.runtime.load();
-    if let Err(resp) = require_admin_auth(&state, &rt, &Method::GET, "/api/logs", &headers).await {
-        return resp;
-    }
+    let caller = match require_caller_auth(
+        &state,
+        &rt,
+        &Method::GET,
+        "/api/logs",
+        &headers,
+        Some("logs:read"),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
 
     let only_errors = params
         .get("only_errors")
@@ -145,6 +245,7 @@ pub(super) async fn api_logs_handler(
         keyword: non_empty_param(&params, "keyword"),
         since,
         limit,
+        workspace_id: Some(caller.workspace_id),
     };
 
     match state.query_merged_logs(&query).await {
@@ -164,13 +265,24 @@ pub(super) async fn api_diagnostics_handler(
     headers: HeaderMap,
 ) -> Response {
     let rt = state.runtime.load();
-    if let Err(resp) =
-        require_admin_auth(&state, &rt, &Method::GET, "/api/diagnostics", &headers).await
+    let caller = match require_caller_auth(
+        &state,
+        &rt,
+        &Method::GET,
+        "/api/diagnostics",
+        &headers,
+        Some("logs:read"),
+    )
+    .await
     {
-        return resp;
-    }
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
 
-    match state.export_redacted_diagnostics().await {
+    match state
+        .export_redacted_diagnostics_for_workspace(Some(&caller.workspace_id))
+        .await
+    {
         Ok(bundle) => Json(ApiEnvelope::<DiagnosticBundle>::ok(bundle)).into_response(),
         Err(err) => api_err(
             &rt,
@@ -187,7 +299,8 @@ pub(super) async fn api_modules_handler(
     headers: HeaderMap,
 ) -> Response {
     let rt = state.runtime.load();
-    if let Err(resp) = require_admin_auth(&state, &rt, &Method::GET, "/api/modules", &headers).await
+    if let Err(resp) =
+        require_caller_auth(&state, &rt, &Method::GET, "/api/modules", &headers, None).await
     {
         return resp;
     }
@@ -201,7 +314,7 @@ pub(super) async fn api_outbound_handler(
 ) -> Response {
     let rt = state.runtime.load();
     if let Err(resp) =
-        require_admin_auth(&state, &rt, &Method::GET, "/api/outbound", &headers).await
+        require_caller_auth(&state, &rt, &Method::GET, "/api/outbound", &headers, None).await
     {
         return resp;
     }
@@ -240,8 +353,15 @@ pub(super) async fn api_update_status_handler(
     headers: HeaderMap,
 ) -> Response {
     let rt = state.runtime.load();
-    if let Err(resp) =
-        require_admin_auth(&state, &rt, &Method::GET, "/api/update/status", &headers).await
+    if let Err(resp) = require_caller_auth(
+        &state,
+        &rt,
+        &Method::GET,
+        "/api/update/status",
+        &headers,
+        None,
+    )
+    .await
     {
         return resp;
     }

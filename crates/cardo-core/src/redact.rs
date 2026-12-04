@@ -97,7 +97,7 @@ static REDACTOR: LazyLock<CompiledRedactor> = LazyLock::new(|| {
         ),
         // 7. Well-known API key / token prefixes
         (
-            r"\b(?:ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_\-]{20,}|cf_[A-Za-z0-9_\-]{12,}|(?:sk|ops|tskey|cardo)[_-][A-Za-z0-9_\-]{12,})\b"
+            r"\b(?:cardo_pat_[A-Za-z0-9_-]{16,}|cardo_sid_[A-Za-z0-9_-]{16,}|(?:ghp_[A-Za-z0-9]{20,}|gho_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_\-]{20,}|cf_[A-Za-z0-9_\-]{12,}|(?:sk|ops|tskey|cardo)[_-][A-Za-z0-9_\-]{12,})\b)"
                 .to_string(),
             "[REDACTED_TOKEN]",
         ),
@@ -662,6 +662,8 @@ mod tests {
         let ops_tok = ["ops", "-", "abcdef1234567890"].concat();
         let tskey = ["tskey", "-", "auth-k1234567890abcdef"].concat();
         let cardo_tok = ["cardo", "_", "abcdef1234567890"].concat();
+        let cardo_pat = ["cardo_pat_", "AbCdEf0123456789-_XYZ9876543210-"].concat();
+        let cardo_sid = ["cardo_sid_", "ZyXwVu9876543210_-abcDEF0123456_"].concat();
 
         let mut cases: Vec<String> = vec![
             pem.clone(),
@@ -680,7 +682,7 @@ mod tests {
             r#"{"API-KEY" : "upper_quoted_secret", "client_secret": "cs_val"}"#.to_string(),
             "'passphrase' = 'my-pass-phrase'".to_string(),
             format!(
-                "tokens: {sk_dash} {sk_under} {ghp} {gho} {ghpat} {xox} {aiza} {cf} {ops_tok} {tskey} {cardo_tok}"
+                "tokens: {sk_dash} {sk_under} {ghp} {gho} {ghpat} {xox} {aiza} {cf} {ops_tok} {tskey} {cardo_tok} {cardo_pat} {cardo_sid}"
             ),
             format!("contact {email} or call {intl} / ({mobile})"),
             format!("mixed: Bearer tok_012345 jwt={jwt} email={email} key={sk_dash} tel={mobile}"),
@@ -705,5 +707,41 @@ mod tests {
                 "bit-for-bit redaction divergence for input: {case}"
             );
         }
+    }
+
+    #[test]
+    fn redacts_cardo_pat_and_cardo_sid_tokens_completely_without_leakage() {
+        let pat = crate::crypto::generate_prefixed_token("cardo_pat");
+        let sid = crate::crypto::generate_prefixed_token("cardo_sid");
+        let pat_edge = ["cardo_pat_", "0123456789abcde-"].concat();
+        let sid_edge = ["cardo_sid_", "fedcba987654321_"].concat();
+
+        let raw =
+            format!("auth pat={pat} sid={sid} edge1={pat_edge} edge2={sid_edge} trailing_ok=1");
+        let clean = redact_text(&raw);
+        for secret in [&pat, &sid, &pat_edge, &sid_edge] {
+            let suffix = secret.split_once('_').map(|(_, r)| r).unwrap_or(secret);
+            assert!(
+                !clean.contains(secret.as_str()),
+                "leaked full token in: {clean}"
+            );
+            assert!(!clean.contains(suffix), "leaked token suffix in: {clean}");
+        }
+        assert!(clean.contains("pat=[REDACTED_TOKEN]"));
+        assert!(clean.contains("sid=[REDACTED_TOKEN]"));
+        assert!(clean.contains("edge1=[REDACTED_TOKEN]"));
+        assert!(clean.contains("edge2=[REDACTED_TOKEN]"));
+        assert!(clean.contains("trailing_ok=1"));
+
+        let mut json = serde_json::json!({
+            "note": format!("minted {pat} for session {sid}"),
+            "safe": "workspace-personal"
+        });
+        redact_json_value(&mut json);
+        assert_eq!(
+            json["note"],
+            "minted [REDACTED_TOKEN] for session [REDACTED_TOKEN]"
+        );
+        assert_eq!(json["safe"], "workspace-personal");
     }
 }

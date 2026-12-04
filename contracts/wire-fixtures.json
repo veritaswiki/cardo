@@ -5,7 +5,7 @@
       "ts": "2026-12-03T14:50:00Z",
       "data": {
         "status": "ok",
-        "version": "0.2.0",
+        "version": "0.3.0",
         "active_streams": 2,
         "dropped_events": 0,
         "rss_kib": 14200,
@@ -19,7 +19,7 @@
       "ok": true,
       "ts": "2026-12-03T14:50:00Z",
       "data": {
-        "version": "0.2.0",
+        "version": "0.3.0",
         "generated_at": "2026-12-03T14:50:00Z",
         "overall": "warn",
         "active_streams": 3,
@@ -58,7 +58,7 @@
           {
             "slot": "identity",
             "module_id": "cardo.builtin.identity",
-            "version": "0.2.0",
+            "version": "0.3.0",
             "builtin": true,
             "state": "active",
             "health": {
@@ -75,7 +75,7 @@
           {
             "slot": "ai_pipe",
             "module_id": "cardo.builtin.ai_pipe",
-            "version": "0.2.0",
+            "version": "0.3.0",
             "builtin": true,
             "state": "active",
             "health": {
@@ -96,7 +96,7 @@
           {
             "slot": "mesh",
             "module_id": "cardo.builtin.mesh",
-            "version": "0.2.0",
+            "version": "0.3.0",
             "builtin": true,
             "state": "draining",
             "health": {
@@ -113,8 +113,8 @@
           }
         ],
         "update": {
-          "current_version": "0.2.0",
-          "latest_version": "0.2.0",
+          "current_version": "0.3.0",
+          "latest_version": "0.3.0",
           "update_available": true,
           "state": "deferred",
           "idle_gate_allowed": false,
@@ -329,7 +329,7 @@
       "ts": "2026-12-03T14:50:00Z",
       "data": {
         "generated_at": "2026-12-03T14:50:00Z",
-        "cardo_version": "0.2.0",
+        "cardo_version": "0.3.0",
         "overall": "warn",
         "active_streams": 1,
         "dropped_events": 0,
@@ -392,7 +392,7 @@
           {
             "slot": "identity",
             "module_id": "cardo.builtin.identity",
-            "version": "0.2.0",
+            "version": "0.3.0",
             "builtin": true,
             "state": "active",
             "health": {
@@ -409,7 +409,7 @@
           {
             "slot": "ai_pipe",
             "module_id": "cardo.builtin.ai_pipe",
-            "version": "0.2.0",
+            "version": "0.3.0",
             "builtin": true,
             "state": "active",
             "health": {
@@ -430,7 +430,7 @@
           {
             "slot": "mesh",
             "module_id": "cardo.builtin.mesh",
-            "version": "0.2.0",
+            "version": "0.3.0",
             "builtin": true,
             "state": "draining",
             "health": {
@@ -491,7 +491,7 @@
         {
           "slot": "identity",
           "module_id": "cardo.builtin.identity",
-          "version": "0.2.0",
+          "version": "0.3.0",
           "builtin": true,
           "state": "active",
           "health": {
@@ -508,7 +508,7 @@
         {
           "slot": "ai_pipe",
           "module_id": "cardo.builtin.ai_pipe",
-          "version": "0.2.0",
+          "version": "0.3.0",
           "builtin": true,
           "state": "active",
           "health": {
@@ -529,7 +529,7 @@
         {
           "slot": "mesh",
           "module_id": "cardo.builtin.mesh",
-          "version": "0.2.0",
+          "version": "0.3.0",
           "builtin": true,
           "state": "draining",
           "health": {
@@ -552,8 +552,8 @@
       "ok": true,
       "ts": "2026-12-03T14:50:00Z",
       "data": {
-        "current_version": "0.2.0",
-        "latest_version": "0.2.0",
+        "current_version": "0.3.0",
+        "latest_version": "0.3.0",
         "update_available": true,
         "state": "deferred",
         "idle_gate_allowed": false,
@@ -665,6 +665,274 @@
         "message": "write tool blocked on read-only profile"
       },
       "warnings": []
+    },
+    "auth_session": {
+      "ok": true,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": {
+        "authenticated": true,
+        "auth_required": true,
+        "setup_required": false,
+        "registration_mode": "open",
+        "legacy_admin_mode": false,
+        "user": {
+          "id": "usr-001",
+          "username": "owner",
+          "email": "owner@cardo.example",
+          "display_name": "Workspace Owner",
+          "avatar_url": null,
+          "is_superadmin": true,
+          "providers": [
+            "password",
+            "google"
+          ],
+          "created_at": "2026-12-03T14:50:00Z"
+        },
+        "active_workspace": {
+          "id": "ws-personal-001",
+          "slug": "owner-personal",
+          "name": "Personal",
+          "is_personal": true,
+          "role": "owner",
+          "member_count": 1,
+          "created_at": "2026-12-03T14:50:00Z"
+        },
+        "workspaces": [
+          {
+            "id": "ws-personal-001",
+            "slug": "owner-personal",
+            "name": "Personal",
+            "is_personal": true,
+            "role": "owner",
+            "member_count": 1,
+            "created_at": "2026-12-03T14:50:00Z"
+          },
+          {
+            "id": "ws-team-002",
+            "slug": "infra-ops",
+            "name": "Infra Ops",
+            "is_personal": false,
+            "role": "admin",
+            "member_count": 3,
+            "created_at": "2026-12-03T14:50:00Z"
+          }
+        ],
+        "oauth_providers": [
+          {
+            "id": "google",
+            "kind": "google",
+            "display_name": "Google",
+            "start_url": "/api/auth/oauth/google/start"
+          },
+          {
+            "id": "github",
+            "kind": "github",
+            "display_name": "GitHub",
+            "start_url": "/api/auth/oauth/github/start"
+          }
+        ]
+      },
+      "error": null,
+      "warnings": []
+    },
+    "workspace_members": {
+      "ok": true,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": [
+        {
+          "user_id": "usr-001",
+          "username": "owner",
+          "display_name": "Workspace Owner",
+          "email": "owner@cardo.example",
+          "role": "owner",
+          "joined_at": "2026-12-03T14:50:00Z"
+        }
+      ],
+      "error": null,
+      "warnings": []
+    },
+    "workspace_invite_created": {
+      "ok": true,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": {
+        "invite": {
+          "id": "inv-001",
+          "workspace_id": "ws-team-002",
+          "role": "member",
+          "code_preview": "cardo_inv_ex...",
+          "expires_at": "2026-12-03T15:05:00Z",
+          "created_by": "usr-001",
+          "max_uses": 5,
+          "uses": 0,
+          "created_at": "2026-12-03T14:50:00Z"
+        },
+        "code": "cardo_inv_example_code_001"
+      },
+      "error": null,
+      "warnings": []
+    },
+    "api_token_created": {
+      "ok": true,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": {
+        "token": {
+          "id": "tok-001",
+          "workspace_id": "ws-personal-001",
+          "name": "Desktop IDE MCP",
+          "prefix": "cardo_pat_ex...",
+          "scopes": [
+            "mcp:tools",
+            "mcp:nmem"
+          ],
+          "allowed_routes": [
+            "/mcp/nmem/ro"
+          ],
+          "last_used_at": null,
+          "expires_at": "2026-12-03T15:05:00Z",
+          "created_at": "2026-12-03T14:50:00Z"
+        },
+        "secret": "cardo_pat_example_fixture_token_not_secret"
+      },
+      "error": null,
+      "warnings": []
+    },
+    "user_sessions": {
+      "ok": true,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": [
+        {
+          "id": "sess-001",
+          "active_workspace_id": "ws-personal-001",
+          "user_agent": "CardoWeb/0.3.0",
+          "current": true,
+          "created_at": "2026-12-03T14:50:00Z",
+          "last_seen_at": "2026-12-03T14:50:00Z",
+          "expires_at": "2026-12-03T15:05:00Z"
+        }
+      ],
+      "error": null,
+      "warnings": []
+    },
+    "workspace_resources": {
+      "ok": true,
+      "ts": "2026-12-03T14:50:00Z",
+      "data": {
+        "portal_groups": [
+          {
+            "id": "team-services",
+            "title": "Team Services",
+            "services": [
+              {
+                "id": "team-nmem",
+                "name": "Team Memory",
+                "local_url": "http://127.0.0.1:14242",
+                "tailnet_url": "http://100.64.0.10:14242",
+                "public_url": "https://mem.cardo.example",
+                "health_url": "http://127.0.0.1:14242/health",
+                "endpoint_id": "ws-nmem-local",
+                "labels": {}
+              }
+            ]
+          }
+        ],
+        "ai_upstreams": [
+          {
+            "id": "ws-nmem-local",
+            "kind": "mcp_upstream",
+            "url": "http://127.0.0.1:14242/mcp",
+            "auth_mode": "none",
+            "auth_header": null,
+            "auth_secret_ref": null,
+            "disable_keepalive": true,
+            "timeout_secs": 60
+          },
+          {
+            "id": "ws-model-local",
+            "kind": "model_upstream",
+            "url": "http://127.0.0.1:8317/v1",
+            "auth_mode": "bearer_inject",
+            "auth_header": null,
+            "auth_secret_ref": "env:CARDO_WS_MODEL_TOKEN",
+            "disable_keepalive": true,
+            "timeout_secs": 120
+          }
+        ],
+        "mcp_profiles": [
+          {
+            "id": "ws-nmem-ro",
+            "path": "/mcp/team/nmem/ro",
+            "upstream_id": "ws-nmem-local",
+            "auth_scheme": "static_bearer",
+            "read_only": true,
+            "allow_tools": [
+              "memory_search"
+            ],
+            "deny_tools": [
+              "memory_delete"
+            ],
+            "write_tool_prefixes": [
+              "write_",
+              "delete_"
+            ],
+            "strip_headers": [
+              "x-nmem-space-protocol"
+            ],
+            "inject_headers": {},
+            "max_response_bytes": 262144,
+            "rate_limit_rpm": 60,
+            "resource_name": "Team Memory RO",
+            "scopes": [
+              "mcp:tools"
+            ]
+          }
+        ],
+        "model_contracts": [
+          {
+            "alias": "cardo/team-fast",
+            "upstream_id": "ws-model-local",
+            "upstream_model": "example-fast-v4",
+            "context_window": 128000,
+            "max_output_tokens": 8192,
+            "allowed_efforts": [
+              "low",
+              "medium"
+            ],
+            "denied_efforts": [
+              "high"
+            ],
+            "rpm_limit": 60,
+            "daily_budget_usd": 5.0,
+            "enabled": true,
+            "phase_note": "Workspace scoped fast model"
+          }
+        ],
+        "nodes": [
+          {
+            "id": "ws-edge-01",
+            "display_name": "Workspace Edge 01",
+            "role": "relay",
+            "tailscale_ip": "100.64.0.41",
+            "address": null,
+            "expected_services": [
+              "sing-box"
+            ]
+          }
+        ],
+        "ingress_routes": [
+          {
+            "id": "ws-hub",
+            "host": "team.cardo.example",
+            "path_prefix": "/",
+            "exposure": "cloudflare_public",
+            "auth_mode": "admin_session",
+            "target_url": "http://127.0.0.1:18080",
+            "endpoint_id": null,
+            "track": "primary"
+          }
+        ]
+      },
+      "error": null,
+      "warnings": []
     }
   },
   "enums": {
@@ -764,6 +1032,22 @@
       "draining",
       "rolled_back",
       "disabled"
+    ],
+    "workspace_role": [
+      "owner",
+      "admin",
+      "member",
+      "viewer"
+    ],
+    "registration_mode": [
+      "open",
+      "invite_only",
+      "disabled"
+    ],
+    "external_oauth_kind": [
+      "google",
+      "github",
+      "oidc"
     ]
   },
   "probe_acks": {

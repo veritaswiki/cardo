@@ -3,8 +3,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val cardoVersionName = providers.gradleProperty("cardoVersionName").orElse("0.2.0").get()
-val cardoVersionCode = providers.gradleProperty("cardoVersionCode").map(String::toInt).orElse(2).get()
+val cardoVersionName = providers.gradleProperty("cardoVersionName").orElse("0.3.0").get()
+val cardoVersionCode = providers.gradleProperty("cardoVersionCode").map(String::toInt).orElse(3).get()
 val cardoPublisherPubkeyHex = providers.gradleProperty("cardoPublisherPubkeyHex").orElse("").get()
 
 val keystorePath = System.getenv("CARDO_ANDROID_KEYSTORE_PATH")

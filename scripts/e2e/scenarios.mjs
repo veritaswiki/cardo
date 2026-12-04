@@ -1,15 +1,16 @@
 /**
- * All 10 Cardo real-process offline E2E verification scenarios:
- *   1. mcp-pruning         — Virtual MCP tool pruning & write blocking
- *   2. header-sanitization — Bad-header stripping & header injection
- *   3. oauth21-amp-jwt     — OAuth 2.1 + PKCE + refresh replay + Amp RS256 JWKS + dual 401
- *   4. probe-hmac          — Edge probe HMAC-SHA256 + redacted SQLite logs (incl. source=probe) + live RSS
- *   5. control-mcp         — Cardo MCP /cardo/mcp 3-tier guardrails + hot-swap + rollback
- *   6. ed25519-sse-perms   — Module Ed25519 verify + pack-release + SSE active_streams + 0700/0600 perms
- *   7. ui-and-scan         — Embedded UI + 7/7 UI APIs + zero-dup diagnostics + shared static scan
- *   8. v1-models           — /v1/models & /v1/chat/completions alias routing, effort deny 403, RPM 429, broken upstream 502
- *   9. http-control        — HTTP /api/control/{plan,apply,rollback}, recent_plans survival across hot-reload, allow_apply=false 403
- *  10. self-update         — Mock GitHub releases + signed Ed25519 delta self-update (cardo & cardo-probe) + live SSE IdleGate deferral + .bak rollback
+ * All 11 Cardo real-process offline E2E verification scenarios:
+ *   1. mcp-pruning               — Virtual MCP tool pruning & write blocking
+ *   2. header-sanitization       — Bad-header stripping & header injection
+ *   3. oauth21-amp-jwt           — OAuth 2.1 + PKCE + refresh replay + Amp RS256 JWKS + dual 401
+ *   4. probe-hmac                — Edge probe HMAC-SHA256 + redacted SQLite logs (incl. source=probe) + live RSS
+ *   5. control-mcp               — Cardo MCP /cardo/mcp 3-tier guardrails + hot-swap + rollback
+ *   6. ed25519-sse-perms         — Module Ed25519 verify + pack-release + SSE active_streams + 0700/0600 perms
+ *   7. ui-and-scan               — Embedded UI + 7/7 UI APIs + zero-dup diagnostics + shared static scan
+ *   8. v1-models                 — /v1/models & /v1/chat/completions alias routing, effort deny 403, RPM 429, broken upstream 502
+ *   9. http-control              — HTTP /api/control/{plan,apply,rollback}, recent_plans survival across hot-reload, allow_apply=false 403
+ *  10. self-update               — Mock GitHub releases + signed Ed25519 delta self-update (cardo & cardo-probe) + live SSE IdleGate deferral + .bak rollback
+ *  11. multi-tenant-accounts-sso — Multi-tenant accounts (Argon2id + 429 rate-limit), Google/GitHub SSO (PKCE + /user/emails + CSRF), Workspaces/RBAC, PAT Yang proxy & instant revocation, zero secret leak
  */
 
 import assert from "node:assert/strict";
@@ -45,7 +46,10 @@ import {
   terminateProcess,
   waitForHealthz,
 } from "./helpers.mjs";
-import { createMockGithubReleasesServer } from "./mocks.mjs";
+import {
+  createMockGithubReleasesServer,
+  createMockOAuthIdpServer,
+} from "./mocks.mjs";
 import { runStaticGovernanceScan } from "./static-scan.mjs";
 
 async function scenarioMcpPruning(ctx) {
@@ -1831,6 +1835,697 @@ async function scenarioSelfUpdate(ctx) {
   }
 }
 
+function extractSetCookie(resp, cookieName) {
+  const rawList = resp.headers["set-cookie"];
+  const lines = Array.isArray(rawList) ? rawList : rawList ? [rawList] : [];
+  for (const line of lines) {
+    const m = String(line).match(new RegExp(`^${cookieName}=([^;]+)`));
+    if (m) {
+      return {
+        pair: `${cookieName}=${m[1]}`,
+        value: m[1],
+        raw: String(line),
+        httpOnly: /;\s*httponly\b/i.test(String(line)),
+      };
+    }
+  }
+  return null;
+}
+
+async function scenarioMultiTenantAccountsSso(ctx) {
+  const { tmpDir, probeHmacFile, configParams, mockMcp, summary } = ctx;
+
+  const googleClientId = "e2e-google-client-id";
+  const googleClientSecret = "e2e-google-oauth-secret-987654321";
+  const githubClientId = "e2e-github-client-id";
+  const githubClientSecret = "e2e-github-oauth-secret-987654321";
+  const userAPassword = "AliceOwner!Pass2026#UniqueA";
+  const userBPassword = "BobMember!Pass2026#UniqueB";
+
+  const mockIdp = createMockOAuthIdpServer({
+    googleClientId,
+    googleClientSecret,
+    githubClientId,
+    githubClientSecret,
+  });
+
+  const mtDir = path.join(tmpDir, "multi-tenant-e2e");
+  const mtDataDir = path.join(mtDir, "data");
+  fs.mkdirSync(mtDir, { recursive: true, mode: 0o700 });
+
+  let mtProc = null;
+  let mtStderr = "";
+
+  try {
+    const idpPort = await listenServer(mockIdp.server);
+    const mtPort = await reserveLoopbackPort();
+
+    const mtConfigYaml = `version: 1
+
+server:
+  bind_host: "127.0.0.1"
+  port: ${mtPort}
+  data_dir: "${mtDataDir}"
+  max_request_body_bytes: 4194304
+  drain_timeout_secs: 5
+  pulse_channel_capacity: 512
+
+identity:
+  probe_hmac_secret: "file:${probeHmacFile}"
+  probe_replay_window_secs: 300
+  accounts:
+    enabled: true
+    require_auth: true
+    registration_mode: "open"
+    session_ttl_hours: 24
+    public_base_url: "http://127.0.0.1:${mtPort}"
+    oauth_providers:
+      - id: "google"
+        kind: "google"
+        display_name: "Google"
+        client_id: "${googleClientId}"
+        client_secret_ref: "env:CARDO_E2E_GOOGLE_SECRET"
+        authorize_url: "http://127.0.0.1:${idpPort}/google/authorize"
+        token_url: "http://127.0.0.1:${idpPort}/google/token"
+        userinfo_url: "http://127.0.0.1:${idpPort}/google/userinfo"
+        scopes:
+          - "openid"
+          - "email"
+          - "profile"
+      - id: "github"
+        kind: "github"
+        display_name: "GitHub"
+        client_id: "${githubClientId}"
+        client_secret_ref: "env:CARDO_E2E_GITHUB_SECRET"
+        authorize_url: "http://127.0.0.1:${idpPort}/github/authorize"
+        token_url: "http://127.0.0.1:${idpPort}/github/token"
+        userinfo_url: "http://127.0.0.1:${idpPort}/github/user"
+        scopes:
+          - "read:user"
+          - "user:email"
+
+mesh:
+  node_id: "hub-mt-e2e"
+  sample_interval_secs: 60
+  probe_stale_after_secs: 120
+  tailscale_enabled: false
+  mounts:
+    - "/"
+
+portal:
+  title: "Cardo Multi-Tenant E2E"
+  groups:
+    - id: "host-global"
+      title: "Host Global Services"
+      services:
+        - id: "svc-host-global-only"
+          name: "Host Global Secret Service"
+          local_url: "http://127.0.0.1:${mtPort}"
+
+ledger:
+  retention_days: 7
+  max_query_limit: 500
+  accept_probe_logs: true
+`;
+
+    const mtConfigPath = path.join(mtDir, "cardo-mt.yaml");
+    fs.writeFileSync(mtConfigPath, mtConfigYaml, { mode: 0o600 });
+
+    const mtEnv = cleanEnv({
+      CARDO_E2E_GOOGLE_SECRET: googleClientSecret,
+      CARDO_E2E_GITHUB_SECRET: githubClientSecret,
+    });
+
+    mtProc = spawn(CARDO_BIN, ["--config", mtConfigPath], {
+      env: mtEnv,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    mtProc.stderr.on("data", (chunk) => {
+      mtStderr += chunk.toString("utf8");
+    });
+    mtProc.on("exit", (code, sig) => {
+      if (code !== null && code !== 0 && !sig) {
+        console.error(`[cardo-mt exited unexpectedly] code=${code}\n${mtStderr}`);
+      }
+    });
+
+    const mtHealth = await waitForHealthz(mtPort);
+    assert.equal(mtHealth.modules_healthy, true, "multi-tenant cardo modules must be healthy");
+
+    const jsonHeaders = { "Content-Type": "application/json" };
+
+    // 11.1 Initial unauthenticated session + fail-closed 401 on /api/hub
+    const sessInit = await httpRequest({ port: mtPort, path: "/api/auth/session" });
+    assert.equal(sessInit.status, 200, `GET /api/auth/session expected 200, got ${sessInit.status}`);
+    assert.equal(sessInit.json?.ok, true);
+    assert.equal(sessInit.json?.data?.authenticated, false);
+    assert.equal(sessInit.json?.data?.auth_required, true);
+    assert.equal(sessInit.json?.data?.setup_required, true);
+    const providerIds = (sessInit.json?.data?.oauth_providers ?? []).map((p) => p.id);
+    assert.deepEqual(providerIds, ["google", "github"], "oauth_providers must expose [google, github]");
+
+    const unauthHub = await httpRequest({ port: mtPort, path: "/api/hub" });
+    assert.equal(unauthHub.status, 401, "unauthenticated GET /api/hub must return 401 when require_auth=true");
+
+    // 11.2 Register User A -> superadmin + personal workspace + HttpOnly cardo_session cookie
+    const regA = await httpRequest({
+      port: mtPort,
+      method: "POST",
+      path: "/api/auth/register",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        username: "alice-owner",
+        password: userAPassword,
+        display_name: "Alice Owner",
+        email: "alice-mt@cardo.example",
+      }),
+    });
+    assert.equal(regA.status, 201, `register User A expected 201, got ${regA.status}: ${regA.text}`);
+    assert.equal(regA.json?.ok, true);
+    assert.equal(regA.json?.data?.authenticated, true);
+    assert.equal(regA.json?.data?.setup_required, false);
+    assert.equal(regA.json?.data?.user?.is_superadmin, true, "first registered user must be is_superadmin=true");
+    assert.equal(regA.json?.data?.active_workspace?.is_personal, true, "User A must receive Personal Workspace");
+    const cookieAObj = extractSetCookie(regA, "cardo_session");
+    assert(cookieAObj && cookieAObj.value.startsWith("cardo_sid_"), "User A must receive cardo_session=cardo_sid_...");
+    assert.equal(cookieAObj.httpOnly, true, "User A cardo_session cookie must be HttpOnly");
+    const cookieA = cookieAObj.pair;
+    const sidA = cookieAObj.value;
+    const wsAId = regA.json.data.active_workspace.id;
+
+    // 11.3 Register User B -> non-superadmin + separate personal workspace
+    const regB = await httpRequest({
+      port: mtPort,
+      method: "POST",
+      path: "/api/auth/register",
+      headers: jsonHeaders,
+      body: JSON.stringify({
+        username: "bob-member",
+        password: userBPassword,
+        display_name: "Bob Member",
+        email: "bob-mt@cardo.example",
+      }),
+    });
+    assert.equal(regB.status, 201, `register User B expected 201, got ${regB.status}: ${regB.text}`);
+    assert.equal(regB.json?.data?.user?.is_superadmin, false, "second user must be is_superadmin=false");
+    assert.equal(regB.json?.data?.active_workspace?.is_personal, true, "User B must receive Personal Workspace");
+    const wsBId = regB.json.data.active_workspace.id;
+    assert.notEqual(wsBId, wsAId, "User B personal workspace must be separate from User A");
+    const cookieBObj = extractSetCookie(regB, "cardo_session");
+    assert(cookieBObj && cookieBObj.value.startsWith("cardo_sid_") && cookieBObj.httpOnly);
+    const cookieB = cookieBObj.pair;
+    const sidB = cookieBObj.value;
+
+    // 11.4 Login valid + invalid (401) + brute-force 429 rate limiting on fresh dummy username
+    const loginValid = await httpRequest({
+      port: mtPort,
+      method: "POST",
+      path: "/api/auth/login",
+      headers: jsonHeaders,
+      body: JSON.stringify({ username: "bob-member", password: userBPassword }),
+    });
+    assert.equal(loginValid.status, 200, `valid login expected 200, got ${loginValid.status}: ${loginValid.text}`);
+    assert.equal(loginValid.json?.data?.authenticated, true);
+    const cookieBLogin = extractSetCookie(loginValid, "cardo_session");
+    assert(cookieBLogin && cookieBLogin.value.startsWith("cardo_sid_") && cookieBLogin.httpOnly);
+    const sidBLogin = cookieBLogin.value;
+
+    const loginInvalid = await httpRequest({
+      port: mtPort,
+      method: "POST",
+      path: "/api/auth/login",
+      headers: jsonHeaders,
+      body: JSON.stringify({ username: "bob-member", password: "WrongPassword#999" }),
+    });
+    assert.equal(loginInvalid.status, 401, "invalid password login must return 401");
+
+    const dummyUser = "brute-dummy-e2e-user";
+    let hit429 = false;
+    let retryAfterHeader = null;
+    for (let attempt = 1; attempt <= 8; attempt += 1) {
+      const bfResp = await httpRequest({
+        port: mtPort,
+        method: "POST",
+        path: "/api/auth/login",
+        headers: jsonHeaders,
+        body: JSON.stringify({ username: dummyUser, password: `wrong-attempt-${attempt}` }),
+      });
+      if (bfResp.status === 429) {
+        hit429 = true;
+        retryAfterHeader = bfResp.headers["retry-after"] ?? null;
+        assert.equal(bfResp.json?.error?.err_class, "rate_limited");
+        break;
+      }
+      assert.equal(bfResp.status, 401, `brute-force pre-limit attempt ${attempt} expected 401, got ${bfResp.status}`);
+    }
+    assert(hit429, "brute-force login attempts on dummy username must trigger HTTP 429 rate limiting");
+    assert(retryAfterHeader, "HTTP 429 login response must include Retry-After header");
+
+    // 11.5 End-to-end Google OAuth + GitHub OAuth (with /user/emails fallback) + tampered state CSRF guard
+    const googleStart = await httpRequest({
+      port: mtPort,
+      path: "/api/auth/oauth/google/start",
+    });
+    assert.equal(googleStart.status, 302, `Google OAuth start expected 302, got ${googleStart.status}`);
+    const gStateCookie = extractSetCookie(googleStart, "cardo_oauth_state");
+    assert(gStateCookie && gStateCookie.httpOnly, "Google start must set HttpOnly cardo_oauth_state cookie");
+    const gLoc = new URL(String(googleStart.headers["location"] ?? ""));
+    const gState = gLoc.searchParams.get("state");
+    const gChallenge = gLoc.searchParams.get("code_challenge");
+    assert(gState, "Google authorize redirect must include state");
+    assert.equal(gLoc.searchParams.get("code_challenge_method"), "S256");
+    assert(gChallenge, "Google authorize redirect must include PKCE code_challenge");
+    mockIdp.state.setExpectedChallenge("google", gChallenge);
+
+    // Tampered query state & tampered cookie state MUST be rejected (400/403)
+    const gTamperedQuery = await httpRequest({
+      port: mtPort,
+      path: `/api/auth/oauth/google/callback?code=mock-google-code-01&state=${encodeURIComponent(`${gState}-tampered`)}`,
+      headers: { Cookie: gStateCookie.pair },
+    });
+    assert(
+      gTamperedQuery.status === 400 || gTamperedQuery.status === 403,
+      `tampered OAuth query state must return 400/403, got ${gTamperedQuery.status}`,
+    );
+
+    const gTamperedCookie = await httpRequest({
+      port: mtPort,
+      path: `/api/auth/oauth/google/callback?code=mock-google-code-01&state=${encodeURIComponent(gState)}`,
+      headers: { Cookie: "cardo_oauth_state=forged-csrf-state" },
+    });
+    assert(
+      gTamperedCookie.status === 400 || gTamperedCookie.status === 403,
+      `tampered OAuth cookie state must return 400/403, got ${gTamperedCookie.status}`,
+    );
+
+    // Valid Google callback -> 302 / + HttpOnly cardo_session
+    const googleCb = await httpRequest({
+      port: mtPort,
+      path: `/api/auth/oauth/google/callback?code=mock-google-code-01&state=${encodeURIComponent(gState)}`,
+      headers: { Cookie: gStateCookie.pair },
+    });
+    assert.equal(googleCb.status, 302, `Google callback expected 302, got ${googleCb.status}: ${googleCb.text}`);
+    assert.equal(googleCb.headers["location"], "/", "Google callback must redirect to /");
+    const gSessionCookie = extractSetCookie(googleCb, "cardo_session");
+    assert(gSessionCookie && gSessionCookie.value.startsWith("cardo_sid_") && gSessionCookie.httpOnly);
+    const googleSid = gSessionCookie.value;
+    assert.equal(mockIdp.state.pkceVerified.google, true, "Google token exchange must verify PKCE S256 verifier");
+
+    const googleSess = await httpRequest({
+      port: mtPort,
+      path: "/api/auth/session",
+      headers: { Cookie: gSessionCookie.pair },
+    });
+    assert.equal(googleSess.status, 200);
+    assert.equal(googleSess.json?.data?.authenticated, true);
+    assert.equal(googleSess.json?.data?.user?.email, "google-sso@cardo.example");
+    assert(googleSess.json?.data?.user?.providers?.includes("google"));
+    assert.equal(googleSess.json?.data?.active_workspace?.is_personal, true);
+
+    // Replay of consumed Google state MUST fail
+    const gReplay = await httpRequest({
+      port: mtPort,
+      path: `/api/auth/oauth/google/callback?code=mock-google-code-01&state=${encodeURIComponent(gState)}`,
+      headers: { Cookie: gStateCookie.pair },
+    });
+    assert(gReplay.status === 400 || gReplay.status === 403, "replayed OAuth state must fail with 400/403");
+
+    // GitHub OAuth (with /user/emails fallback when public profile email is null)
+    const ghStart = await httpRequest({
+      port: mtPort,
+      path: "/api/auth/oauth/github/start",
+    });
+    assert.equal(ghStart.status, 302, `GitHub OAuth start expected 302, got ${ghStart.status}`);
+    const ghStateCookie = extractSetCookie(ghStart, "cardo_oauth_state");
+    assert(ghStateCookie && ghStateCookie.httpOnly, "GitHub start must set HttpOnly cardo_oauth_state cookie");
+    const ghLoc = new URL(String(ghStart.headers["location"] ?? ""));
+    const ghState = ghLoc.searchParams.get("state");
+    const ghChallenge = ghLoc.searchParams.get("code_challenge");
+    assert(ghState && ghChallenge);
+    mockIdp.state.setExpectedChallenge("github", ghChallenge);
+
+    const ghTampered = await httpRequest({
+      port: mtPort,
+      path: `/api/auth/oauth/github/callback?code=mock-github-code-02&state=tampered-gh-state`,
+      headers: { Cookie: ghStateCookie.pair },
+    });
+    assert(ghTampered.status === 400 || ghTampered.status === 403, "tampered GitHub OAuth state must return 400/403");
+
+    const ghCb = await httpRequest({
+      port: mtPort,
+      path: `/api/auth/oauth/github/callback?code=mock-github-code-02&state=${encodeURIComponent(ghState)}`,
+      headers: { Cookie: ghStateCookie.pair },
+    });
+    assert.equal(ghCb.status, 302, `GitHub callback expected 302, got ${ghCb.status}: ${ghCb.text}`);
+    assert.equal(ghCb.headers["location"], "/", "GitHub callback must redirect to /");
+    const ghSessionCookie = extractSetCookie(ghCb, "cardo_session");
+    assert(ghSessionCookie && ghSessionCookie.value.startsWith("cardo_sid_") && ghSessionCookie.httpOnly);
+    const githubSid = ghSessionCookie.value;
+    assert.equal(mockIdp.state.pkceVerified.github, true, "GitHub token exchange must verify PKCE S256 verifier");
+    assert(mockIdp.state.githubEmailsCalls >= 1, "GitHub OAuth must invoke /user/emails fallback when profile email is null");
+
+    const ghSess = await httpRequest({
+      port: mtPort,
+      path: "/api/auth/session",
+      headers: { Cookie: ghSessionCookie.pair },
+    });
+    assert.equal(ghSess.status, 200);
+    assert.equal(ghSess.json?.data?.authenticated, true);
+    assert.equal(ghSess.json?.data?.user?.username, "gh-e2e-dev");
+    assert.equal(ghSess.json?.data?.user?.email, "gh-primary@cardo.example");
+    assert(ghSess.json?.data?.user?.providers?.includes("github"));
+    assert.equal(ghSess.json?.data?.active_workspace?.is_personal, true);
+
+    // 11.6 User A creates Team Workspace `team-alpha`, generates viewer invite; User B joins
+    const createTeam = await httpRequest({
+      port: mtPort,
+      method: "POST",
+      path: "/api/workspaces",
+      headers: { ...jsonHeaders, Cookie: cookieA },
+      body: JSON.stringify({ name: "Team Alpha", slug: "team-alpha" }),
+    });
+    assert.equal(createTeam.status, 201, `create team-alpha expected 201, got ${createTeam.status}: ${createTeam.text}`);
+    const teamWsId = createTeam.json?.data?.id;
+    assert.equal(createTeam.json?.data?.slug, "team-alpha");
+    assert.equal(createTeam.json?.data?.is_personal, false);
+
+    const createInvite = await httpRequest({
+      port: mtPort,
+      method: "POST",
+      path: `/api/workspaces/${teamWsId}/invites`,
+      headers: { ...jsonHeaders, Cookie: cookieA },
+      body: JSON.stringify({ role: "viewer", max_uses: 2, expires_in_hours: 24 }),
+    });
+    assert.equal(createInvite.status, 201, `create viewer invite expected 201, got ${createInvite.status}`);
+    const inviteCode = createInvite.json?.data?.code;
+    assert(typeof inviteCode === "string" && inviteCode.startsWith("cardo_inv_"), "invite code must start with cardo_inv_");
+
+    const joinTeam = await httpRequest({
+      port: mtPort,
+      method: "POST",
+      path: "/api/workspaces/join",
+      headers: { ...jsonHeaders, Cookie: cookieB },
+      body: JSON.stringify({ code: inviteCode }),
+    });
+    assert.equal(joinTeam.status, 200, `User B join team-alpha expected 200, got ${joinTeam.status}: ${joinTeam.text}`);
+    assert.equal(joinTeam.json?.data?.id, teamWsId);
+    assert.equal(joinTeam.json?.data?.role, "viewer");
+
+    // 11.7 RBAC: User B (viewer) gets 403 on PUT /resources and POST /invites
+    const viewerPutRes = await httpRequest({
+      port: mtPort,
+      method: "PUT",
+      path: `/api/workspaces/${teamWsId}/resources`,
+      headers: { ...jsonHeaders, Cookie: cookieB },
+      body: JSON.stringify({
+        portal_groups: [],
+        ai_upstreams: [],
+        mcp_profiles: [],
+        model_contracts: [],
+        nodes: [],
+        ingress_routes: [],
+      }),
+    });
+    assert.equal(viewerPutRes.status, 403, `viewer PUT /resources must return 403, got ${viewerPutRes.status}`);
+
+    const viewerPostInv = await httpRequest({
+      port: mtPort,
+      method: "POST",
+      path: `/api/workspaces/${teamWsId}/invites`,
+      headers: { ...jsonHeaders, Cookie: cookieB },
+      body: JSON.stringify({ role: "member", max_uses: 1 }),
+    });
+    assert.equal(viewerPostInv.status, 403, `viewer POST /invites must return 403, got ${viewerPostInv.status}`);
+
+    // 11.8 User A configures isolated Portal service + read-only MCP profile (`allow_tools: ["memory_search"]`) & mints PAT
+    const alphaResources = {
+      portal_groups: [
+        {
+          id: "alpha-ops",
+          title: "Alpha Operations",
+          services: [
+            {
+              id: "svc-alpha-portal",
+              name: "Team Alpha Portal",
+              local_url: "http://127.0.0.1:19101",
+            },
+          ],
+        },
+      ],
+      ai_upstreams: [
+        {
+          id: "alpha-nmem",
+          kind: "mcp_upstream",
+          url: `http://127.0.0.1:${configParams.mockMcpPort}/mcp`,
+          auth_mode: "strip",
+          disable_keepalive: true,
+          timeout_secs: 15,
+        },
+      ],
+      mcp_profiles: [
+        {
+          id: "alpha-ro",
+          path: "/mcp/alpha-ro",
+          upstream_id: "alpha-nmem",
+          auth_scheme: "static_bearer",
+          read_only: true,
+          allow_tools: ["memory_search"],
+          deny_tools: ["memory_delete"],
+          strip_headers: ["x-nmem-space-protocol"],
+          inject_headers: {},
+          max_response_bytes: 262144,
+          rate_limit_rpm: 120,
+          resource_name: "Team Alpha MCP (Read-Only)",
+          scopes: ["mcp:read"],
+        },
+      ],
+      model_contracts: [],
+      nodes: [],
+      ingress_routes: [],
+    };
+    const putAlphaRes = await httpRequest({
+      port: mtPort,
+      method: "PUT",
+      path: `/api/workspaces/${teamWsId}/resources`,
+      headers: { ...jsonHeaders, Cookie: cookieA },
+      body: JSON.stringify(alphaResources),
+    });
+    assert.equal(putAlphaRes.status, 200, `User A PUT team-alpha resources expected 200, got ${putAlphaRes.status}: ${putAlphaRes.text}`);
+
+    const mintPat = await httpRequest({
+      port: mtPort,
+      method: "POST",
+      path: `/api/workspaces/${teamWsId}/tokens`,
+      headers: { ...jsonHeaders, Cookie: cookieA },
+      body: JSON.stringify({
+        name: "Alpha MCP Runner PAT",
+        scopes: ["mcp:read"],
+        expires_in_days: 30,
+      }),
+    });
+    assert.equal(mintPat.status, 201, `mint PAT expected 201, got ${mintPat.status}: ${mintPat.text}`);
+    const patId = mintPat.json?.data?.token?.id;
+    const patSecret = mintPat.json?.data?.secret;
+    assert(typeof patId === "string" && patId.length > 0);
+    assert(typeof patSecret === "string" && patSecret.startsWith("cardo_pat_"), "PAT must start with cardo_pat_");
+
+    // 11.9 Hard cross-tenant isolation: User B on Personal Workspace sees 0 of Team Alpha's Portal/MCP/Logs/Tokens;
+    //      passing X-Cardo-Workspace: <User A personal ws> as User B returns 403!
+    const hubB = await httpRequest({
+      port: mtPort,
+      path: "/api/hub",
+      headers: { Cookie: cookieB },
+    });
+    assert.equal(hubB.status, 200);
+    assert(!hubB.text.includes("svc-alpha-portal"), "User B personal /api/hub must not see Team Alpha portal service");
+    assert(!hubB.text.includes("Host Global Secret Service"), "User B personal /api/hub must not see host global portal");
+
+    const aiB = await httpRequest({
+      port: mtPort,
+      path: "/api/ai-connect",
+      headers: { Cookie: cookieB },
+    });
+    assert.equal(aiB.status, 200);
+    assert(!aiB.text.includes("alpha-ro"), "User B personal /api/ai-connect must not see Team Alpha MCP profile");
+
+    const tokensB = await httpRequest({
+      port: mtPort,
+      path: `/api/workspaces/${wsBId}/tokens`,
+      headers: { Cookie: cookieB },
+    });
+    assert.equal(tokensB.status, 200);
+    assert.equal((tokensB.json?.data ?? []).length, 0, "User B personal workspace must have 0 tokens");
+
+    for (const isolatedPath of ["/api/hub", "/api/ai-connect", "/api/logs", "/api/diagnostics/export"]) {
+      const crossWs = await httpRequest({
+        port: mtPort,
+        path: isolatedPath,
+        headers: {
+          Cookie: cookieB,
+          "X-Cardo-Workspace": wsAId,
+        },
+      });
+      assert.equal(
+        crossWs.status,
+        403,
+        `User B passing X-Cardo-Workspace=<User A personal ws> on ${isolatedPath} must return 403, got ${crossWs.status}`,
+      );
+    }
+
+    // 11.10 Live Yang workspace data plane: /w/team-alpha/mcp/alpha-ro
+    const patHeaders = {
+      Authorization: `Bearer ${patSecret}`,
+      "Content-Type": "application/json",
+    };
+    const alphaToolsList = await httpRequest({
+      port: mtPort,
+      method: "POST",
+      path: "/w/team-alpha/mcp/alpha-ro",
+      headers: patHeaders,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1101, method: "tools/list", params: {} }),
+    });
+    assert.equal(alphaToolsList.status, 200, `PAT tools/list expected 200, got ${alphaToolsList.status}: ${alphaToolsList.text}`);
+    const alphaToolNames = (alphaToolsList.json?.result?.tools ?? []).map((t) => t.name);
+    assert.deepEqual(alphaToolNames, ["memory_search"], "Team Alpha tools/list must be pruned strictly to ['memory_search']");
+
+    const upstreamCallsBeforeWrite = mockMcp.state.totalCalls;
+    const alphaWriteBlocked = await httpRequest({
+      port: mtPort,
+      method: "POST",
+      path: "/w/team-alpha/mcp/alpha-ro",
+      headers: patHeaders,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1102,
+        method: "tools/call",
+        params: { name: "memory_delete", arguments: { id: "x1" } },
+      }),
+    });
+    assert.equal(alphaWriteBlocked.status, 403, `write tool on /w/team-alpha/mcp/alpha-ro must return 403, got ${alphaWriteBlocked.status}`);
+    assert.equal(mockMcp.state.totalCalls, upstreamCallsBeforeWrite, "blocked write tool must not reach upstream");
+
+    const alphaReadOk = await httpRequest({
+      port: mtPort,
+      method: "POST",
+      path: "/w/team-alpha/mcp/alpha-ro",
+      headers: patHeaders,
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1103,
+        method: "tools/call",
+        params: { name: "memory_search", arguments: { query: "tenant-alpha-check" } },
+      }),
+    });
+    assert.equal(alphaReadOk.status, 200, `read tool on /w/team-alpha/mcp/alpha-ro expected 200, got ${alphaReadOk.status}`);
+
+    // Wait briefly for async Yin pulse batch persistence and verify workspace-scoped log isolation
+    let alphaLogsResp = null;
+    let foundAlphaPulse = false;
+    for (let i = 0; i < 20; i += 1) {
+      alphaLogsResp = await httpRequest({
+        port: mtPort,
+        path: "/api/logs?limit=100",
+        headers: { Cookie: cookieA, "X-Cardo-Workspace": teamWsId },
+      });
+      const entries = alphaLogsResp.json?.data?.entries ?? [];
+      if (entries.some((e) => e.source === "ai_pipe:alpha-ro")) {
+        foundAlphaPulse = true;
+        break;
+      }
+      await sleep(75);
+    }
+    assert(foundAlphaPulse, "Team Alpha /api/logs must contain ai_pipe:alpha-ro workspace pulse");
+
+    const logsBPersonal = await httpRequest({
+      port: mtPort,
+      path: "/api/logs?limit=100",
+      headers: { Cookie: cookieB },
+    });
+    assert.equal(logsBPersonal.status, 200);
+    assert(
+      (logsBPersonal.json?.data?.entries ?? []).every((e) => e.source !== "ai_pipe:alpha-ro"),
+      "Team Alpha proxy pulses must be invisible to User B personal workspace",
+    );
+
+    // Revoking PAT immediately yields 401 on Yang proxy (lock-free ArcSwap)
+    const revokePat = await httpRequest({
+      port: mtPort,
+      method: "DELETE",
+      path: `/api/workspaces/${teamWsId}/tokens/${patId}`,
+      headers: { Cookie: cookieA },
+    });
+    assert.equal(revokePat.status, 200, `revoke PAT expected 200, got ${revokePat.status}`);
+
+    const afterRevoke = await httpRequest({
+      port: mtPort,
+      method: "POST",
+      path: "/w/team-alpha/mcp/alpha-ro",
+      headers: patHeaders,
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1104, method: "tools/list", params: {} }),
+    });
+    assert.equal(afterRevoke.status, 401, `revoked PAT must immediately yield 401, got ${afterRevoke.status}`);
+
+    // 11.11 Zero secret leakage in cardo.db (+ WAL), /api/logs, and /api/diagnostics/export
+    const diagTeam = await httpRequest({
+      port: mtPort,
+      path: "/api/diagnostics/export",
+      headers: { Cookie: cookieA, "X-Cardo-Workspace": teamWsId },
+    });
+    assert.equal(diagTeam.status, 200, `/api/diagnostics/export expected 200, got ${diagTeam.status}`);
+    const diagPersonalA = await httpRequest({
+      port: mtPort,
+      path: "/api/diagnostics/export",
+      headers: { Cookie: cookieA },
+    });
+    assert.equal(diagPersonalA.status, 200);
+    const logsPersonalA = await httpRequest({
+      port: mtPort,
+      path: "/api/logs?limit=200",
+      headers: { Cookie: cookieA },
+    });
+    assert.equal(logsPersonalA.status, 200);
+
+    const dbBytes = fs.readFileSync(path.join(mtDataDir, "cardo.db")).toString("latin1");
+    const walPath = path.join(mtDataDir, "cardo.db-wal");
+    const walBytes = fs.existsSync(walPath) ? fs.readFileSync(walPath).toString("latin1") : "";
+    const storageDump = dbBytes + walBytes;
+
+    const mtForbiddenSecrets = [
+      userAPassword,
+      userBPassword,
+      patSecret,
+      patSecret.slice(14),
+      sidA,
+      sidB,
+      sidBLogin,
+      googleSid,
+      githubSid,
+      "cardo_sid_",
+      inviteCode,
+      inviteCode.slice(14),
+      googleClientSecret,
+      githubClientSecret,
+    ];
+
+    for (const secret of mtForbiddenSecrets) {
+      assert(!storageDump.includes(secret), "SECRET LEAK detected in multi-tenant cardo.db / WAL");
+      assert(!alphaLogsResp.text.includes(secret), "SECRET LEAK detected in Team Alpha /api/logs");
+      assert(!logsPersonalA.text.includes(secret), "SECRET LEAK detected in Personal /api/logs");
+      assert(!diagTeam.text.includes(secret), "SECRET LEAK detected in Team Alpha /api/diagnostics/export");
+      assert(!diagPersonalA.text.includes(secret), "SECRET LEAK detected in Personal /api/diagnostics/export");
+    }
+
+    summary.scenarios.s11_multi_tenant_accounts_sso =
+      "PASS (auth_required+401; User A superadmin + User B; login 200/401/429; Google & GitHub OAuth PKCE+/user/emails+CSRF 400; team-alpha invite+join+viewer RBAC 403; cross-tenant 403; PAT /w/team-alpha/mcp prune/403/200/pulse-isolation+instant revoke 401; 0 DB/logs/diag secret leaks)";
+    console.log(
+      `[PASS] Scenario 11 (multi-tenant-accounts-sso): ${summary.scenarios.s11_multi_tenant_accounts_sso}`,
+    );
+  } finally {
+    await terminateProcess(mtProc);
+    await closeServer(mockIdp.server);
+  }
+}
+
 export const SCENARIOS = [
   {
     id: "mcp-pruning",
@@ -1881,5 +2576,10 @@ export const SCENARIOS = [
     id: "self-update",
     title: "Signed Ed25519 delta self-update (cardo & cardo-probe) + live SSE IdleGate deferral + .bak rollback",
     run: scenarioSelfUpdate,
+  },
+  {
+    id: "multi-tenant-accounts-sso",
+    title: "Multi-tenant accounts, Google/GitHub SSO, Workspaces/RBAC, PAT Yang proxy & instant revoke, zero secret leak",
+    run: scenarioMultiTenantAccountsSso,
   },
 ];

@@ -4,6 +4,7 @@
  * - Mock RS256 JWKS server (Amp JWT verification)
  * - Mock `/v1/*` model upstream (alias echo + truncated-body socket drop)
  * - Mock GitHub Releases API + asset server (signed `self-update` verification)
+ * - Mock external OAuth IdP server (Google OIDC + GitHub with `/user/emails` fallback)
  */
 
 import crypto from "node:crypto";
@@ -290,4 +291,179 @@ export function createMockGithubReleasesServer({ repo, tagName, assetDir }) {
       boundPort = port;
     },
   };
+}
+
+export function createMockOAuthIdpServer({
+  googleClientId = "e2e-google-cid",
+  googleClientSecret = "e2e-google-csecret-001",
+  githubClientId = "e2e-github-cid",
+  githubClientSecret = "e2e-github-csecret-001",
+} = {}) {
+  const googleAccessToken = "mock-google-at-e2e-001";
+  const githubAccessToken = "mock-github-at-e2e-002";
+
+  const state = {
+    expectedChallenges: {
+      google: null,
+      github: null,
+    },
+    googleTokenCalls: 0,
+    googleUserinfoCalls: 0,
+    githubTokenCalls: 0,
+    githubUserCalls: 0,
+    githubEmailsCalls: 0,
+    pkceVerified: {
+      google: false,
+      github: false,
+    },
+    setExpectedChallenge(provider, challenge) {
+      this.expectedChallenges[provider] = challenge;
+    },
+  };
+
+  const pkceS256 = (verifier) =>
+    crypto
+      .createHash("sha256")
+      .update(verifier, "utf8")
+      .digest("base64")
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_")
+      .replace(/=+$/g, "");
+
+  const server = http.createServer((req, res) => {
+    const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      const authHeader = String(req.headers["authorization"] ?? "");
+
+      if (req.method === "POST" && parsed.pathname === "/google/token") {
+        state.googleTokenCalls += 1;
+        const params = new URLSearchParams(rawBody);
+        const expectedChal = state.expectedChallenges.google;
+        const verifier = params.get("code_verifier") ?? "";
+        if (
+          params.get("grant_type") !== "authorization_code" ||
+          params.get("client_id") !== googleClientId ||
+          params.get("client_secret") !== googleClientSecret ||
+          !params.get("code") ||
+          !expectedChal ||
+          pkceS256(verifier) !== expectedChal
+        ) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_grant" }));
+          return;
+        }
+        state.pkceVerified.google = true;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            access_token: googleAccessToken,
+            token_type: "Bearer",
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "GET" && parsed.pathname === "/google/userinfo") {
+        state.googleUserinfoCalls += 1;
+        if (authHeader !== `Bearer ${googleAccessToken}`) {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_token" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            sub: "google-e2e-sub-001",
+            email: "google-sso@cardo.example",
+            email_verified: true,
+            name: "Google E2E Pilot",
+            picture: "https://cdn.cardo.example/avatars/google-pilot.png",
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && parsed.pathname === "/github/token") {
+        state.githubTokenCalls += 1;
+        const params = new URLSearchParams(rawBody);
+        const expectedChal = state.expectedChallenges.github;
+        const verifier = params.get("code_verifier") ?? "";
+        if (
+          params.get("grant_type") !== "authorization_code" ||
+          params.get("client_id") !== githubClientId ||
+          params.get("client_secret") !== githubClientSecret ||
+          !params.get("code") ||
+          !expectedChal ||
+          pkceS256(verifier) !== expectedChal
+        ) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "bad_verification_code" }));
+          return;
+        }
+        state.pkceVerified.github = true;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            access_token: githubAccessToken,
+            token_type: "bearer",
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "GET" && parsed.pathname === "/github/user") {
+        state.githubUserCalls += 1;
+        if (authHeader !== `Bearer ${githubAccessToken}`) {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ message: "Bad credentials" }));
+          return;
+        }
+        // Public email intentionally null to exercise `/user/emails` fallback
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: 901234,
+            login: "gh-e2e-dev",
+            name: "GitHub E2E Dev",
+            email: null,
+            avatar_url: "https://avatars.cardo.example/u/901234",
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "GET" && parsed.pathname === "/github/user/emails") {
+        state.githubEmailsCalls += 1;
+        if (authHeader !== `Bearer ${githubAccessToken}`) {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ message: "Bad credentials" }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify([
+            {
+              email: "gh-secondary@cardo.example",
+              primary: false,
+              verified: true,
+            },
+            {
+              email: "gh-primary@cardo.example",
+              primary: true,
+              verified: true,
+            },
+          ]),
+        );
+        return;
+      }
+
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "not_found" }));
+    });
+  });
+
+  return { server, state };
 }

@@ -1465,3 +1465,253 @@ fn outbound_three_lane_classification_and_loopback_proxy_validation() {
     assert_eq!(merged.artifacts[0].platform, "android-aarch64");
     assert_eq!(merged.artifacts[1].platform, "linux-x86_64");
 }
+
+#[test]
+fn accounts_oauth_config_validation_rbac_and_workspace_resources_guardrails() {
+    use cardo_core::config::{
+        AccountsConfig, AiUpstreamConfig, AuthSchemeRequirement, ExternalOAuthKind,
+        ExternalOAuthProviderConfig, IngressRouteConfig, McpProfileConfig, MeshNodeConfig,
+        ModelAliasConfig, PortalGroupConfig, PortalServiceConfig, RegistrationMode,
+        UpstreamAuthMode,
+    };
+    use cardo_core::model::{
+        EndpointKind, ExposureKind, WorkspaceResourcesDoc, WorkspaceRole,
+        validate_workspace_resources,
+    };
+    use std::collections::BTreeMap;
+
+    // 1. AccountsConfig defaults remain backward-compatible
+    let defaults = AccountsConfig::default();
+    assert!(defaults.enabled);
+    assert!(!defaults.require_auth);
+    assert_eq!(defaults.registration_mode, RegistrationMode::Open);
+    assert_eq!(defaults.session_ttl_hours, 168);
+    assert!(defaults.oauth_providers.is_empty());
+
+    // 2. Google & GitHub resolved defaults + OIDC explicit URLs
+    let google = ExternalOAuthProviderConfig {
+        id: "google".to_string(),
+        kind: ExternalOAuthKind::Google,
+        display_name: None,
+        client_id: "example-google-client".to_string(),
+        client_secret_ref: SecretRef::new("env:CARDO_GOOGLE_SECRET"),
+        authorize_url: None,
+        token_url: None,
+        userinfo_url: None,
+        scopes: Vec::new(),
+        proxy_url: Some("http://127.0.0.1:7891".to_string()),
+    };
+    assert_eq!(google.resolved_display_name(), "Google");
+    assert_eq!(
+        google.resolved_authorize_url(),
+        Some("https://accounts.google.com/o/oauth2/v2/auth")
+    );
+    assert_eq!(
+        google.resolved_token_url(),
+        Some("https://oauth2.googleapis.com/token")
+    );
+    assert_eq!(
+        google.resolved_userinfo_url(),
+        Some("https://openidconnect.googleapis.com/v1/userinfo")
+    );
+    assert_eq!(google.resolved_scopes(), vec!["openid", "email", "profile"]);
+
+    let github = ExternalOAuthProviderConfig {
+        id: "github".to_string(),
+        kind: ExternalOAuthKind::Github,
+        display_name: Some("GitHub Enterprise".to_string()),
+        client_id: "example-github-client".to_string(),
+        client_secret_ref: SecretRef::new("file:/run/secrets/github.secret"),
+        authorize_url: None,
+        token_url: None,
+        userinfo_url: None,
+        scopes: Vec::new(),
+        proxy_url: None,
+    };
+    assert_eq!(github.resolved_display_name(), "GitHub Enterprise");
+    assert_eq!(
+        github.resolved_authorize_url(),
+        Some("https://github.com/login/oauth/authorize")
+    );
+    assert_eq!(
+        github.resolved_token_url(),
+        Some("https://github.com/login/oauth/access_token")
+    );
+    assert_eq!(
+        github.resolved_userinfo_url(),
+        Some("https://api.github.com/user")
+    );
+    assert_eq!(github.resolved_scopes(), vec!["read:user", "user:email"]);
+
+    let oidc = ExternalOAuthProviderConfig {
+        id: "corp-oidc".to_string(),
+        kind: ExternalOAuthKind::Oidc,
+        display_name: Some("Corp SSO".to_string()),
+        client_id: "corp-client".to_string(),
+        client_secret_ref: SecretRef::new("env:CARDO_OIDC_SECRET"),
+        authorize_url: Some("https://idp.cardo.example/authorize".to_string()),
+        token_url: Some("https://idp.cardo.example/token".to_string()),
+        userinfo_url: Some("https://idp.cardo.example/userinfo".to_string()),
+        scopes: vec!["openid".to_string(), "email".to_string()],
+        proxy_url: Some("socks5h://127.0.0.1:7891".to_string()),
+    };
+    assert_eq!(
+        oidc.resolved_authorize_url(),
+        Some("https://idp.cardo.example/authorize")
+    );
+
+    let mut valid_cfg = CardoConfig::default();
+    valid_cfg.identity.accounts.require_auth = true;
+    valid_cfg.identity.accounts.public_base_url = Some("https://hub.cardo.example".to_string());
+    valid_cfg.identity.accounts.oauth_providers =
+        vec![google.clone(), github.clone(), oidc.clone()];
+    assert!(valid_cfg.validate().is_ok());
+
+    // 3. Reject plaintext secret, non-loopback proxy, bad slug, duplicate id, missing OIDC URLs
+    let mut bad_secret = valid_cfg.clone();
+    bad_secret.identity.accounts.oauth_providers[0].client_secret_ref =
+        SecretRef::new("raw_plaintext_oauth_secret");
+    assert!(bad_secret.validate().is_err());
+
+    let mut bad_proxy = valid_cfg.clone();
+    bad_proxy.identity.accounts.oauth_providers[0].proxy_url =
+        Some("http://proxy.example.com:7891".to_string());
+    assert!(bad_proxy.validate().is_err());
+
+    let mut bad_slug = valid_cfg.clone();
+    bad_slug.identity.accounts.oauth_providers[0].id = "Bad Slug!".to_string();
+    assert!(bad_slug.validate().is_err());
+
+    let mut dup_provider = valid_cfg.clone();
+    dup_provider
+        .identity
+        .accounts
+        .oauth_providers
+        .push(google.clone());
+    assert!(dup_provider.validate().is_err());
+
+    let mut incomplete_oidc = valid_cfg.clone();
+    incomplete_oidc.identity.accounts.oauth_providers[2].userinfo_url = None;
+    let oidc_report = incomplete_oidc.validate_report();
+    assert!(!oidc_report.valid);
+    assert!(
+        oidc_report
+            .errors
+            .iter()
+            .any(|e| e.contains("userinfo_url") && e.contains("oidc"))
+    );
+
+    let mut zero_ttl = valid_cfg.clone();
+    zero_ttl.identity.accounts.session_ttl_hours = 0;
+    assert!(zero_ttl.validate().is_err());
+
+    // 4. WorkspaceRole RBAC rank & capabilities
+    assert!(WorkspaceRole::Viewer < WorkspaceRole::Member);
+    assert!(WorkspaceRole::Member < WorkspaceRole::Admin);
+    assert!(WorkspaceRole::Admin < WorkspaceRole::Owner);
+    assert!(WorkspaceRole::Owner.can_manage_workspace());
+    assert!(WorkspaceRole::Admin.can_manage_workspace());
+    assert!(!WorkspaceRole::Member.can_manage_workspace());
+    assert!(!WorkspaceRole::Viewer.can_manage_workspace());
+    assert!(WorkspaceRole::Member.can_edit_resources());
+    assert!(!WorkspaceRole::Viewer.can_edit_resources());
+    assert!(WorkspaceRole::Member.can_manage_tokens());
+    assert!(!WorkspaceRole::Viewer.can_manage_tokens());
+    for role in [
+        WorkspaceRole::Owner,
+        WorkspaceRole::Admin,
+        WorkspaceRole::Member,
+        WorkspaceRole::Viewer,
+    ] {
+        assert_eq!(role.as_str().parse::<WorkspaceRole>().unwrap(), role);
+    }
+
+    // 5. WorkspaceResourcesDoc validation
+    let valid_doc = WorkspaceResourcesDoc {
+        portal_groups: vec![PortalGroupConfig {
+            id: "g1".to_string(),
+            title: "Group 1".to_string(),
+            services: vec![PortalServiceConfig {
+                id: "svc1".to_string(),
+                name: "Service 1".to_string(),
+                local_url: Some("http://127.0.0.1:8080".to_string()),
+                tailnet_url: None,
+                public_url: Some("https://app.cardo.example".to_string()),
+                health_url: None,
+                endpoint_id: None,
+                labels: BTreeMap::new(),
+            }],
+        }],
+        ai_upstreams: vec![AiUpstreamConfig {
+            id: "up1".to_string(),
+            kind: EndpointKind::McpUpstream,
+            url: "http://127.0.0.1:14242/mcp".to_string(),
+            auth_mode: UpstreamAuthMode::BearerInject,
+            auth_header: None,
+            auth_secret_ref: Some(SecretRef::new("env:CARDO_WS_UP1")),
+            disable_keepalive: true,
+            timeout_secs: 30,
+        }],
+        mcp_profiles: vec![McpProfileConfig {
+            id: "prof1".to_string(),
+            path: "/mcp/ws/one".to_string(),
+            upstream_id: "up1".to_string(),
+            auth_scheme: AuthSchemeRequirement::StaticBearer,
+            read_only: true,
+            allow_tools: vec!["memory_search".to_string()],
+            deny_tools: Vec::new(),
+            write_tool_prefixes: vec!["write_".to_string()],
+            strip_headers: Vec::new(),
+            inject_headers: BTreeMap::new(),
+            max_response_bytes: Some(65536),
+            rate_limit_rpm: None,
+            resource_name: None,
+            scopes: Vec::new(),
+        }],
+        model_contracts: vec![ModelAliasConfig {
+            alias: "cardo/ws-model".to_string(),
+            upstream_id: "up1".to_string(),
+            upstream_model: "example-v4".to_string(),
+            context_window: 128_000,
+            max_output_tokens: None,
+            allowed_efforts: vec!["low".to_string()],
+            denied_efforts: Vec::new(),
+            rpm_limit: None,
+            daily_budget_usd: None,
+            enabled: true,
+            phase_note: String::new(),
+        }],
+        nodes: vec![MeshNodeConfig {
+            id: "node1".to_string(),
+            display_name: "Node 1".to_string(),
+            role: "edge".to_string(),
+            tailscale_ip: Some("100.64.0.50".to_string()),
+            address: None,
+            expected_services: Vec::new(),
+        }],
+        ingress_routes: vec![IngressRouteConfig {
+            id: "route1".to_string(),
+            host: "ws.cardo.example".to_string(),
+            path_prefix: "/".to_string(),
+            exposure: ExposureKind::CloudflarePublic,
+            auth_mode: AuthSchemeRequirement::AdminSession,
+            target_url: "http://127.0.0.1:18080".to_string(),
+            endpoint_id: None,
+            track: "primary".to_string(),
+        }],
+    };
+    assert!(validate_workspace_resources(&valid_doc).is_empty());
+
+    let mut bad_doc = valid_doc.clone();
+    bad_doc.portal_groups[0].services[0].public_url = Some("javascript:alert(1)".to_string());
+    bad_doc.ai_upstreams[0].auth_secret_ref = Some(SecretRef::new("raw-secret-not-allowed"));
+    bad_doc.mcp_profiles[0].upstream_id = "missing-up".to_string();
+    bad_doc.model_contracts[0].context_window = 0;
+    bad_doc.ingress_routes[0].target_url = "https://user:pass@cardo.example/api".to_string();
+    let errs = validate_workspace_resources(&bad_doc);
+    assert!(errs.iter().any(|e| e.contains("javascript")));
+    assert!(errs.iter().any(|e| e.contains("auth_secret_ref")));
+    assert!(errs.iter().any(|e| e.contains("unknown upstream_id")));
+    assert!(errs.iter().any(|e| e.contains("context_window")));
+    assert!(errs.iter().any(|e| e.contains("plaintext credentials")));
+}

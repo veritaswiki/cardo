@@ -1,7 +1,7 @@
 //! Semantic, bind-host, zero-plaintext, URL, and route-conflict configuration validation.
 
 use super::normalize_route_path;
-use super::schema::CardoConfig;
+use super::schema::{CardoConfig, ExternalOAuthKind};
 use crate::crypto::verify_ed25519_pubkey_hex;
 use crate::redact::compile_extra_patterns;
 use crate::telemetry::is_valid_unit_name;
@@ -89,6 +89,18 @@ fn validate_url_field(raw: &str, field: &str, allowed_schemes: &[&str]) -> Resul
         );
     }
     Ok(())
+}
+
+fn is_valid_oauth_slug(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
 fn validate_loopback_proxy_url(raw: &str, field: &str) -> Result<()> {
@@ -275,6 +287,88 @@ impl CardoConfig {
                 .validate(&format!("identity.static_bearers[{idx}].token_ref"))
             {
                 errors.push(e.to_string());
+            }
+        }
+
+        // 2b. Multi-tenant accounts & external OAuth/OIDC provider guards
+        let accounts = &self.identity.accounts;
+        if accounts.session_ttl_hours == 0 {
+            errors.push("identity.accounts.session_ttl_hours must be > 0".to_string());
+        }
+        if let Some(ref base) = accounts.public_base_url
+            && !base.trim().is_empty()
+            && let Err(e) = validate_url_field(
+                base,
+                "identity.accounts.public_base_url",
+                &["https", "http"],
+            )
+        {
+            errors.push(e.to_string());
+        }
+        let mut oauth_provider_ids = BTreeSet::new();
+        for (idx, provider) in accounts.oauth_providers.iter().enumerate() {
+            let id = provider.id.trim();
+            if id.is_empty() {
+                errors.push(format!(
+                    "identity.accounts.oauth_providers[{idx}].id must not be empty"
+                ));
+            } else if !is_valid_oauth_slug(&provider.id) {
+                errors.push(format!(
+                    "identity.accounts.oauth_providers[{idx}].id '{}' must be a lowercase slug (a-z, 0-9, '-', '_', max 64 chars)",
+                    provider.id
+                ));
+            } else if !oauth_provider_ids.insert(id.to_string()) {
+                errors.push(format!(
+                    "duplicate identity.accounts.oauth_providers id '{id}'"
+                ));
+            }
+            if provider.client_id.trim().is_empty() {
+                errors.push(format!(
+                    "identity.accounts.oauth_providers[{idx}].client_id must not be empty"
+                ));
+            }
+            if let Err(e) = provider.client_secret_ref.validate(&format!(
+                "identity.accounts.oauth_providers[{idx}].client_secret_ref"
+            )) {
+                errors.push(e.to_string());
+            }
+            if let Some(ref proxy) = provider.proxy_url
+                && !proxy.trim().is_empty()
+                && let Err(e) = validate_loopback_proxy_url(
+                    proxy,
+                    &format!("identity.accounts.oauth_providers[{idx}].proxy_url"),
+                )
+            {
+                errors.push(e.to_string());
+            }
+            let url_checks: [(&str, Option<&str>); 3] = [
+                ("authorize_url", provider.authorize_url.as_deref()),
+                ("token_url", provider.token_url.as_deref()),
+                ("userinfo_url", provider.userinfo_url.as_deref()),
+            ];
+            for (field, raw_opt) in url_checks {
+                let non_empty = raw_opt.map(str::trim).filter(|s| !s.is_empty());
+                if let Some(raw_url) = non_empty {
+                    if let Err(e) = validate_url_field(
+                        raw_url,
+                        &format!("identity.accounts.oauth_providers[{idx}].{field}"),
+                        &["https", "http"],
+                    ) {
+                        errors.push(e.to_string());
+                    }
+                } else if provider.kind == ExternalOAuthKind::Oidc {
+                    errors.push(format!(
+                        "identity.accounts.oauth_providers[{idx}].{field} is required when kind is 'oidc'"
+                    ));
+                }
+            }
+            for (sidx, scope) in provider.scopes.iter().enumerate() {
+                let trimmed = scope.trim();
+                if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+                    errors.push(format!(
+                        "identity.accounts.oauth_providers[{idx}].scopes[{sidx}] must be a non-empty scope without whitespace"
+                    ));
+                }
             }
         }
 

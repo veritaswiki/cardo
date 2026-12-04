@@ -247,6 +247,7 @@ impl PortalSlot for DefaultPortal {
             groups,
             modules,
             update,
+            workspace_id: None,
         })
     }
 }

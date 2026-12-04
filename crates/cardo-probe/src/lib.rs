@@ -379,6 +379,7 @@ pub async fn collect_heartbeat(
         disks,
         services,
         timestamp: Utc::now(),
+        workspace_id: None,
     }
 }
 

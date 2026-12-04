@@ -8,7 +8,7 @@
  * temporary directory, NEVER touching any host service or state.
  *
  * Usage:
- *   node scripts/verify-e2e.mjs                                # Run all 10 scenarios
+ *   node scripts/verify-e2e.mjs                                # Run all 11 scenarios
  *   node scripts/verify-e2e.mjs --list                         # List scenario IDs
  *   node scripts/verify-e2e.mjs --scenario v1-models           # Run one scenario
  *   node scripts/verify-e2e.mjs --scenario v1-models,self-update

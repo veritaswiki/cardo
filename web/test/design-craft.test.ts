@@ -176,6 +176,32 @@ describe("Cardo Design Craft Constitution (DESIGN.md)", () => {
       badgeCount,
       `Zero-Pill violation: ${badgeCount} <Badge> usages across views (ceiling 12)`,
     ).toBeLessThanOrEqual(12);
-    expect(fs.existsSync(path.join(WEB_ROOT, "..", "DESIGN.md"))).toBe(true);
+
+    const designDocPath = path.join(WEB_ROOT, "..", "DESIGN.md");
+    expect(fs.existsSync(designDocPath)).toBe(true);
+    const designDoc = fs.readFileSync(designDocPath, "utf8");
+    expect(designDoc).toContain("Auth Gate");
+    expect(designDoc).toContain("Workspace Switcher");
+    expect(designDoc).toContain("Account Drawer");
+
+    // Multi-tenant surfaces maintain Zero-Pill discipline and deterministic entity hooks.
+    const authComponents = [
+      ["AuthGate.tsx", 'data-cardo-entity="auth-gate"'],
+      ["WorkspaceSwitcher.tsx", 'data-cardo-entity="workspace-switcher"'],
+      ["AccountDrawer.tsx", 'entity="account-drawer"'],
+    ] as const;
+    let authBadgeCount = 0;
+    for (const [file, marker] of authComponents) {
+      const src = fs.readFileSync(
+        path.join(SRC_ROOT, "components", file),
+        "utf8",
+      );
+      expect(src, `${file} missing semantic marker ${marker}`).toContain(marker);
+      authBadgeCount += (src.match(/<Badge\b/g) ?? []).length;
+    }
+    expect(
+      authBadgeCount,
+      `Zero-Pill violation in auth components: ${authBadgeCount} <Badge> usages (ceiling 4)`,
+    ).toBeLessThanOrEqual(4);
   });
 });

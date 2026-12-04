@@ -1,30 +1,38 @@
 //! Cardo Microkernel HTTP Router:
 //! - `/healthz` (unauthenticated liveness)
-//! - `/api/*` (4-page desktop console contract + Control plan/apply/rollback + HMAC probe ingest)
+//! - `/api/auth/*` & `/api/workspaces/*` (multi-tenant accounts, Google/GitHub/OIDC SSO, RBAC, invites, PATs, resources)
+//! - `/api/*` (4-page workspace-isolated console contract + Control plan/apply/rollback + HMAC probe ingest)
 //! - `/.well-known/*` & `/oauth/*` (OAuth 2.1 delegated to `IdentitySlot`)
-//! - `/v1/*` (Logical Model Northbound routes delegated to `AiPipeSlot`)
-//! - Dynamic `control_mcp.path` (`/cardo/mcp`) & Virtual MCP Data-Plane profiles (`ArcSwap` live reload!)
-//! - Fail-Closed 404 for unknown reserved API/MCP/OAuth/V1/Control/Well-Known paths
+//! - `/w/{workspace_slug}/{mcp/*,v1/*}` (lock-free multi-tenant Yang routes via `ArcSwap<TenantRouteTable>`)
+//! - `/v1/*` (Logical Model Northbound routes — global or auto-resolved `cardo_pat_`)
+//! - Dynamic `control_mcp.path` (`/cardo/mcp`) & Virtual MCP Data-Plane profiles (`ArcSwap` live reload + auto-resolved `cardo_pat_`)
+//! - Fail-Closed 404 for unknown reserved API/MCP/OAuth/V1/W/Control/Well-Known paths
 //! - Embedded Desktop UI (compile-time gzip-9 + SHA-256 ETag/304 + immutable cache)
 
 mod admin;
+mod auth;
 mod control;
 mod oauth;
 mod probe;
+mod workspaces;
 
 pub use cardo_core::model::{HealthzResponse, ProbeHeartbeatAck, ProbeLogsAck};
 
-use crate::proxy::{handle_mcp_proxy, handle_v1_model_proxy, handle_v1_models};
+use crate::http_util::extract_bearer_token;
+use crate::proxy::{
+    handle_mcp_proxy, handle_pat_auto_mcp_proxy, handle_tenant_mcp_proxy,
+    handle_tenant_v1_model_proxy, handle_tenant_v1_models, handle_v1_model_proxy, handle_v1_models,
+};
 use crate::state::KernelState;
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::header::HeaderValue;
 use axum::http::{HeaderMap, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, get, post};
+use axum::routing::{any, delete, get, patch, post};
 use bytes::Bytes;
 use cardo_core::config::{normalize_route_path_str, path_matches_prefix};
 use cardo_core::model::{ApiEnvelope, ErrorClass};
@@ -34,19 +42,91 @@ use std::sync::Arc;
 
 include!(concat!(env!("OUT_DIR"), "/embedded_ui.rs"));
 
-/// Builds the complete Cardo Axum router backed by lock-free `ArcSwap<RuntimeState>`.
+/// Builds the complete Cardo Axum router backed by lock-free `ArcSwap<RuntimeState>`
+/// and `ArcSwap<TenantRouteTable>`.
 /// Request body size limits are enforced dynamically per-request from live
 /// `rt.config.server.max_request_body_bytes` so hot-reloads take effect immediately.
 pub fn build_router(state: Arc<KernelState>) -> Router {
     Router::new()
         // Liveness probe (unauthenticated)
         .route("/healthz", get(admin::healthz_handler))
-        // Management & 4-page Desktop UI API
+        // Multi-Tenant Auth, Sessions & External SSO (Google / GitHub / OIDC)
+        .route("/api/auth/session", get(auth::api_auth_session_handler))
+        .route("/api/auth/register", post(auth::api_auth_register_handler))
+        .route("/api/auth/login", post(auth::api_auth_login_handler))
+        .route("/api/auth/logout", post(auth::api_auth_logout_handler))
+        .route(
+            "/api/auth/sessions",
+            get(auth::api_auth_sessions_list_handler),
+        )
+        .route(
+            "/api/auth/sessions/{id}",
+            delete(auth::api_auth_sessions_delete_handler),
+        )
+        .route(
+            "/api/auth/oauth/{provider}/start",
+            get(auth::api_auth_oauth_start_handler),
+        )
+        .route(
+            "/api/auth/oauth/{provider}/callback",
+            get(auth::api_auth_oauth_callback_handler),
+        )
+        // Multi-Tenant Workspaces, RBAC Members, Invites, Scoped PATs & Resources
+        .route(
+            "/api/workspaces",
+            get(workspaces::api_workspaces_list_handler)
+                .post(workspaces::api_workspaces_create_handler),
+        )
+        .route(
+            "/api/workspaces/switch",
+            post(workspaces::api_workspaces_switch_body_handler),
+        )
+        .route(
+            "/api/workspaces/join",
+            post(workspaces::api_workspaces_join_handler),
+        )
+        .route(
+            "/api/workspaces/{id}/switch",
+            post(workspaces::api_workspaces_switch_path_handler),
+        )
+        .route(
+            "/api/workspaces/{id}/members",
+            get(workspaces::api_workspace_members_list_handler),
+        )
+        .route(
+            "/api/workspaces/{id}/members/{user_id}",
+            patch(workspaces::api_workspace_member_patch_handler)
+                .delete(workspaces::api_workspace_member_delete_handler),
+        )
+        .route(
+            "/api/workspaces/{id}/invites",
+            get(workspaces::api_workspace_invites_list_handler)
+                .post(workspaces::api_workspace_invites_create_handler),
+        )
+        .route(
+            "/api/workspaces/{id}/tokens",
+            get(workspaces::api_workspace_tokens_list_handler)
+                .post(workspaces::api_workspace_tokens_create_handler),
+        )
+        .route(
+            "/api/workspaces/{id}/tokens/{token_id}",
+            delete(workspaces::api_workspace_tokens_delete_handler),
+        )
+        .route(
+            "/api/workspaces/{id}/resources",
+            get(workspaces::api_workspace_resources_get_handler)
+                .put(workspaces::api_workspace_resources_put_handler),
+        )
+        // Management & 4-page Workspace-Isolated Console API
         .route("/api/hub", get(admin::api_hub_handler))
         .route("/api/network", get(admin::api_network_handler))
         .route("/api/ai-connect", get(admin::api_ai_connect_handler))
         .route("/api/logs", get(admin::api_logs_handler))
         .route("/api/diagnostics", get(admin::api_diagnostics_handler))
+        .route(
+            "/api/diagnostics/export",
+            get(admin::api_diagnostics_handler),
+        )
         .route("/api/modules", get(admin::api_modules_handler))
         .route("/api/outbound", get(admin::api_outbound_handler))
         .route("/api/update/status", get(admin::api_update_status_handler))
@@ -95,7 +175,63 @@ pub fn build_router(state: Arc<KernelState>) -> Router {
         .route("/oauth/token", post(oauth::oauth_delegate_handler))
         .route("/oauth", any(fail_closed_not_found))
         .route("/oauth/{*rest}", any(fail_closed_not_found))
-        // Logical Model Northbound routes
+        // Workspace-scoped lock-free Yang Data-Plane routes (`/w/{workspace_slug}/...`)
+        .route(
+            "/w/{workspace_slug}/v1/models",
+            get(
+                |State(state): State<Arc<KernelState>>,
+                 Path(workspace_slug): Path<String>,
+                 req: Request| {
+                    handle_tenant_v1_models(state, workspace_slug, req)
+                },
+            ),
+        )
+        .route(
+            "/w/{workspace_slug}/v1/chat/completions",
+            post(
+                |State(state): State<Arc<KernelState>>,
+                 Path(workspace_slug): Path<String>,
+                 req: Request| {
+                    handle_tenant_v1_model_proxy(state, workspace_slug, "chat/completions", req)
+                },
+            ),
+        )
+        .route(
+            "/w/{workspace_slug}/v1/responses",
+            post(
+                |State(state): State<Arc<KernelState>>,
+                 Path(workspace_slug): Path<String>,
+                 req: Request| {
+                    handle_tenant_v1_model_proxy(state, workspace_slug, "responses", req)
+                },
+            ),
+        )
+        .route(
+            "/w/{workspace_slug}/mcp",
+            any(
+                |State(state): State<Arc<KernelState>>,
+                 Path(workspace_slug): Path<String>,
+                 req: Request| async move {
+                    let rt = state.runtime.load_full();
+                    handle_tenant_mcp_proxy(state, rt, workspace_slug, "/mcp".to_string(), req)
+                        .await
+                },
+            ),
+        )
+        .route(
+            "/w/{workspace_slug}/mcp/{*rest}",
+            any(
+                |State(state): State<Arc<KernelState>>,
+                 Path((workspace_slug, rest)): Path<(String, String)>,
+                 req: Request| async move {
+                    let rt = state.runtime.load_full();
+                    let inner = format!("/mcp/{}", rest.trim_start_matches('/'));
+                    handle_tenant_mcp_proxy(state, rt, workspace_slug, inner, req).await
+                },
+            ),
+        )
+        .route("/w", any(fail_closed_not_found))
+        // Logical Model Northbound routes (global or auto-resolved `cardo_pat_`)
         .route(
             "/v1/models",
             get(|State(state): State<Arc<KernelState>>, req: Request| handle_v1_models(state, req)),
@@ -144,9 +280,17 @@ async fn security_headers_middleware(req: Request, next: Next) -> Response {
 }
 
 fn is_reserved_non_ui_prefix(path: &str) -> bool {
-    ["/api", "/mcp", "/oauth", "/v1", "/cardo", "/.well-known"]
-        .iter()
-        .any(|prefix| path_matches_prefix(path, prefix))
+    [
+        "/api",
+        "/mcp",
+        "/oauth",
+        "/v1",
+        "/w",
+        "/cardo",
+        "/.well-known",
+    ]
+    .iter()
+    .any(|prefix| path_matches_prefix(path, prefix))
 }
 
 pub(super) async fn fail_closed_not_found() -> impl IntoResponse {
@@ -171,7 +315,19 @@ async fn dynamic_dispatch_or_ui(State(state): State<Arc<KernelState>>, req: Requ
         return control::handle_control_mcp(state, rt, req).await;
     }
 
-    // 2. Dynamic Virtual MCP Data-Plane profiles (hot-reloaded via ArcSwap!)
+    // 2A. Auto-resolved workspace PAT (`cardo_pat_...`) on `/mcp/*` routes (lock-free!)
+    if path_matches_prefix(norm_path, "/mcp")
+        && extract_bearer_token(req.headers()).is_some_and(|t| t.starts_with("cardo_pat_"))
+    {
+        if let Some(resp) =
+            handle_pat_auto_mcp_proxy(Arc::clone(&state), Arc::clone(&rt), req).await
+        {
+            return resp;
+        }
+        return fail_closed_not_found().await.into_response();
+    }
+
+    // 2B. Dynamic global Virtual MCP Data-Plane profiles (hot-reloaded via ArcSwap!)
     if let Some(profile) = rt.modules.ai_pipe().match_profile(norm_path) {
         return handle_mcp_proxy(state, rt, profile, req).await;
     }

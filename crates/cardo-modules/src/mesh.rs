@@ -584,6 +584,7 @@ impl MeshSlot for DefaultMesh {
             nodes,
             ingress_routes,
             tailscale_exposures: ts_exposures,
+            workspace_id: None,
         })
     }
 }
@@ -709,6 +710,7 @@ mod tests {
                 disks: Vec::new(),
                 services: Vec::new(),
                 timestamp: now,
+                workspace_id: None,
             },
             now,
         )
@@ -733,6 +735,7 @@ mod tests {
                 disks: Vec::new(),
                 services: Vec::new(),
                 timestamp: now - ChronoDuration::seconds(300),
+                workspace_id: None,
             },
             now - ChronoDuration::seconds(300),
         )

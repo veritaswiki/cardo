@@ -1,41 +1,33 @@
-//! Logical Model Northbound routes (`/v1/models`, `/v1/chat/completions`, `/v1/responses`).
+//! Logical Model Northbound routes (`/v1/models`, `/v1/chat/completions`, `/v1/responses`)
+//! for both global host config and workspace-scoped `/w/{workspace_slug}/v1/*` + auto-resolved `cardo_pat_`.
 
 use super::{
-    BodyReadError, MAX_NON_STREAM_RESPONSE_BYTES, SseMode, SseStreamSpec, contains_ascii_ci,
-    copy_safe_response_headers, read_non_stream_body_with_timeout, select_upstream_client,
-    stream_sse_response,
+    BodyReadError, MAX_NON_STREAM_RESPONSE_BYTES, PatScopeKind, SseMode, SseStreamSpec,
+    authenticate_tenant_pat, contains_ascii_ci, copy_safe_response_headers,
+    read_non_stream_body_with_timeout, select_upstream_client, stream_sse_response,
 };
 use crate::http_util::{
-    PulseParams, api_err, auth_error_response, build_resource_uri, emit_gateway_pulse,
+    PulseParams, api_err, auth_error_response, build_resource_uri, emit_workspace_pulse,
     headers_to_btreemap, overloaded_503_response, read_body_bounded, scrub_text,
 };
 use crate::state::{KernelState, RuntimeState};
+use crate::tenant::{TenantRuntime, TenantTokenEntry};
 use axum::Json;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::header::{HeaderName, HeaderValue};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use cardo_core::config::normalize_route_path;
+use cardo_core::config::{ModelAliasConfig, normalize_route_path};
 use cardo_core::model::{ErrorClass, Severity, StreamKind};
 use cardo_core::module::{
-    AuthPrincipal, AuthRequest, AuthScheme, ModelRouteDecision, ModelRouteRequest,
+    AiPipeSlot, AuthPrincipal, AuthRequest, AuthScheme, ModelRouteDecision, ModelRouteRequest,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Handles `GET /v1/models` returning enabled logical model contracts.
-pub async fn handle_v1_models(state: Arc<KernelState>, req: Request) -> Response {
-    let rt = state.runtime.load_full();
-    let (parts, _body) = req.into_parts();
-    if let Err(resp) = authenticate_model_request(&state, &rt, &parts).await {
-        return resp;
-    }
-
-    let data: Vec<serde_json::Value> = rt
-        .config
-        .ai_pipe
-        .model_aliases
+fn render_models_list(aliases: &[ModelAliasConfig]) -> Response {
+    let data: Vec<serde_json::Value> = aliases
         .iter()
         .filter(|m| m.enabled)
         .map(|m| {
@@ -60,26 +52,219 @@ pub async fn handle_v1_models(state: Arc<KernelState>, req: Request) -> Response
         .into_response()
 }
 
-/// Handles `POST /v1/chat/completions` and `POST /v1/responses` via `AiPipeSlot::route_model`.
+/// Handles `GET /v1/models` returning enabled logical model contracts (or tenant models when `cardo_pat_` is presented).
+pub async fn handle_v1_models(state: Arc<KernelState>, req: Request) -> Response {
+    let rt = state.runtime.load_full();
+    let (parts, _body) = req.into_parts();
+    let norm_path = normalize_route_path(parts.uri.path());
+
+    match authenticate_tenant_pat(
+        &state,
+        &rt,
+        &parts.headers,
+        None,
+        &norm_path,
+        &norm_path,
+        PatScopeKind::Models,
+    ) {
+        Ok(Some((tenant, _tok))) => return render_models_list(&tenant.resources.model_contracts),
+        Ok(None) => {}
+        Err(resp) => return resp,
+    }
+
+    if let Err(resp) = authenticate_model_request(&state, &rt, &parts).await {
+        return resp;
+    }
+
+    render_models_list(&rt.config.ai_pipe.model_aliases)
+}
+
+/// Handles `GET /w/{workspace_slug}/v1/models` strictly scoped to the requested workspace.
+pub async fn handle_tenant_v1_models(
+    state: Arc<KernelState>,
+    workspace_slug: String,
+    req: Request,
+) -> Response {
+    let rt = state.runtime.load_full();
+    let (parts, _body) = req.into_parts();
+    let full_path = normalize_route_path(parts.uri.path());
+
+    let tenant = {
+        let table = state.tenant_routes.load();
+        table.workspaces_by_slug.get(workspace_slug.trim()).cloned()
+    };
+    let Some(tenant) = tenant else {
+        return api_err(
+            &rt,
+            StatusCode::NOT_FOUND,
+            "workspace_not_found",
+            ErrorClass::None,
+            "workspace not found",
+        );
+    };
+
+    match authenticate_tenant_pat(
+        &state,
+        &rt,
+        &parts.headers,
+        Some(&tenant.workspace_id),
+        "/v1/models",
+        &full_path,
+        PatScopeKind::Models,
+    ) {
+        Ok(Some((resolved, _tok))) => render_models_list(&resolved.resources.model_contracts),
+        Ok(None) => api_err(
+            &rt,
+            StatusCode::UNAUTHORIZED,
+            "auth_denied",
+            ErrorClass::AuthDenied,
+            "workspace API token (cardo_pat_) required",
+        ),
+        Err(resp) => resp,
+    }
+}
+
+/// Handles `POST /v1/chat/completions` and `POST /v1/responses` (global or auto-resolved `cardo_pat_` workspace).
 pub async fn handle_v1_model_proxy(
     state: Arc<KernelState>,
     subpath: &'static str,
     req: Request,
 ) -> Response {
-    let started = Instant::now();
-    let req_id = uuid::Uuid::new_v4().simple().to_string();
     let rt = state.runtime.load_full();
     let (parts, body) = req.into_parts();
+    let norm_path = normalize_route_path(parts.uri.path());
+
+    match authenticate_tenant_pat(
+        &state,
+        &rt,
+        &parts.headers,
+        None,
+        &norm_path,
+        &norm_path,
+        PatScopeKind::Models,
+    ) {
+        Ok(Some((tenant, token))) => {
+            let principal = AuthPrincipal {
+                subject: format!("pat:{}", token.token_id),
+                scheme: AuthScheme::StaticBearer,
+                scopes: token.scopes.clone(),
+                audience: Some(tenant.workspace_id.clone()),
+                client_id: Some(token.token_id.clone()),
+            };
+            return execute_v1_model_proxy(
+                state,
+                rt,
+                Some(tenant),
+                Some(token),
+                principal,
+                subpath,
+                parts,
+                body,
+            )
+            .await;
+        }
+        Ok(None) => {}
+        Err(resp) => return resp,
+    }
 
     let principal = match authenticate_model_request(&state, &rt, &parts).await {
         Ok(p) => p,
         Err(resp) => return resp,
     };
 
+    execute_v1_model_proxy(state, rt, None, None, principal, subpath, parts, body).await
+}
+
+/// Handles `POST /w/{workspace_slug}/v1/{chat/completions,responses}` strictly scoped to the workspace.
+pub async fn handle_tenant_v1_model_proxy(
+    state: Arc<KernelState>,
+    workspace_slug: String,
+    subpath: &'static str,
+    req: Request,
+) -> Response {
+    let rt = state.runtime.load_full();
+    let (parts, body) = req.into_parts();
+    let full_path = normalize_route_path(parts.uri.path());
+    let inner_path = format!("/v1/{subpath}");
+
+    let tenant = {
+        let table = state.tenant_routes.load();
+        table.workspaces_by_slug.get(workspace_slug.trim()).cloned()
+    };
+    let Some(tenant) = tenant else {
+        return api_err(
+            &rt,
+            StatusCode::NOT_FOUND,
+            "workspace_not_found",
+            ErrorClass::None,
+            "workspace not found",
+        );
+    };
+
+    let token = match authenticate_tenant_pat(
+        &state,
+        &rt,
+        &parts.headers,
+        Some(&tenant.workspace_id),
+        &inner_path,
+        &full_path,
+        PatScopeKind::Models,
+    ) {
+        Ok(Some((_resolved, tok))) => tok,
+        Ok(None) => {
+            return api_err(
+                &rt,
+                StatusCode::UNAUTHORIZED,
+                "auth_denied",
+                ErrorClass::AuthDenied,
+                "workspace API token (cardo_pat_) required",
+            );
+        }
+        Err(resp) => return resp,
+    };
+
+    let principal = AuthPrincipal {
+        subject: format!("pat:{}", token.token_id),
+        scheme: AuthScheme::StaticBearer,
+        scopes: token.scopes.clone(),
+        audience: Some(tenant.workspace_id.clone()),
+        client_id: Some(token.token_id.clone()),
+    };
+    execute_v1_model_proxy(
+        state,
+        rt,
+        Some(tenant),
+        Some(token),
+        principal,
+        subpath,
+        parts,
+        body,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_v1_model_proxy(
+    state: Arc<KernelState>,
+    rt: Arc<RuntimeState>,
+    tenant: Option<Arc<TenantRuntime>>,
+    token: Option<TenantTokenEntry>,
+    principal: AuthPrincipal,
+    subpath: &'static str,
+    parts: http::request::Parts,
+    body: Body,
+) -> Response {
+    let started = Instant::now();
+    let req_id = uuid::Uuid::new_v4().simple().to_string();
+    let workspace_id = tenant.as_ref().map(|t| t.workspace_id.clone());
+    let used_token_id = token.as_ref().map(|t| t.token_id.clone());
+
     let Some(stream_guard) = state.try_acquire_stream_guard(&rt) else {
         let summary = format!("POST /v1/{subpath} overloaded (max_inflight_streams reached)");
-        emit_gateway_pulse(
+        emit_workspace_pulse(
             &state,
+            workspace_id,
+            used_token_id,
             PulseParams {
                 req_id: Some(req_id),
                 source: "ai_pipe:models".to_string(),
@@ -148,7 +333,12 @@ pub async fn handle_v1_model_proxy(
         estimated_cost_usd: None,
     };
 
-    match rt.modules.ai_pipe().route_model(&route_req) {
+    let decision = match &tenant {
+        Some(t) => t.ai_pipe.route_model(&route_req),
+        None => rt.modules.ai_pipe().route_model(&route_req),
+    };
+
+    match decision {
         ModelRouteDecision::Deny {
             err_class,
             http_status,
@@ -157,8 +347,10 @@ pub async fn handle_v1_model_proxy(
             let status = StatusCode::from_u16(http_status).unwrap_or(StatusCode::FORBIDDEN);
             let clean_reason = scrub_text(&rt, &reason);
             let summary = format!("POST /v1/{subpath} denied: {clean_reason}");
-            emit_gateway_pulse(
+            emit_workspace_pulse(
                 &state,
+                workspace_id,
+                used_token_id,
                 PulseParams {
                     req_id: Some(req_id),
                     source: "ai_pipe:models".to_string(),
@@ -205,12 +397,15 @@ pub async fn handle_v1_model_proxy(
                 headers.insert(hn, hv);
             }
 
-            let upstream_cfg = rt
-                .config
-                .ai_pipe
-                .upstreams
-                .iter()
-                .find(|u| u.id == upstream_id);
+            let upstream_cfg = match &tenant {
+                Some(t) => t.upstreams_by_id.get(&upstream_id),
+                None => rt
+                    .config
+                    .ai_pipe
+                    .upstreams
+                    .iter()
+                    .find(|u| u.id == upstream_id),
+            };
             let disable_keepalive = upstream_cfg.is_none_or(|u| u.disable_keepalive);
             let upstream_timeout =
                 Duration::from_secs(upstream_cfg.map(|u| u.timeout_secs.max(1)).unwrap_or(120));
@@ -230,8 +425,10 @@ pub async fn handle_v1_model_proxy(
                 Ok(Ok(r)) => r,
                 Ok(Err(_)) => {
                     let summary = format!("POST /v1/{subpath} model upstream unreachable");
-                    emit_gateway_pulse(
+                    emit_workspace_pulse(
                         &state,
+                        workspace_id,
+                        used_token_id,
                         PulseParams {
                             req_id: Some(req_id),
                             source: "ai_pipe:models".to_string(),
@@ -256,8 +453,10 @@ pub async fn handle_v1_model_proxy(
                 }
                 Err(_) => {
                     let summary = format!("POST /v1/{subpath} model upstream timed out");
-                    emit_gateway_pulse(
+                    emit_workspace_pulse(
                         &state,
+                        workspace_id,
+                        used_token_id,
                         PulseParams {
                             req_id: Some(req_id),
                             source: "ai_pipe:models".to_string(),
@@ -302,6 +501,8 @@ pub async fn handle_v1_model_proxy(
                     req_id,
                     source: "ai_pipe:models".to_string(),
                     endpoint_id: Some(upstream_id),
+                    workspace_id,
+                    used_token_id,
                     summary_prefix: format!("POST /v1/{subpath} alias={alias} -> {upstream_model}"),
                     started,
                     ttft_ms,
@@ -322,8 +523,10 @@ pub async fn handle_v1_model_proxy(
                     drop(stream_guard);
                     let summary =
                         format!("POST /v1/{subpath} alias={alias} upstream body read error");
-                    emit_gateway_pulse(
+                    emit_workspace_pulse(
                         &state,
+                        workspace_id,
+                        used_token_id,
                         PulseParams {
                             req_id: Some(req_id),
                             source: "ai_pipe:models".to_string(),
@@ -350,8 +553,10 @@ pub async fn handle_v1_model_proxy(
                     drop(stream_guard);
                     let summary =
                         format!("POST /v1/{subpath} alias={alias} upstream body read timed out");
-                    emit_gateway_pulse(
+                    emit_workspace_pulse(
                         &state,
+                        workspace_id,
+                        used_token_id,
                         PulseParams {
                             req_id: Some(req_id),
                             source: "ai_pipe:models".to_string(),
@@ -382,8 +587,10 @@ pub async fn handle_v1_model_proxy(
                 "POST /v1/{subpath} alias={alias} -> {upstream_model} ({})",
                 status.as_u16()
             );
-            emit_gateway_pulse(
+            emit_workspace_pulse(
                 &state,
+                workspace_id,
+                used_token_id,
                 PulseParams {
                     req_id: Some(req_id),
                     source: "ai_pipe:models".to_string(),
@@ -462,8 +669,10 @@ async fn authenticate_model_request(
         Ok(p) => Ok(p),
         Err(err) => {
             let summary = format!("{} {norm_path} auth denied", parts.method);
-            emit_gateway_pulse(
+            emit_workspace_pulse(
                 state,
+                None,
+                None,
                 PulseParams {
                     req_id: None,
                     source: "ai_pipe:models".to_string(),

@@ -1,5 +1,5 @@
 /**
- * Cardo v0.1.0 locked TypeScript wire contract.
+ * Cardo v0.3.0 locked TypeScript wire contract.
  * 100% aligned with `crates/cardo-core/src/{model,module,config}.rs` (`snake_case` JSON).
  */
 
@@ -204,6 +204,7 @@ export interface HubSnapshot {
   groups: PortalGroupView[];
   modules: ModuleStatusView[];
   update: UpdateStatusView;
+  workspace_id?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -281,6 +282,7 @@ export interface NetworkSnapshot {
   nodes: NodeStatus[];
   ingress_routes: IngressRouteView[];
   tailscale_exposures: TailscaleExposure[];
+  workspace_id?: string | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -345,6 +347,7 @@ export interface AiConnectSnapshot {
   recent_plans: ControlPlanSummary[];
   control_mcp_path: string;
   can_rollback: boolean;
+  workspace_id?: string | null;
 }
 
 export interface ConfigDiffEntry {
@@ -411,6 +414,7 @@ export interface LogEntry {
   total_ms: number | null;
   bytes: number | null;
   message: string;
+  workspace_id?: string | null;
 }
 
 export interface LogQueryParams {
@@ -422,6 +426,7 @@ export interface LogQueryParams {
   keyword?: string;
   since?: string;
   limit?: number;
+  workspace_id?: string;
 }
 
 export interface LogsResponse {
