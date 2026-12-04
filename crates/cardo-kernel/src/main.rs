@@ -181,6 +181,10 @@ struct PackReleaseArgs {
     /// Optional path to 32-byte raw or 64-hex Ed25519 signing seed file (ephemeral key generated if omitted)
     #[arg(long)]
     signing_key_file: Option<PathBuf>,
+
+    /// Merge into an existing `release-manifest.json` in `--out` (for multi-platform CI releases)
+    #[arg(long, default_value_t = false)]
+    merge: bool,
 }
 
 fn load_config(path: Option<&PathBuf>) -> Result<CardoConfig> {
@@ -442,6 +446,7 @@ fn handle_pack_release(args: PackReleaseArgs) -> Result<()> {
         new_bin: args.new,
         out_dir: args.out,
         signing_key_file: args.signing_key_file,
+        merge: args.merge,
     })?;
     println!("{}", serde_json::to_string_pretty(&output)?);
     Ok(())

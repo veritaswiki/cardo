@@ -91,6 +91,66 @@ pub struct SignedReleaseManifest {
     pub deltas: Vec<SignedReleaseDelta>,
 }
 
+/// Merges multiple single-platform `SignedReleaseManifest` values for the same
+/// release version into one deterministic, deduplicated multi-platform manifest.
+pub fn merge_signed_manifests(
+    manifests: &[SignedReleaseManifest],
+) -> Result<SignedReleaseManifest> {
+    let Some(first) = manifests.first() else {
+        bail!("cannot merge an empty slice of release manifests");
+    };
+    let mut merged = SignedReleaseManifest {
+        schema_version: first.schema_version,
+        version: first.version.clone(),
+        tag: first.tag.clone(),
+        published_at: first.published_at,
+        artifacts: Vec::new(),
+        deltas: Vec::new(),
+    };
+    for m in manifests {
+        if m.version != merged.version || m.tag != merged.tag {
+            bail!(
+                "manifest version/tag mismatch during merge: expected {} ({}), got {} ({})",
+                merged.version,
+                merged.tag,
+                m.version,
+                m.tag
+            );
+        }
+        if m.published_at > merged.published_at {
+            merged.published_at = m.published_at;
+        }
+        for art in &m.artifacts {
+            merged.artifacts.retain(|existing| {
+                !(existing.component == art.component && existing.platform == art.platform)
+            });
+            merged.artifacts.push(art.clone());
+        }
+        for delta in &m.deltas {
+            merged.deltas.retain(|existing| {
+                !(existing.component == delta.component
+                    && existing.platform == delta.platform
+                    && existing
+                        .from_sha256
+                        .eq_ignore_ascii_case(&delta.from_sha256))
+            });
+            merged.deltas.push(delta.clone());
+        }
+    }
+    merged.artifacts.sort_by(|a, b| {
+        a.component
+            .cmp(&b.component)
+            .then_with(|| a.platform.cmp(&b.platform))
+    });
+    merged.deltas.sort_by(|a, b| {
+        a.component
+            .cmp(&b.component)
+            .then_with(|| a.platform.cmp(&b.platform))
+            .then_with(|| a.from_version.cmp(&b.from_version))
+    });
+    Ok(merged)
+}
+
 /// Parses a formal stable semantic version (`0.2.0` or `v0.2.0`), rejecting
 /// pre-release identifiers (e.g. `-rc.1`, `-alpha.2`).
 pub fn parse_stable_semver(raw: &str) -> Result<Version> {
@@ -566,6 +626,7 @@ pub fn current_platform() -> Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Ok("linux-x86_64"),
         ("linux", "aarch64") => Ok("linux-aarch64"),
+        ("android", "aarch64") => Ok("android-aarch64"),
         ("macos", "aarch64") => Ok("darwin-aarch64"),
         ("macos", "x86_64") => Ok("darwin-x86_64"),
         (os, arch) => bail!("unsupported platform '{os}-{arch}'"),

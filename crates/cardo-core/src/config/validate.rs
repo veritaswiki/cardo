@@ -5,7 +5,7 @@ use super::schema::CardoConfig;
 use crate::crypto::verify_ed25519_pubkey_hex;
 use crate::redact::compile_extra_patterns;
 use crate::telemetry::is_valid_unit_name;
-use crate::update::parse_hhmm;
+use crate::update::{is_loopback_host, parse_hhmm};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -91,6 +91,27 @@ fn validate_url_field(raw: &str, field: &str, allowed_schemes: &[&str]) -> Resul
     Ok(())
 }
 
+fn validate_loopback_proxy_url(raw: &str, field: &str) -> Result<()> {
+    let allowed = ["http", "https", "socks5", "socks5h"];
+    let parsed = Url::parse(raw.trim()).with_context(|| format!("invalid URL at '{field}'"))?;
+    if !allowed.contains(&parsed.scheme()) {
+        bail!(
+            "unsupported URL scheme '{}' at '{field}' (allowed: {})",
+            parsed.scheme(),
+            allowed.join(", ")
+        );
+    }
+    let Some(host) = parsed.host_str() else {
+        bail!("proxy URL at '{field}' must specify a loopback host");
+    };
+    if !is_loopback_host(host) {
+        bail!(
+            "proxy URL at '{field}' must bind to a loopback host (127.0.0.1, ::1, or localhost); refusing non-loopback host '{host}'"
+        );
+    }
+    Ok(())
+}
+
 impl CardoConfig {
     pub fn validate(&self) -> Result<()> {
         let report = self.validate_report();
@@ -128,6 +149,36 @@ impl CardoConfig {
         }
         if self.server.max_inflight_streams == 0 {
             errors.push("server.max_inflight_streams must be > 0".to_string());
+        }
+
+        // 1b. Outbound 3-lane proxy coexistence guards (strictly loopback-only proxy targets)
+        if let Some(ref ext_proxy) = self.outbound.external_proxy_url
+            && !ext_proxy.trim().is_empty()
+            && let Err(e) = validate_loopback_proxy_url(ext_proxy, "outbound.external_proxy_url")
+        {
+            errors.push(e.to_string());
+        }
+        if let Some(ref ts_proxy) = self.outbound.tailnet_socks_url
+            && !ts_proxy.trim().is_empty()
+            && let Err(e) = validate_loopback_proxy_url(ts_proxy, "outbound.tailnet_socks_url")
+        {
+            errors.push(e.to_string());
+        }
+        for (idx, dom) in self.outbound.tailnet_domains.iter().enumerate() {
+            let trimmed = dom.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+                errors.push(format!(
+                    "outbound.tailnet_domains[{idx}] must be a non-empty domain suffix without whitespace"
+                ));
+            }
+        }
+        for (idx, dom) in self.outbound.bypass_domains.iter().enumerate() {
+            let trimmed = dom.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+                errors.push(format!(
+                    "outbound.bypass_domains[{idx}] must be a non-empty domain suffix without whitespace"
+                ));
+            }
         }
 
         // 2. Identity & SecretRef guards

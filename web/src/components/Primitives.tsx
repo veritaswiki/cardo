@@ -19,6 +19,28 @@ export function StatusDot({
   );
 }
 
+/** Zero-Pill quiet semantic metadata text (replaces decorative capsule pills). */
+export function MetaText({
+  tone = "muted",
+  mono = false,
+  className = "",
+  children,
+}: {
+  tone?: Tone;
+  mono?: boolean;
+  className?: string;
+  children: ComponentChildren;
+}) {
+  return (
+    <span
+      class={`meta-text meta-text-${tone}${mono ? " mono" : ""}${className ? ` ${className}` : ""}`}
+    >
+      {children}
+    </span>
+  );
+}
+
+/** Compact bordered status marker strictly reserved for high-signal policy/HTTP cells. */
 export function Badge({
   tone = "muted",
   mono = false,
@@ -160,6 +182,64 @@ export function InlineErrorBanner({
   );
 }
 
-export function EmptyState({ text }: { text: string }) {
-  return <div class="empty-state">{text}</div>;
+export function EmptyState({
+  text,
+  actionLabel,
+  onAction,
+}: {
+  text: string;
+  actionLabel?: string;
+  onAction?: () => void;
+}) {
+  return (
+    <div class="empty-state">
+      <p class="empty-state-text">{text}</p>
+      {actionLabel && onAction ? (
+        <button type="button" class="btn btn-sm" onClick={onAction}>
+          {actionLabel}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+/** Geometry-matched cold-load skeleton avoiding layout jump across all 4 views. */
+export function ViewSkeleton({
+  variant,
+}: {
+  variant: "hub" | "network" | "ai-connect" | "logs";
+}) {
+  if (variant === "logs") {
+    return (
+      <div class="skeleton-stack" aria-busy="true" aria-label="Loading log stream">
+        <div class="skeleton-bar skeleton-bar-lg" />
+        <div class="skeleton-bar skeleton-bar-row" />
+        <div class="skeleton-bar skeleton-bar-row" />
+        <div class="skeleton-bar skeleton-bar-row" />
+        <div class="skeleton-bar skeleton-bar-row" />
+      </div>
+    );
+  }
+  if (variant === "ai-connect") {
+    return (
+      <div class="skeleton-stack" aria-busy="true" aria-label="Loading AI Connect">
+        <div class="skeleton-bar skeleton-bar-lg" />
+        <div class="skeleton-bar skeleton-bar-lg" />
+      </div>
+    );
+  }
+  return (
+    <div
+      class="skeleton-stack"
+      aria-busy="true"
+      aria-label={variant === "hub" ? "Loading hub state" : "Loading network topology"}
+    >
+      <div class="skeleton-bar skeleton-bar-strip" />
+      <div class="skeleton-grid">
+        <div class="skeleton-bar skeleton-bar-card" />
+        <div class="skeleton-bar skeleton-bar-card" />
+        <div class="skeleton-bar skeleton-bar-card" />
+      </div>
+    </div>
+  );
 }

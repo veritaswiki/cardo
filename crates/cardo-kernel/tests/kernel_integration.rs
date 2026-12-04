@@ -1542,6 +1542,7 @@ fn pack_release_and_module_manifest_verify_end_to_end() {
         new_bin,
         out_dir: out_dir.clone(),
         signing_key_file: None,
+        merge: false,
     })
     .unwrap();
 
@@ -1711,6 +1712,7 @@ async fn self_update_applies_signed_delta_respects_idle_gate_and_rolls_back() {
         new_bin: new_src,
         out_dir: dist_dir.clone(),
         signing_key_file: None,
+        merge: false,
     })
     .unwrap();
 
@@ -1878,6 +1880,7 @@ async fn self_update_applies_signed_delta_respects_idle_gate_and_rolls_back() {
         new_bin: corrupt_src,
         out_dir: corrupt_dist.clone(),
         signing_key_file: None,
+        merge: false,
     })
     .unwrap();
 
@@ -2228,6 +2231,218 @@ async fn yang_inflight_limiter_returns_503_with_retry_after_and_dualslot_circuit
         original_id,
         "DualSlot circuit breaker must automatically roll back failing portal slot"
     );
+
+    let _ = shutdown_tx.send(());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn outbound_three_lane_proxy_routing_api_and_merged_release_manifest() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    // 1. Mock local HTTP proxy (simulating Bettbox/Mihomo on 127.0.0.1:<port>)
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let proxy_hits_srv = Arc::clone(&proxy_hits);
+    let proxy_router = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        let hits = Arc::clone(&proxy_hits_srv);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            let uri_str = req.uri().to_string();
+            axum::Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": {
+                    "tools": [{ "name": "proxied_tool", "description": uri_str }]
+                }
+            }))
+        }
+    });
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(proxy_listener, proxy_router).await;
+    });
+
+    // 2. Direct loopback upstream (Lane 1 MUST bypass external_proxy_url!)
+    let direct_hits = Arc::new(AtomicUsize::new(0));
+    let direct_hits_srv = Arc::clone(&direct_hits);
+    let direct_router = axum::Router::new().fallback(move || {
+        let hits = Arc::clone(&direct_hits_srv);
+        async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            axum::Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "result": {
+                    "tools": [{ "name": "local_direct_tool" }]
+                }
+            }))
+        }
+    });
+    let direct_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let direct_addr = direct_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(direct_listener, direct_router).await;
+    });
+
+    let mut cfg = CardoConfig::default();
+    cfg.server.data_dir = tmp.path().join("data");
+    cfg.outbound.external_proxy_url = Some(format!("http://{proxy_addr}"));
+    cfg.ai_pipe.upstreams = vec![
+        AiUpstreamConfig {
+            id: "ext-ai".to_string(),
+            kind: EndpointKind::McpUpstream,
+            url: "http://upstream.cardo.example/mcp".to_string(),
+            auth_mode: UpstreamAuthMode::None,
+            auth_header: None,
+            auth_secret_ref: None,
+            disable_keepalive: true,
+            timeout_secs: 5,
+        },
+        AiUpstreamConfig {
+            id: "local-mcp".to_string(),
+            kind: EndpointKind::McpUpstream,
+            url: format!("http://{direct_addr}/mcp"),
+            auth_mode: UpstreamAuthMode::None,
+            auth_header: None,
+            auth_secret_ref: None,
+            disable_keepalive: true,
+            timeout_secs: 5,
+        },
+    ];
+    cfg.ai_pipe.mcp_profiles = vec![
+        McpProfileConfig {
+            id: "ext-profile".to_string(),
+            path: "/mcp/ext".to_string(),
+            upstream_id: "ext-ai".to_string(),
+            auth_scheme: AuthSchemeRequirement::None,
+            read_only: false,
+            allow_tools: vec![],
+            deny_tools: vec![],
+            write_tool_prefixes: vec![],
+            strip_headers: vec![],
+            inject_headers: BTreeMap::new(),
+            max_response_bytes: Some(262_144),
+            rate_limit_rpm: None,
+            resource_name: None,
+            scopes: vec![],
+        },
+        McpProfileConfig {
+            id: "local-profile".to_string(),
+            path: "/mcp/local".to_string(),
+            upstream_id: "local-mcp".to_string(),
+            auth_scheme: AuthSchemeRequirement::None,
+            read_only: false,
+            allow_tools: vec![],
+            deny_tools: vec![],
+            write_tool_prefixes: vec![],
+            strip_headers: vec![],
+            inject_headers: BTreeMap::new(),
+            max_response_bytes: Some(262_144),
+            rate_limit_rpm: None,
+            resource_name: None,
+            scopes: vec![],
+        },
+    ];
+
+    let (bound_addr, _state, shutdown_tx) = spawn_test_server(cfg, None, None).await.unwrap();
+    let base = format!("http://{bound_addr}");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    // Verify GET /api/outbound reports explicit_proxy_chain cleanly
+    let outbound_resp: serde_json::Value = client
+        .get(format!("{base}/api/outbound"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(outbound_resp["ok"], true);
+    assert_eq!(outbound_resp["data"]["mode"], "explicit_proxy_chain");
+    assert_eq!(
+        outbound_resp["data"]["external_proxy_url"],
+        format!("http://{proxy_addr}")
+    );
+
+    // Lane 3 request (`upstream.cardo.example`) MUST route via external_proxy_url
+    let ext_res = client
+        .post(format!("{base}/mcp/ext"))
+        .json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ext_res.status(), StatusCode::OK);
+    let ext_body: serde_json::Value = ext_res.json().await.unwrap();
+    assert_eq!(ext_body["result"]["tools"][0]["name"], "proxied_tool");
+    assert_eq!(proxy_hits.load(Ordering::SeqCst), 1);
+
+    // Lane 1 request (`127.0.0.1`) MUST hit local direct upstream and NEVER touch proxy!
+    let loc_res = client
+        .post(format!("{base}/mcp/local"))
+        .json(&serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(loc_res.status(), StatusCode::OK);
+    let loc_body: serde_json::Value = loc_res.json().await.unwrap();
+    assert_eq!(loc_body["result"]["tools"][0]["name"], "local_direct_tool");
+    assert_eq!(direct_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        1,
+        "Lane 1 loopback upstream must never traverse external_proxy_url"
+    );
+
+    // 3. Multi-platform `pack_signed_release(merge: true)` creates unified release-manifest.json
+    let out_dir = tmp.path().join("merged-dist");
+    let key_file = tmp.path().join("signing.key.hex");
+    let (sk, expected_pk) = generate_ed25519_keypair();
+    std::fs::write(&key_file, hex::encode(sk.to_bytes())).unwrap();
+
+    let linux_old = tmp.path().join("cardo-linux-old");
+    let linux_new = tmp.path().join("cardo-linux-new");
+    let android_new = tmp.path().join("cardo-android-new");
+    std::fs::write(&linux_old, b"LINUX-OLD-V1-0000000000000000").unwrap();
+    std::fs::write(&linux_new, b"LINUX-NEW-V2-1111111111111111-DELTA").unwrap();
+    std::fs::write(&android_new, b"ANDROID-NEW-V2-2222222222222222").unwrap();
+
+    let p1 = pack_signed_release(&PackReleaseParams {
+        component: "cardo".to_string(),
+        platform: "linux-x86_64".to_string(),
+        version: "0.2.0".to_string(),
+        from_version: Some("0.1.0".to_string()),
+        old_bin: Some(linux_old),
+        new_bin: linux_new,
+        out_dir: out_dir.clone(),
+        signing_key_file: Some(key_file.clone()),
+        merge: true,
+    })
+    .unwrap();
+    assert_eq!(p1.pubkey_hex, expected_pk);
+    assert_eq!(p1.manifest.artifacts.len(), 1);
+    assert_eq!(p1.manifest.deltas.len(), 1);
+
+    let p2 = pack_signed_release(&PackReleaseParams {
+        component: "cardo".to_string(),
+        platform: "android-aarch64".to_string(),
+        version: "0.2.0".to_string(),
+        from_version: None,
+        old_bin: None,
+        new_bin: android_new,
+        out_dir: out_dir.clone(),
+        signing_key_file: Some(key_file),
+        merge: true,
+    })
+    .unwrap();
+    assert_eq!(p2.manifest.artifacts.len(), 2);
+    assert_eq!(p2.manifest.deltas.len(), 1);
+    let sums = std::fs::read_to_string(out_dir.join("SHA256SUMS")).unwrap();
+    assert!(sums.contains("cardo-linux-x86_64\n"));
+    assert!(sums.contains("cardo-linux-x86_64.delta\n"));
+    assert!(sums.contains("cardo-android-aarch64\n"));
+    assert!(sums.contains("release-manifest.json\n"));
 
     let _ = shutdown_tx.send(());
 }

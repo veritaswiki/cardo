@@ -59,6 +59,14 @@ const SKIP_BINARY_EXTS = new Set([
   ".gz",
   ".tar",
   ".zip",
+  ".apk",
+  ".aab",
+  ".jar",
+  ".jks",
+  ".keystore",
+  ".p12",
+  ".pfx",
+  ".so",
 ]);
 
 const LOCKFILES = new Set(["Cargo.lock", "web/package-lock.json"]);
@@ -317,6 +325,19 @@ export function runStaticGovernanceScan({ rootDir, requireDistFresh = false }) {
       if (content.includes(needle)) {
         findings.push(`${rel}: matched CARDO_SCAN_EXTRA_BLOCKLIST entry in web/dist`);
       }
+    }
+  }
+
+  // 8. Android Plan-2 zero-VPN hard guardrail
+  const androidManifestPath = path.join(rootDir, "android", "app", "src", "main", "AndroidManifest.xml");
+  if (fs.existsSync(androidManifestPath)) {
+    const manifestContent = fs.readFileSync(androidManifestPath, "utf8");
+    const forbiddenVpnPerm = ["BIND_VPN", "SERVICE"].join("_");
+    const forbiddenVpnClass = ["Vpn", "Service"].join("");
+    if (manifestContent.includes(forbiddenVpnPerm) || manifestContent.includes(forbiddenVpnClass)) {
+      findings.push(
+        "android/app/src/main/AndroidManifest.xml: forbidden Android VPN permission or service reference detected",
+      );
     }
   }
 

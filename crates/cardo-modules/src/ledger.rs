@@ -7,6 +7,7 @@ use anyhow::{Result, bail};
 use async_trait::async_trait;
 use cardo_core::CARDO_VERSION;
 use cardo_core::config::{LedgerConfig, resolve_data_path};
+#[cfg_attr(target_os = "android", allow(unused_imports))]
 use cardo_core::exec::run_cmd;
 use cardo_core::model::{
     DiagnosticBundle, ErrorClass, LogEntry, LogQuery, LogsResponse, ProbeLogBatch, Severity,
@@ -16,6 +17,7 @@ use cardo_core::module::{
     Capability, CapabilityGuard, LedgerSlot, ModuleManifest, RuntimeContext, SandboxGuard,
     SlotHealth, VaultRefSlot,
 };
+#[cfg_attr(target_os = "android", allow(unused_imports))]
 use cardo_core::telemetry::is_valid_unit_name;
 use chrono::Utc;
 use std::collections::{BTreeSet, HashSet, VecDeque};
@@ -130,52 +132,59 @@ impl DefaultLedger {
         if !explicitly_requested {
             return Vec::new();
         }
+        #[cfg(target_os = "android")]
+        {
+            let _ = query;
+            return Vec::new();
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let units: Vec<&String> = self
+                .config
+                .allowed_systemd_units
+                .iter()
+                .filter(|u| is_valid_unit_name(u))
+                .filter(|u| query.service.as_deref().is_none_or(|svc| svc == u.as_str()))
+                .collect();
 
-        let units: Vec<&String> = self
-            .config
-            .allowed_systemd_units
-            .iter()
-            .filter(|u| is_valid_unit_name(u))
-            .filter(|u| query.service.as_deref().is_none_or(|svc| svc == u.as_str()))
-            .collect();
-
-        let count_str = query.limit.clamp(10, 200).to_string();
-        let mut out = Vec::new();
-        let now = Utc::now();
-        for unit in units {
-            let args = ["--no-pager", "-n", &count_str, "-u", unit.as_str()];
-            let Ok(res) = run_cmd("journalctl", &args, None, 3).await else {
-                continue;
-            };
-            if res.status_code != 0 {
-                continue;
-            }
-            for (idx, line) in res.stdout.lines().enumerate() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
+            let count_str = query.limit.clamp(10, 200).to_string();
+            let mut out = Vec::new();
+            let now = Utc::now();
+            for unit in units {
+                let args = ["--no-pager", "-n", &count_str, "-u", unit.as_str()];
+                let Ok(res) = run_cmd("journalctl", &args, None, 3).await else {
+                    continue;
+                };
+                if res.status_code != 0 {
                     continue;
                 }
-                let redacted = self.vault.redact_text(trimmed);
-                let severity = Severity::infer_from_log_line(&redacted);
-                out.push(LogEntry {
-                    id: Some((idx + 1) as i64),
-                    ts: now,
-                    req_id: None,
-                    source: format!("systemd:{unit}"),
-                    node_id: Some(self.node_id.clone()),
-                    service: Some(unit.clone()),
-                    kind: StreamKind::SystemdLog,
-                    severity,
-                    status: None,
-                    err_class: ErrorClass::None,
-                    ttft_ms: None,
-                    total_ms: None,
-                    bytes: None,
-                    message: redacted,
-                });
+                for (idx, line) in res.stdout.lines().enumerate() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let redacted = self.vault.redact_text(trimmed);
+                    let severity = Severity::infer_from_log_line(&redacted);
+                    out.push(LogEntry {
+                        id: Some((idx + 1) as i64),
+                        ts: now,
+                        req_id: None,
+                        source: format!("systemd:{unit}"),
+                        node_id: Some(self.node_id.clone()),
+                        service: Some(unit.clone()),
+                        kind: StreamKind::SystemdLog,
+                        severity,
+                        status: None,
+                        err_class: ErrorClass::None,
+                        ttft_ms: None,
+                        total_ms: None,
+                        bytes: None,
+                        message: redacted,
+                    });
+                }
             }
+            out
         }
-        out
     }
 }
 

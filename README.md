@@ -14,7 +14,7 @@
 - **对人**：把每天要打开的十几个网站、项目、AI 工具与多台服务器收口到**一个极度克制精美的枢纽站点**，并统一接管所有服务的脱敏日志。
 - **对所有 Agent**：无论是当前还是未来的任意 Agent，只需连接 **Cardo 一个入口**，即可按声明式法则接入被授权的 MCP 工具、模型北向契约、网络拓扑与全服务诊断日志。
 
-> 初期聚焦桌面端个人所有网络、运维与 AI 基础设施管理，**不延伸至手机端**。
+> 支持 **Linux (`x86_64`)**、**macOS (`aarch64` / `x86_64`)** 与 **Android (`aarch64` 方案二：零 `VpnService` 本机 `127.0.0.1` 回环引擎 + 三车道出站路由，原生与 Bettbox / Mihomo / sing-box 共存)**。
 
 ### Why — 为什么必须做？它解决什么真实痛点？
 1. **十几个站点割裂**：每个重度使用 AI 的人每天都要在 Cloudflare、Tailscale、模型网关、双记忆服务、业务项目、VPS 终端之间反复切换。
@@ -43,9 +43,10 @@ Cardo 以《周易》「一生二，二生三，八卦定方位，三生万物�
 ## 核心文档导航
 
 - 完整架构规范与每模块/每页面「解决什么问题」对照：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- 前端顶级审美设计宪法与组件工艺约束：[DESIGN.md](DESIGN.md)
 - 分阶段工程实施与蜂群并行开发计划：[docs/PLAN.md](docs/PLAN.md)
 - 仓库工程纪律与自动化门禁：[AGENTS.md](AGENTS.md)
-- 脱敏配置模板：`cardo.example.yaml`（由 Phase 1 生成）
+- 脱敏配置模板：[cardo.example.yaml](cardo.example.yaml)
 
 ---
 

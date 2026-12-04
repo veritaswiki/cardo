@@ -134,6 +134,7 @@ impl FromStr for UpstreamAuthMode {
 pub struct CardoConfig {
     pub version: u32,
     pub server: ServerConfig,
+    pub outbound: OutboundConfig,
     pub identity: IdentityConfig,
     pub vault: VaultConfig,
     pub ingress: IngressConfig,
@@ -150,6 +151,7 @@ impl Default for CardoConfig {
         Self {
             version: 1,
             server: ServerConfig::default(),
+            outbound: OutboundConfig::default(),
             identity: IdentityConfig::default(),
             vault: VaultConfig::default(),
             ingress: IngressConfig::default(),
@@ -161,6 +163,144 @@ impl Default for CardoConfig {
             update: UpdateConfig::default(),
         }
     }
+}
+
+/// Deterministic 3-lane outbound routing classification for zero-conflict
+/// coexistence with mobile/desktop VPN & proxy clients (e.g. Bettbox/Mihomo/Surge).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundLane {
+    /// Lane 1: Loopback (`127.0.0.1`, `::1`, `localhost`) and RFC1918/ULA LAN direct.
+    LoopbackOrLan,
+    /// Lane 2: Tailscale CGNAT (`100.64.0.0/10`), Tailscale IPv6 (`fd7a:115c:a1e0::/48`),
+    /// and configured Tailnet domains (e.g. `.ts.net`).
+    Tailnet,
+    /// Lane 3: Public internet / external AI upstreams / GitHub Release checks.
+    External,
+}
+
+impl OutboundLane {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::LoopbackOrLan => "loopback_or_lan",
+            Self::Tailnet => "tailnet",
+            Self::External => "external",
+        }
+    }
+}
+
+/// Declarative 3-lane outbound proxy routing configuration.
+///
+/// Enables Android Plan-2 coexistence (zero `VpnService`): Cardo binds only to
+/// `127.0.0.1` and splits outbound requests deterministically across:
+/// - Lane 1 (`LoopbackOrLan`): always direct (`no_proxy`), zero loop risk;
+/// - Lane 2 (`Tailnet`): optional loopback SOCKS5/HTTP userspace `tsnet` bridge;
+/// - Lane 3 (`External`): optional loopback proxy (e.g. Bettbox/Mihomo `127.0.0.1:7890`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "snake_case")]
+pub struct OutboundConfig {
+    /// Optional loopback proxy URL (`socks5h://`, `socks5://`, `http://`, `https://`)
+    /// for Lane 3 (`External`) traffic. Restricted to loopback hosts (fail-closed).
+    pub external_proxy_url: Option<String>,
+    /// Optional loopback proxy URL for Lane 2 (`Tailnet`) traffic (e.g. userspace `tsnet`).
+    /// Restricted to loopback hosts (fail-closed).
+    pub tailnet_socks_url: Option<String>,
+    /// Domain suffixes routed via Lane 2 (`Tailnet`). Defaults to `[".ts.net"]`.
+    pub tailnet_domains: Vec<String>,
+    /// Domain suffixes always routed via Lane 1 (`LoopbackOrLan`) direct.
+    pub bypass_domains: Vec<String>,
+}
+
+impl Default for OutboundConfig {
+    fn default() -> Self {
+        Self {
+            external_proxy_url: None,
+            tailnet_socks_url: None,
+            tailnet_domains: vec![".ts.net".to_string()],
+            bypass_domains: vec![".local".to_string(), ".internal".to_string()],
+        }
+    }
+}
+
+fn domain_matches_suffix(host_lower: &str, suffix: &str) -> bool {
+    let clean = suffix.trim().to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    if let Some(bare) = clean.strip_prefix('.') {
+        host_lower == bare || host_lower.ends_with(&clean)
+    } else {
+        host_lower == clean
+            || (host_lower.ends_with(&clean)
+                && host_lower
+                    .as_bytes()
+                    .get(host_lower.len().saturating_sub(clean.len() + 1))
+                    == Some(&b'.'))
+    }
+}
+
+/// Classifies an outbound target URL into one of Cardo's 3 deterministic lanes:
+/// `LoopbackOrLan`, `Tailnet`, or `External`.
+pub fn classify_outbound_lane(target_url: &str, cfg: &OutboundConfig) -> OutboundLane {
+    let Ok(parsed) = url::Url::parse(target_url.trim()) else {
+        return OutboundLane::External;
+    };
+    let Some(raw_host) = parsed.host_str() else {
+        return OutboundLane::External;
+    };
+    let clean = raw_host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw_host.trim());
+    let host_lower = clean.to_ascii_lowercase();
+
+    if let Ok(ip) = host_lower.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                let octets = v4.octets();
+                if v4.is_loopback() || v4.is_private() || v4.is_link_local() {
+                    OutboundLane::LoopbackOrLan
+                } else if octets[0] == 100 && (octets[1] & 0b1100_0000) == 64 {
+                    OutboundLane::Tailnet
+                } else {
+                    OutboundLane::External
+                }
+            }
+            std::net::IpAddr::V6(v6) => {
+                let seg = v6.segments();
+                if v6.is_loopback() || (seg[0] & 0xffc0) == 0xfe80 {
+                    OutboundLane::LoopbackOrLan
+                } else if seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0 {
+                    OutboundLane::Tailnet
+                } else if (seg[0] & 0xfe00) == 0xfc00 {
+                    OutboundLane::LoopbackOrLan
+                } else {
+                    OutboundLane::External
+                }
+            }
+        };
+    }
+
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || cfg
+            .bypass_domains
+            .iter()
+            .any(|s| domain_matches_suffix(&host_lower, s))
+    {
+        return OutboundLane::LoopbackOrLan;
+    }
+
+    if cfg
+        .tailnet_domains
+        .iter()
+        .any(|s| domain_matches_suffix(&host_lower, s))
+    {
+        return OutboundLane::Tailnet;
+    }
+
+    OutboundLane::External
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

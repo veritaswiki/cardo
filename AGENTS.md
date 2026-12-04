@@ -11,8 +11,8 @@
    - 严禁 `std::process::Command::new` / `tokio::process::Command::new` 直调与任何 `sh -c` 拼接，所有外部命令必须经 `cardo_core::exec::run_cmd`（argv 数组 + 白名单 + 硬超时）；
    - 严禁将真实邮箱、个人真名、私有真实 IP、API Key、Token、Passphrase、Cookie 写入仓库代码、测试或文档；测试样例统一使用 RFC 2606 域名（`example.com` / `cardo.example`）与 `100.64.x.x` / `127.0.0.1`；
    - 运行时数据目录 `0700`、敏感状态与密钥引用文件 `0600`；全链路日志与错误返回必须经过 `cardo_core::redact`。
-4. **严格边界**：初期**不做手机端**；不重造 Tailscale 传输层；不复刻 Cloudflare 控制台；不在 Cardo 内建密码库或模型渠道抓取；`norma.wiki` 不得与本项目绑定。
-5. **UI 克制门禁**：桌面端严格限制为 **4 个核心页面**（`Hub` / `Network` / `AI Connect` / `Logs`），零外部 CDN、零 `transition: all`、零静态装饰性废话与卡片套卡片，每个视图文件互不直接 import，锁死 `cardo-core` 契约类型。
+4. **严格边界**：安卓端严格限定为**方案二零 `VpnService` 本机回环（`127.0.0.1`）+ 三车道出站路由**架构（严禁申请 `BIND_VPN_SERVICE` 抢占手机代理 TUN）；不重造 Tailscale 传输层或代理内核；不复刻 Cloudflare 控制台；不在 Cardo 内建密码库或模型渠道抓取；`norma.wiki` 不得与本项目绑定。
+5. **UI 克制与顶级工艺门禁**：桌面与移动端严格限制为 **4 个核心页面**（`Hub` / `Network` / `AI Connect` / `Logs`），遵循 [DESIGN.md](DESIGN.md) 六大设计宪法（零外部 CDN、零 `transition: all`、零 `!important`、零 `100vh`、零 `< 11px` 微字、Zero-Pill 元数据、WCAG AA ≥ 4.5:1、Emil Kowalski 物理动效、`@media (hover: hover)` 与移动端 11 项原生感），每个视图文件互不直接 import，锁死 `cardo-core` 契约类型并通过 `web/test/design-craft.test.ts` 与 `web/test/guardrails.test.ts`。
 
 ## 架构不变量（一二三八卦）
 

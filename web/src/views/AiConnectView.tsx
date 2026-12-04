@@ -26,9 +26,11 @@ import {
   EmptyState,
   InlineBanner,
   InlineErrorBanner,
+  MetaText,
   MicroBar,
   SectionHeader,
   StatusDot,
+  ViewSkeleton,
 } from "../components/Primitives.tsx";
 import {
   formatBytes,
@@ -354,9 +356,15 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
   if (!snapshot) {
     return (
       <div class="view-stack" data-cardo-view="ai-connect">
-        <EmptyState
-          text={loading ? "Loading AI Connect policies..." : "No AI Connect snapshot available."}
-        />
+        {loading ? (
+          <ViewSkeleton variant="ai-connect" />
+        ) : (
+          <EmptyState
+            text="No AI Connect snapshot available."
+            actionLabel="Retry"
+            onAction={reload}
+          />
+        )}
       </div>
     );
   }
@@ -424,7 +432,7 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                       data-cardo-id={prof.id}
                       data-cardo-health={prof.health}
                     >
-                      <td>
+                      <td data-label="Profile & Path">
                         <div class="cell-stack">
                           <span class="entity-head">
                             <StatusDot
@@ -436,17 +444,15 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                           <span class="cell-sub mono">{prof.path}</span>
                         </div>
                       </td>
-                      <td>
+                      <td data-label="Upstream / Auth">
                         <div class="cell-stack">
                           <span class="mono">{prof.upstream_id}</span>
-                          <div>
-                            <Badge tone="muted" mono>
-                              {prof.auth_scheme}
-                            </Badge>
-                          </div>
+                          <MetaText tone="muted" mono>
+                            {prof.auth_scheme}
+                          </MetaText>
                         </div>
                       </td>
-                      <td>
+                      <td data-label="Tool Pruning">
                         <div class="cell-stack">
                           <div class="cell-inline mono num">
                             <span class="cell-primary">
@@ -467,12 +473,12 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                               />
                             </div>
                           ) : null}
-                          <span class="cell-sub mono num">
+                          <span class="cell-sub mono num nowrap">
                             allow {prof.allow_tools.length} · deny {prof.deny_tools.length}
                           </span>
                         </div>
                       </td>
-                      <td>
+                      <td data-label="Guardrails">
                         <div class="cell-inline">
                           {prof.read_only ? (
                             <Badge tone="ok">
@@ -482,15 +488,15 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                           ) : (
                             <Badge tone="warn">Read / Write</Badge>
                           )}
-                          <Badge tone="muted" mono>
+                          <MetaText tone="muted" mono>
                             max {formatBytes(prof.max_response_bytes)}
-                          </Badge>
+                          </MetaText>
                         </div>
                       </td>
-                      <td>
+                      <td data-label="Headers">
                         <div class="tag-list">
                           {prof.strip_headers.map((hdr) => (
-                            <Badge
+                            <MetaText
                               key={hdr}
                               tone={
                                 hdr.toLowerCase() === "x-nmem-space-protocol"
@@ -500,12 +506,12 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                               mono
                             >
                               strip:{hdr}
-                            </Badge>
+                            </MetaText>
                           ))}
                           {injectedKeys.map((k) => (
-                            <Badge key={`inj-${k}`} tone="accent" mono>
+                            <MetaText key={`inj-${k}`} tone="accent" mono>
                               +{k}
-                            </Badge>
+                            </MetaText>
                           ))}
                           {prof.strip_headers.length === 0 &&
                           injectedKeys.length === 0 ? (
@@ -548,7 +554,7 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                     data-cardo-id={mc.alias}
                     data-cardo-health={mc.enabled ? "healthy" : "unknown"}
                   >
-                    <td>
+                    <td data-label="Logical Alias">
                       <div class="cell-stack">
                         <span class="entity-head">
                           <StatusDot
@@ -558,31 +564,32 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                           <span class="mono cell-primary nowrap">{mc.alias}</span>
                         </span>
                         {!mc.enabled ? (
-                          <div>
-                            <Badge tone="muted">Disabled</Badge>
-                          </div>
+                          <MetaText tone="muted">Disabled</MetaText>
                         ) : null}
                       </div>
                     </td>
-                    <td class="mono">
-                      <span>{mc.upstream_id}</span>
-                      <span class="flow-arrow" aria-hidden="true">
-                        →
-                      </span>
-                      <span class="cell-primary">{mc.upstream_model}</span>
-                    </td>
-                    <td class="mono num">
-                      <span class="cell-primary">
-                        {formatContextWindow(mc.context_window)}
-                      </span>
-                      {mc.max_output_tokens !== null ? (
-                        <span class="cell-sub">
-                          {" "}
-                          / out {formatContextWindow(mc.max_output_tokens)}
+                    <td class="mono" data-label="Upstream Target">
+                      <span class="cell-inline">
+                        <span>{mc.upstream_id}</span>
+                        <span class="flow-arrow" aria-hidden="true">
+                          →
                         </span>
-                      ) : null}
+                        <span class="cell-primary">{mc.upstream_model}</span>
+                      </span>
                     </td>
-                    <td>
+                    <td class="mono num" data-label="Context / Max Out">
+                      <span class="cell-inline">
+                        <span class="cell-primary">
+                          {formatContextWindow(mc.context_window)}
+                        </span>
+                        {mc.max_output_tokens !== null ? (
+                          <span class="cell-sub">
+                            / out {formatContextWindow(mc.max_output_tokens)}
+                          </span>
+                        ) : null}
+                      </span>
+                    </td>
+                    <td data-label="Effort Policy">
                       <div class="effort-stack">
                         {mc.allowed_efforts.length > 0 ? (
                           <div class="tag-list">
@@ -609,7 +616,7 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                         ) : null}
                       </div>
                     </td>
-                    <td class="mono num">
+                    <td class="mono num" data-label="Rate & Budget">
                       <div class="cell-inline">
                         <span>
                           {mc.rpm_limit !== null ? `${mc.rpm_limit} RPM` : "—"}
@@ -622,7 +629,7 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                         </span>
                       </div>
                     </td>
-                    <td class="cell-sub">{mc.phase_note || "—"}</td>
+                    <td class="cell-sub" data-label="Phase Note">{mc.phase_note || "—"}</td>
                   </tr>
                 ))}
               </tbody>
@@ -689,9 +696,12 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                 {activeSnippet ? (
                   <>
                     <div class="cell-inline">
-                      <Badge tone="accent" mono>
+                      <MetaText tone="accent" mono>
                         {activeSnippet.transport}
-                      </Badge>
+                      </MetaText>
+                      <span class="cell-sub" aria-hidden="true">
+                        ·
+                      </span>
                       <span class="cell-sub mono">
                         {activeSnippet.endpoint_url}
                       </span>
@@ -716,9 +726,12 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
             <div class="pane-head">
               <div class="cell-inline">
                 <h3 class="pane-title">Cardo MCP Control</h3>
-                <Badge tone="muted" mono>
+                <span class="cell-sub" aria-hidden="true">
+                  ·
+                </span>
+                <MetaText tone="muted" mono>
                   {snapshot.control_mcp_path}
-                </Badge>
+                </MetaText>
               </div>
               <div class="section-actions">
                 <button
@@ -790,7 +803,7 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                         data-cardo-id={plan.plan_id}
                         data-cardo-severity={planSeverity(plan.status)}
                       >
-                        <td>
+                        <td data-label="Plan">
                           <div class="cell-stack">
                             <span class="mono num cell-primary">
                               {plan.plan_id}
@@ -798,16 +811,16 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
                             <span class="cell-sub">{plan.summary}</span>
                           </div>
                         </td>
-                        <td>
+                        <td data-label="Status">
                           <Badge tone={planStatusTone(plan.status)} mono>
                             {plan.status}
                           </Badge>
                         </td>
-                        <td class="mono num">
+                        <td class="mono num nowrap" data-label="Diff">
                           +{plan.added_count} ~{plan.changed_count} -
                           {plan.removed_count}
                         </td>
-                        <td>
+                        <td data-label="SHA / Time">
                           <div class="cell-stack mono">
                             <span>{formatShortSha(plan.config_sha256)}</span>
                             <span class="cell-sub">

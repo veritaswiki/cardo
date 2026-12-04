@@ -8,10 +8,12 @@ import {
   streamKindLabel,
 } from "../lib/format.ts";
 import type { LogEntry } from "../types/cardo.ts";
-import { Badge, StatusDot } from "./Primitives.tsx";
+import { Badge, MetaText, StatusDot } from "./Primitives.tsx";
 
 export const VIRTUAL_LOG_ROW_HEIGHT = 54;
+export const VIRTUAL_LOG_ROW_HEIGHT_MOBILE = 92;
 export const VIRTUAL_LOG_OVERSCAN = 6;
+const MOBILE_LOG_MEDIA_QUERY = "(max-width: 768px)";
 const DEFAULT_VIEWPORT_HEIGHT = 560;
 const COLUMNS = [
   "Time",
@@ -122,11 +124,38 @@ function statusTone(status: number): "ok" | "warn" | "crit" | "muted" {
   return status >= 200 && status < 300 ? "ok" : "muted";
 }
 
-export function VirtualLogList({ entries }: { entries: readonly LogEntry[] }) {
+function detectMobileViewport(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia(MOBILE_LOG_MEDIA_QUERY).matches;
+}
+
+export function VirtualLogList({
+  entries,
+  onSelectEntry,
+}: {
+  entries: readonly LogEntry[];
+  onSelectEntry?: (entry: LogEntry) => void;
+}) {
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(DEFAULT_VIEWPORT_HEIGHT);
+  const [isMobile, setIsMobile] = useState<boolean>(detectMobileViewport);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return undefined;
+    }
+    const mq = window.matchMedia(MOBILE_LOG_MEDIA_QUERY);
+    const update = () => setIsMobile(mq.matches);
+    update();
+    mq.addEventListener("change", update);
+    return () => mq.removeEventListener("change", update);
+  }, []);
+
+  const rowHeight = isMobile ? VIRTUAL_LOG_ROW_HEIGHT_MOBILE : VIRTUAL_LOG_ROW_HEIGHT;
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -150,12 +179,12 @@ export function VirtualLogList({ entries }: { entries: readonly LogEntry[] }) {
   useEffect(() => {
     const el = viewportRef.current;
     if (!el) return;
-    const maxScroll = Math.max(0, entries.length * VIRTUAL_LOG_ROW_HEIGHT - viewportHeight);
+    const maxScroll = Math.max(0, entries.length * rowHeight - viewportHeight);
     if (el.scrollTop > maxScroll) {
       el.scrollTop = maxScroll;
       setScrollTop(maxScroll);
     }
-  }, [entries.length, viewportHeight]);
+  }, [entries.length, viewportHeight, rowHeight]);
 
   const handleScroll = useCallback(() => {
     if (rafRef.current !== null) return;
@@ -167,7 +196,7 @@ export function VirtualLogList({ entries }: { entries: readonly LogEntry[] }) {
 
   const win = computeVirtualWindow({
     totalCount: entries.length,
-    rowHeight: VIRTUAL_LOG_ROW_HEIGHT,
+    rowHeight,
     viewportHeight,
     scrollTop,
   });
@@ -206,19 +235,31 @@ export function VirtualLogList({ entries }: { entries: readonly LogEntry[] }) {
               return (
                 <div
                   key={entry.id ?? `${entry.ts}-${entry.req_id ?? absIdx}`}
-                  class={`vlog-row${tone === "crit" ? " log-row-crit" : tone === "warn" ? " log-row-warn" : ""}`}
+                  class={`vlog-row${onSelectEntry ? " vlog-row-clickable" : ""}${tone === "crit" ? " log-row-crit" : tone === "warn" ? " log-row-warn" : ""}`}
                   role="row"
+                  tabIndex={onSelectEntry ? 0 : undefined}
                   aria-rowindex={absIdx + 1}
                   data-cardo-entity="log"
                   data-cardo-id={String(entry.id ?? entry.req_id ?? absIdx)}
                   data-cardo-severity={entry.severity}
                   data-cardo-err-class={entry.err_class}
+                  onClick={onSelectEntry ? () => onSelectEntry(entry) : undefined}
+                  onKeyDown={
+                    onSelectEntry
+                      ? (e) => {
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            onSelectEntry(entry);
+                          }
+                        }
+                      : undefined
+                  }
                 >
-                  <div class="vlog-cell num" role="cell" title={entry.ts}>
+                  <div class="vlog-cell vlog-cell-time num" role="cell" title={entry.ts}>
                     {formatTimestampShort(entry.ts)}
                   </div>
 
-                  <div class="vlog-cell" role="cell">
+                  <div class="vlog-cell vlog-cell-source" role="cell">
                     <div class="cell-stack">
                       <div class="cell-inline">
                         <StatusDot tone={tone} label={`Severity: ${entry.severity}`} />
@@ -228,13 +269,13 @@ export function VirtualLogList({ entries }: { entries: readonly LogEntry[] }) {
                     </div>
                   </div>
 
-                  <div class="vlog-cell" role="cell">
-                    <Badge tone="muted" mono>
+                  <div class="vlog-cell vlog-cell-kind" role="cell">
+                    <MetaText tone="muted" mono>
                       {streamKindLabel(entry.kind)}
-                    </Badge>
+                    </MetaText>
                   </div>
 
-                  <div class="vlog-cell" role="cell">
+                  <div class="vlog-cell vlog-cell-status" role="cell">
                     <div class="vlog-status">
                       {entry.status !== null ? (
                         <Badge tone={statusTone(entry.status)} mono>
@@ -251,7 +292,7 @@ export function VirtualLogList({ entries }: { entries: readonly LogEntry[] }) {
                     </div>
                   </div>
 
-                  <div class="vlog-cell num" role="cell">
+                  <div class="vlog-cell vlog-cell-metrics num" role="cell">
                     {entry.ttft_ms !== null ||
                     entry.total_ms !== null ||
                     entry.bytes !== null ? (
@@ -281,7 +322,7 @@ export function VirtualLogList({ entries }: { entries: readonly LogEntry[] }) {
                   </div>
 
                   <div
-                    class="vlog-cell log-msg"
+                    class="vlog-cell vlog-cell-msg log-msg"
                     role="cell"
                     title={
                       entry.req_id ? `${entry.message} [${entry.req_id}]` : entry.message

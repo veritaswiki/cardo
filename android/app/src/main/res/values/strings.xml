@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Cardo</string>
+    <string name="notif_channel_name">Cardo Local Engine</string>
+    <string name="notif_channel_desc">Keeps the local 127.0.0.1 Cardo microkernel running in the background.</string>
+</resources>

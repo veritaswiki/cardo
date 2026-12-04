@@ -61,3 +61,77 @@ jobs:
       - name: Run real-process offline E2E harness (Linux)
         if: matrix.run_e2e
         run: node scripts/verify-e2e.mjs
+
+  verify-android:
+    name: Android aarch64 (Zero-VPN APK check)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build embedded web UI
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-android-aarch64
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Compile Android Rust binary & debug APK (zero-VPN verification)
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK/cmdline-tools" -name sdkmanager 2>/dev/null | head -n1 || true)"
+          if [ ! -d "$SDK/platforms/android-35" ] || [ ! -d "$SDK/build-tools/35.0.0" ]; then
+            yes | "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" >/dev/null
+          fi
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            NDK="$(find "$SDK/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n1 || true)"
+          fi
+          if [ -z "$NDK" ] || [ ! -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            yes | "$SDKMANAGER" "ndk;27.2.12479018" >/dev/null
+            NDK="$SDK/ndk/27.2.12479018"
+          fi
+          NDK_BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export PATH="$NDK_BIN:$PATH"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android28-clang"
+          export CXX_aarch64_linux_android="$NDK_BIN/aarch64-linux-android28-clang++"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          export RANLIB_aarch64_linux_android="$NDK_BIN/llvm-ranlib"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android28-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$NDK_BIN/llvm-ar"
+          cargo build --release --locked --bin cardo --target aarch64-linux-android
+
+          mkdir -p android/app/src/main/jniLibs/arm64-v8a
+          cp target/aarch64-linux-android/release/cardo android/app/src/main/jniLibs/arm64-v8a/libcardo_bin.so
+          chmod +x android/app/src/main/jniLibs/arm64-v8a/libcardo_bin.so
+          export ANDROID_HOME="$SDK"
+          gradle -p android assembleDebug --no-daemon
+
+          PERMS="$("$SDK/build-tools/35.0.0/aapt2" dump permissions android/app/build/outputs/apk/debug/app-debug.apk)"
+          echo "$PERMS"
+          if printf '%s\n' "$PERMS" | grep -qi "VPN"; then
+            echo "::error::Compiled Android APK unexpectedly requests a VPN permission!"
+            exit 1
+          fi

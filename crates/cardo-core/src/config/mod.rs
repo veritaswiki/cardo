@@ -12,8 +12,9 @@ pub use schema::{
     AiPipeConfig, AiUpstreamConfig, AmpJwtConfig, AuthSchemeRequirement, CardoConfig,
     ControlMcpConfig, IdentityConfig, IngressConfig, IngressRouteConfig, LedgerConfig,
     LogFileSource, McpProfileConfig, MeshConfig, MeshNodeConfig, ModelAliasConfig, OAuth21Config,
-    PortalConfig, PortalGroupConfig, PortalServiceConfig, ServerConfig, StaticBearerClient,
-    UpdateConfig, UpstreamAuthMode, VaultConfig,
+    OutboundConfig, OutboundLane, PortalConfig, PortalGroupConfig, PortalServiceConfig,
+    ServerConfig, StaticBearerClient, UpdateConfig, UpstreamAuthMode, VaultConfig,
+    classify_outbound_lane,
 };
 pub use secret_ref::{SecretFileExtractor, SecretRef, SecretRefKind};
 pub use validate::{ValidationReport, validate_bind_host};

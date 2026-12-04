@@ -19,6 +19,7 @@ use axum::http::header::{HeaderName, HeaderValue};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use bytes::Bytes;
+use cardo_core::config::{OutboundLane, classify_outbound_lane};
 use cardo_core::model::{ErrorClass, Severity, StreamKind};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -56,15 +57,13 @@ const DROP_RESPONSE_HEADERS: &[&str] = &[
     "content-length",
 ];
 
-pub(super) fn select_upstream_client(
-    state: &KernelState,
+pub(super) fn select_upstream_client<'a>(
+    rt: &'a RuntimeState,
+    target_url: &str,
     disable_keepalive: bool,
-) -> &reqwest::Client {
-    if disable_keepalive {
-        &state.loopback_client
-    } else {
-        &state.keepalive_client
-    }
+) -> (&'a reqwest::Client, OutboundLane) {
+    let lane = classify_outbound_lane(target_url, &rt.config.outbound);
+    (rt.outbound_clients.select(lane, disable_keepalive), lane)
 }
 
 /// Allocation-free ASCII case-insensitive substring match for MIME content-type checks.

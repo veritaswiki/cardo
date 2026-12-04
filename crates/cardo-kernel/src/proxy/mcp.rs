@@ -269,7 +269,8 @@ pub async fn handle_mcp_proxy(
     };
 
     let target_url = build_upstream_url(&upstream.url, parts.uri.query());
-    let client = select_upstream_client(&state, upstream.disable_keepalive);
+    let (client, _outbound_lane) =
+        select_upstream_client(&rt, &target_url, upstream.disable_keepalive);
 
     let req_method =
         reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::POST);

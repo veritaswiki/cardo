@@ -411,7 +411,7 @@ export function App() {
   const overall = hubSnapshot?.overall ?? "unknown";
   const activeStreams = hubSnapshot?.active_streams ?? 0;
   const alertCount = hubSnapshot?.alerts.length ?? 0;
-  const versionText = hubSnapshot ? `v${hubSnapshot.version}` : "v0.1.0";
+  const versionText = hubSnapshot ? `v${hubSnapshot.version}` : "v0.2.0";
 
   return (
     <>

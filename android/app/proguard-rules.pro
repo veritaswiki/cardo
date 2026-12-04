@@ -1,0 +1,1 @@
+-keep class wiki.veritas.cardo.** { *; }

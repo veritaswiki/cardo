@@ -214,7 +214,8 @@ pub async fn handle_v1_model_proxy(
             let disable_keepalive = upstream_cfg.is_none_or(|u| u.disable_keepalive);
             let upstream_timeout =
                 Duration::from_secs(upstream_cfg.map(|u| u.timeout_secs.max(1)).unwrap_or(120));
-            let client = select_upstream_client(&state, disable_keepalive);
+            let (client, _outbound_lane) =
+                select_upstream_client(&rt, &target_url, disable_keepalive);
 
             let upstream_resp = match tokio::time::timeout(
                 upstream_timeout,

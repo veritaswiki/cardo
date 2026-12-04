@@ -13,6 +13,19 @@ server:
   drain_timeout_secs: 15
   pulse_channel_capacity: 1024
 
+# 3-lane outbound routing (zero-VpnService coexistence with Bettbox/Mihomo/Surge):
+# - Lane 1 (Loopback/LAN & bypass_domains): always direct (no_proxy)
+# - Lane 2 (100.64.0.0/10, fd7a:115c:a1e0::/48, tailnet_domains): optional local tsnet SOCKS5
+# - Lane 3 (External public/AI upstreams): optional local proxy (e.g. socks5h://127.0.0.1:7890)
+outbound:
+  # external_proxy_url: "socks5h://127.0.0.1:7890"
+  # tailnet_socks_url: "socks5h://127.0.0.1:1055"
+  tailnet_domains:
+    - ".ts.net"
+  bypass_domains:
+    - ".local"
+    - ".internal"
+
 identity:
   admin_session_secret: "env:CARDO_ADMIN_SESSION_SECRET"
   admin_bearer_token: "file:/run/secrets/cardo-admin.token"

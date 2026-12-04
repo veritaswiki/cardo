@@ -13,9 +13,11 @@ import {
   InlineBanner,
   InlineErrorBanner,
   KvItem,
+  MetaText,
   MicroBar,
   SectionHeader,
   StatusDot,
+  ViewSkeleton,
 } from "../components/Primitives.tsx";
 import {
   exposureLabel,
@@ -88,6 +90,14 @@ function nodeHealth(node: NodeStatus): HealthStatus {
   return tone === "ok" ? "healthy" : tone === "warn" ? "degraded" : "unhealthy";
 }
 
+function nodeTileDotTone(node: NodeStatus): "ok" | "warn" | "crit" {
+  if (!node.reachable || node.error) {
+    return "crit";
+  }
+  const full = nodeTone(node);
+  return full === "ok" ? "ok" : "warn";
+}
+
 function nodeToneLabel(tone: "ok" | "warn" | "crit"): string {
   return tone === "ok"
     ? "Node healthy"
@@ -152,11 +162,16 @@ function NodeDetailDrawer({
   return (
     <Drawer
       title={node.display_name}
-      titlePrefix={<StatusDot tone={tone} label={nodeToneLabel(tone)} />}
+      titlePrefix={
+        <StatusDot
+          tone={nodeTileDotTone(node)}
+          label={nodeToneLabel(tone)}
+        />
+      }
       titleSuffix={
-        <Badge tone="muted" mono>
+        <MetaText tone="muted" mono>
           {node.role}
-        </Badge>
+        </MetaText>
       }
       subtitle={`${node.id} · ${node.source} · seen ${formatRelativeTime(node.last_seen)}`}
       closeLabel="Close node details"
@@ -286,9 +301,9 @@ function NodeDetailDrawer({
                     <span class="mono cell-primary unit-name" title={unit.name}>
                       {unit.name}
                     </span>
-                    <Badge tone="muted" mono>
+                    <MetaText tone="muted" mono>
                       {unit.scope}
-                    </Badge>
+                    </MetaText>
                   </div>
                   <div class="unit-metrics mono">
                     <span>{unit.state}</span>
@@ -356,9 +371,15 @@ export function NetworkView({
   if (!snapshot) {
     return (
       <div class="view-stack" data-cardo-view="network">
-        <EmptyState
-          text={loading ? "Loading network topology..." : "No network snapshot available."}
-        />
+        {loading ? (
+          <ViewSkeleton variant="network" />
+        ) : (
+          <EmptyState
+            text="No network snapshot available."
+            actionLabel="Retry"
+            onAction={reload}
+          />
+        )}
       </div>
     );
   }
@@ -379,11 +400,17 @@ export function NetworkView({
           title="Node Interconnect"
           count={`${reachableNodes}/${snapshot.nodes.length} reachable`}
           actions={
-            <Badge tone={snapshot.tailscale_online ? "ok" : "warn"} mono>
-              {snapshot.tailscale_online
-                ? `Tailnet Online${snapshot.tailscale_self_ip ? ` · ${snapshot.tailscale_self_ip}` : ""}`
-                : "Tailnet Offline"}
-            </Badge>
+            <span class="cell-inline">
+              <StatusDot
+                tone={snapshot.tailscale_online ? "ok" : "warn"}
+                label={snapshot.tailscale_online ? "Tailnet online" : "Tailnet offline"}
+              />
+              <MetaText tone={snapshot.tailscale_online ? "ok" : "warn"} mono>
+                {snapshot.tailscale_online
+                  ? `Tailnet Online${snapshot.tailscale_self_ip ? ` · ${snapshot.tailscale_self_ip}` : ""}`
+                  : "Tailnet Offline"}
+              </MetaText>
+            </span>
           }
         />
 
@@ -411,12 +438,15 @@ export function NetworkView({
                 >
                   <div class="node-tile-head">
                     <span class="node-tile-name">
-                      <StatusDot tone={tone} label={nodeToneLabel(tone)} />
-                      <span>{node.display_name}</span>
+                      <StatusDot
+                        tone={nodeTileDotTone(node)}
+                        label={nodeToneLabel(tone)}
+                      />
+                      <span class="node-tile-title">{node.display_name}</span>
                     </span>
-                    <Badge tone="muted" mono>
+                    <MetaText tone="muted" mono>
                       {node.role}
-                    </Badge>
+                    </MetaText>
                   </div>
 
                   <div class="node-tile-row">
@@ -451,18 +481,18 @@ export function NetworkView({
 
                   <div class="node-tile-row">
                     {!node.reachable ? (
-                      <Badge tone="crit">Unreachable</Badge>
+                      <MetaText tone="crit">Unreachable</MetaText>
                     ) : node.tailscale_relay ? (
-                      <Badge tone="warn" mono>
+                      <MetaText tone="warn" mono>
                         Relay · {node.tailscale_relay}
-                      </Badge>
+                      </MetaText>
                     ) : (
-                      <Badge tone="ok">Direct</Badge>
+                      <MetaText tone="ok">Direct</MetaText>
                     )}
                     {stealTone ? (
-                      <Badge tone={stealTone} mono>
+                      <MetaText tone={stealTone} mono>
                         steal {formatPct(node.cpu_steal_pct)}
-                      </Badge>
+                      </MetaText>
                     ) : (
                       <span class="cell-sub mono">
                         {formatRelativeTime(node.last_seen)}
@@ -524,7 +554,7 @@ export function NetworkView({
                         data-cardo-id={route.id}
                         data-cardo-health={route.health}
                       >
-                        <td>
+                        <td data-label="Entry Point">
                           <div class="cell-stack">
                             <span class="mono cell-primary">
                               {route.public_host}
@@ -533,25 +563,28 @@ export function NetworkView({
                             <span class="cell-sub mono">{route.id}</span>
                           </div>
                         </td>
-                        <td>
+                        <td data-label="Exposure / Track">
                           <div class="cell-inline">
-                            <Badge tone="accent">
+                            <MetaText tone="accent">
                               {exposureLabel(route.exposure)}
-                            </Badge>
-                            <Badge
+                            </MetaText>
+                            <span class="cell-sub" aria-hidden="true">
+                              ·
+                            </span>
+                            <MetaText
                               tone={route.track === "primary" ? "ok" : "muted"}
                               mono
                             >
                               {route.track}
-                            </Badge>
+                            </MetaText>
                           </div>
                         </td>
-                        <td>
-                          <Badge tone="muted" mono>
+                        <td data-label="Auth / Protocol">
+                          <MetaText tone="muted" mono>
                             {route.auth_mode}
-                          </Badge>
+                          </MetaText>
                         </td>
-                        <td class="mono">
+                        <td class="mono" data-label="Target">
                           <span class="target-flow">
                             <span class="flow-arrow" aria-hidden="true">
                               →
@@ -559,7 +592,7 @@ export function NetworkView({
                             <span>{route.target}</span>
                           </span>
                         </td>
-                        <td>
+                        <td data-label="Health / Probe">
                           <div class="cell-inline">
                             <StatusDot
                               tone={healthTone(route.health)}
@@ -585,7 +618,7 @@ export function NetworkView({
                         data-cardo-id={`${exp.exposure}:${exp.port}`}
                         data-cardo-health="healthy"
                       >
-                        <td>
+                        <td data-label="Entry Point">
                           <div class="cell-stack">
                             <span class="mono cell-primary">
                               {exp.dns_name
@@ -597,19 +630,19 @@ export function NetworkView({
                             </span>
                           </div>
                         </td>
-                        <td>
-                          <Badge
+                        <td data-label="Exposure / Track">
+                          <MetaText
                             tone={exp.exposure === "tailscale_funnel" ? "warn" : "ok"}
                           >
                             {exposureLabel(exp.exposure)}
-                          </Badge>
+                          </MetaText>
                         </td>
-                        <td>
-                          <Badge tone="muted" mono>
+                        <td data-label="Auth / Protocol">
+                          <MetaText tone="muted" mono>
                             {exp.protocol}
-                          </Badge>
+                          </MetaText>
                         </td>
-                        <td class="mono">
+                        <td class="mono" data-label="Target">
                           <span class="target-flow">
                             <span class="flow-arrow" aria-hidden="true">
                               →
@@ -617,7 +650,7 @@ export function NetworkView({
                             <span>{exp.target}</span>
                           </span>
                         </td>
-                        <td>
+                        <td data-label="Health / Probe">
                           <span class="cell-sub">
                             {exp.note || "Active exposure"}
                           </span>

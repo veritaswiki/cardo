@@ -1,6 +1,6 @@
 //! Health & 4-page Desktop UI read endpoints (`/healthz`, `/api/{hub,network,ai-connect,logs,diagnostics,modules,update/status}`).
 
-use crate::http_util::{api_err, require_admin_auth};
+use crate::http_util::{api_err, require_admin_auth, scrub_text};
 use crate::state::KernelState;
 use crate::updater::{build_update_status_view, evaluate_current_idle_gate};
 use axum::Json;
@@ -13,6 +13,7 @@ use cardo_core::model::{
     LogQuery, LogsResponse, ModuleStatusView, NetworkSnapshot, StreamKind, UpdateStatusView,
 };
 use cardo_core::telemetry::read_self_rss_kib;
+use cardo_core::update::current_platform;
 use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -192,6 +193,46 @@ pub(super) async fn api_modules_handler(
     }
     let views: Vec<ModuleStatusView> = rt.modules.status_views();
     Json(ApiEnvelope::ok(views)).into_response()
+}
+
+pub(super) async fn api_outbound_handler(
+    State(state): State<Arc<KernelState>>,
+    headers: HeaderMap,
+) -> Response {
+    let rt = state.runtime.load();
+    if let Err(resp) =
+        require_admin_auth(&state, &rt, &Method::GET, "/api/outbound", &headers).await
+    {
+        return resp;
+    }
+    let out = &rt.config.outbound;
+    let ext = out
+        .external_proxy_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| scrub_text(&rt, s));
+    let ts = out
+        .tailnet_socks_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| scrub_text(&rt, s));
+    let mode = match (ext.is_some(), ts.is_some()) {
+        (true, true) => "split_proxy_and_tsnet",
+        (true, false) => "explicit_proxy_chain",
+        (false, true) => "transparent_tun_with_tsnet",
+        (false, false) => "transparent_tun_or_direct",
+    };
+    let payload = serde_json::json!({
+        "platform": current_platform().unwrap_or("unknown"),
+        "mode": mode,
+        "external_proxy_url": ext,
+        "tailnet_socks_url": ts,
+        "tailnet_domains": out.tailnet_domains,
+        "bypass_domains": out.bypass_domains,
+    });
+    Json(ApiEnvelope::ok(payload)).into_response()
 }
 
 pub(super) async fn api_update_status_handler(

@@ -6,6 +6,7 @@
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use cardo_core::config::MeshConfig;
+#[cfg_attr(target_os = "android", allow(unused_imports))]
 use cardo_core::exec::run_cmd;
 use cardo_core::model::{
     DiskUsageView, ExposureKind, IngressRouteView, NetworkSnapshot, NodeSource, NodeStatus,
@@ -14,14 +15,17 @@ use cardo_core::model::{
 use cardo_core::module::{
     Capability, CapabilityGuard, MeshSlot, ModuleManifest, SandboxGuard, SlotHealth,
 };
+#[cfg_attr(target_os = "android", allow(unused_imports))]
 use cardo_core::telemetry::{
     BYTES_PER_MIB, CpuSample, compute_cpu_pcts, is_valid_unit_name, parse_df_all_mounts,
     read_cpu_cores, read_hostname, read_loadavg, read_meminfo, read_proc_stat_cpu,
     read_self_rss_kib, read_uptime_secs, round1, strip_service_suffix,
 };
 use chrono::{DateTime, Utc};
+#[cfg_attr(target_os = "android", allow(unused_imports))]
 use futures_util::future::join_all;
 use serde_json::Value;
+#[cfg_attr(target_os = "android", allow(unused_imports))]
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, RwLock};
 
@@ -89,67 +93,81 @@ impl DefaultMesh {
     }
 
     async fn collect_local_disks(&self) -> Vec<DiskUsageView> {
-        let Ok(out) = run_cmd("df", &["-PB1"], None, 4).await else {
-            return Vec::new();
-        };
-        if out.status_code != 0 {
+        #[cfg(target_os = "android")]
+        {
             return Vec::new();
         }
-        let all = parse_df_all_mounts(&out.stdout);
-        let wanted: Vec<&str> = if self.config.mounts.is_empty() {
-            vec!["/"]
-        } else {
-            self.config.mounts.iter().map(String::as_str).collect()
-        };
-
-        let mut selected = Vec::new();
-        for mount in wanted {
-            if let Some(df) = all.iter().find(|row| row.mount == mount) {
-                let severity = if df.used_pct >= self.config.disk_critical_pct {
-                    Severity::Critical
-                } else if df.used_pct >= self.config.disk_warn_pct {
-                    Severity::Warn
-                } else {
-                    Severity::Ok
-                };
-                selected.push(DiskUsageView {
-                    mount: df.mount.clone(),
-                    filesystem: df.filesystem.clone(),
-                    total_gib: df.total_gib,
-                    used_gib: df.used_gib,
-                    avail_gib: df.avail_gib,
-                    used_pct: df.used_pct,
-                    severity,
-                });
+        #[cfg(not(target_os = "android"))]
+        {
+            let Ok(out) = run_cmd("df", &["-PB1"], None, 4).await else {
+                return Vec::new();
+            };
+            if out.status_code != 0 {
+                return Vec::new();
             }
+            let all = parse_df_all_mounts(&out.stdout);
+            let wanted: Vec<&str> = if self.config.mounts.is_empty() {
+                vec!["/"]
+            } else {
+                self.config.mounts.iter().map(String::as_str).collect()
+            };
+
+            let mut selected = Vec::new();
+            for mount in wanted {
+                if let Some(df) = all.iter().find(|row| row.mount == mount) {
+                    let severity = if df.used_pct >= self.config.disk_critical_pct {
+                        Severity::Critical
+                    } else if df.used_pct >= self.config.disk_warn_pct {
+                        Severity::Warn
+                    } else {
+                        Severity::Ok
+                    };
+                    selected.push(DiskUsageView {
+                        mount: df.mount.clone(),
+                        filesystem: df.filesystem.clone(),
+                        total_gib: df.total_gib,
+                        used_gib: df.used_gib,
+                        avail_gib: df.avail_gib,
+                        used_pct: df.used_pct,
+                        severity,
+                    });
+                }
+            }
+            selected
         }
-        selected
     }
 
     async fn collect_local_services(&self) -> Vec<ServiceUnitStatus> {
-        let user_env = std::env::var("XDG_RUNTIME_DIR")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(|dir| HashMap::from([("XDG_RUNTIME_DIR".to_string(), dir)]));
+        #[cfg(target_os = "android")]
+        {
+            return Vec::new();
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let user_env = std::env::var("XDG_RUNTIME_DIR")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|dir| HashMap::from([("XDG_RUNTIME_DIR".to_string(), dir)]));
 
-        let sys_futs = self
-            .config
-            .system_units
-            .iter()
-            .filter(|u| is_valid_unit_name(u))
-            .map(|u| inspect_systemd_unit(u, false, None));
-        let usr_futs = self
-            .config
-            .user_units
-            .iter()
-            .filter(|u| is_valid_unit_name(u))
-            .map(|u| inspect_systemd_unit(u, true, user_env.as_ref()));
+            let sys_futs = self
+                .config
+                .system_units
+                .iter()
+                .filter(|u| is_valid_unit_name(u))
+                .map(|u| inspect_systemd_unit(u, false, None));
+            let usr_futs = self
+                .config
+                .user_units
+                .iter()
+                .filter(|u| is_valid_unit_name(u))
+                .map(|u| inspect_systemd_unit(u, true, user_env.as_ref()));
 
-        let (sys_svcs, usr_svcs) = tokio::join!(join_all(sys_futs), join_all(usr_futs));
-        let mut out = Vec::with_capacity(sys_svcs.len() + usr_svcs.len());
-        out.extend(sys_svcs);
-        out.extend(usr_svcs);
-        out
+            let (sys_svcs, usr_svcs) = tokio::join!(join_all(sys_futs), join_all(usr_futs));
+            let mut out = Vec::with_capacity(sys_svcs.len() + usr_svcs.len());
+            out.extend(sys_svcs);
+            out.extend(usr_svcs);
+            out
+        }
     }
 
     async fn collect_tailscale_full(
@@ -170,32 +188,39 @@ impl DefaultMesh {
         {
             return (false, None, Vec::new(), Vec::new());
         }
+        #[cfg(target_os = "android")]
+        {
+            return (false, None, Vec::new(), Vec::new());
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let (ts_status, ts_serve) = tokio::join!(
+                run_cmd("tailscale", &["status", "--json"], None, 4),
+                run_cmd("tailscale", &["serve", "status", "--json"], None, 4),
+            );
 
-        let (ts_status, ts_serve) = tokio::join!(
-            run_cmd("tailscale", &["status", "--json"], None, 4),
-            run_cmd("tailscale", &["serve", "status", "--json"], None, 4),
-        );
+            let (online, self_ip, peers) = match ts_status {
+                Ok(out) if out.status_code == 0 => serde_json::from_str::<Value>(&out.stdout)
+                    .ok()
+                    .map(|v| parse_tailscale_status(&v))
+                    .unwrap_or((false, None, Vec::new())),
+                _ => (false, None, Vec::new()),
+            };
 
-        let (online, self_ip, peers) = match ts_status {
-            Ok(out) if out.status_code == 0 => serde_json::from_str::<Value>(&out.stdout)
-                .ok()
-                .map(|v| parse_tailscale_status(&v))
-                .unwrap_or((false, None, Vec::new())),
-            _ => (false, None, Vec::new()),
-        };
+            let exposures = match ts_serve {
+                Ok(out) if out.status_code == 0 => serde_json::from_str::<Value>(&out.stdout)
+                    .ok()
+                    .map(|v| parse_tailscale_serve_exposures(&v))
+                    .unwrap_or_default(),
+                _ => Vec::new(),
+            };
 
-        let exposures = match ts_serve {
-            Ok(out) if out.status_code == 0 => serde_json::from_str::<Value>(&out.stdout)
-                .ok()
-                .map(|v| parse_tailscale_serve_exposures(&v))
-                .unwrap_or_default(),
-            _ => Vec::new(),
-        };
-
-        (online, self_ip, peers, exposures)
+            (online, self_ip, peers, exposures)
+        }
     }
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 async fn inspect_systemd_unit(
     unit: &str,
     user: bool,
@@ -231,6 +256,7 @@ async fn inspect_systemd_unit(
     }
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn parse_systemd_show(stdout: &str) -> (String, Option<f64>) {
     let mut state = "unknown".to_string();
     let mut mem_mib = None;

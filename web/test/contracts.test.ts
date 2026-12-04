@@ -818,7 +818,7 @@ describe("Rust <-> TypeScript golden wire contract lock (contracts/wire-fixtures
 describe("ApiEnvelope & client.ts parsing against Rust golden envelopes", () => {
   it("unwraps valid Rust golden ApiEnvelope with warnings", () => {
     const unwrapped = unwrapEnvelope<HubSnapshot>(FIXTURES.envelopes.hub, 200);
-    expect(unwrapped.data.version).toBe("0.1.0");
+    expect(unwrapped.data.version).toBe("0.2.0");
     expect(unwrapped.data.modules[1]?.health).toEqual({
       status: "degraded",
       reason: "upstream latency elevated",
@@ -1015,7 +1015,7 @@ describe("buildLogQueryParams & formatDiagnosticSnapshot", () => {
     const formatted = formatDiagnosticSnapshot(bundle);
     expect(formatted.endsWith("\n")).toBe(true);
     const roundTrip = JSON.parse(formatted) as DiagnosticBundle;
-    expect(roundTrip.cardo_version).toBe("0.1.0");
+    expect(roundTrip.cardo_version).toBe("0.2.0");
     expect(roundTrip.recent_errors[0]?.err_class).toBe("policy_blocked");
 
     expect(diagnosticSnapshotFilename(bundle)).toBe(

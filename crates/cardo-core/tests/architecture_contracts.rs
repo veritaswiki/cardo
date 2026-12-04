@@ -1348,3 +1348,120 @@ pub fn bad_handler() {
         "must catch multi-line ApiEnvelope::<...>::err bypass"
     );
 }
+
+#[test]
+fn outbound_three_lane_classification_and_loopback_proxy_validation() {
+    use cardo_core::config::{CardoConfig, OutboundConfig, OutboundLane, classify_outbound_lane};
+    use cardo_core::update::{
+        SignedReleaseArtifact, SignedReleaseManifest, merge_signed_manifests,
+    };
+
+    let cfg = OutboundConfig::default();
+
+    // Lane 1: Loopback & RFC1918 LAN & bypass domains
+    assert_eq!(
+        classify_outbound_lane("http://127.0.0.1:18088/api/hub", &cfg),
+        OutboundLane::LoopbackOrLan
+    );
+    assert_eq!(
+        classify_outbound_lane("http://[::1]:18088/healthz", &cfg),
+        OutboundLane::LoopbackOrLan
+    );
+    assert_eq!(
+        classify_outbound_lane("http://localhost:7890/v1", &cfg),
+        OutboundLane::LoopbackOrLan
+    );
+    assert_eq!(
+        classify_outbound_lane("http://192.168.1.50:8080/mcp", &cfg),
+        OutboundLane::LoopbackOrLan
+    );
+    assert_eq!(
+        classify_outbound_lane("http://10.0.0.12:9000/status", &cfg),
+        OutboundLane::LoopbackOrLan
+    );
+    assert_eq!(
+        classify_outbound_lane("http://nas.local:8080", &cfg),
+        OutboundLane::LoopbackOrLan
+    );
+
+    // Lane 2: Tailscale CGNAT (100.64.0.0/10), Tailscale IPv6 ULA, and *.ts.net
+    assert_eq!(
+        classify_outbound_lane("http://100.64.0.10:18080/mcp", &cfg),
+        OutboundLane::Tailnet
+    );
+    assert_eq!(
+        classify_outbound_lane("http://[fd7a:115c:a1e0::1]:8443/v1", &cfg),
+        OutboundLane::Tailnet
+    );
+    assert_eq!(
+        classify_outbound_lane("https://hub-node.tail-example.ts.net/api/hub", &cfg),
+        OutboundLane::Tailnet
+    );
+
+    // Lane 3: External public hosts
+    assert_eq!(
+        classify_outbound_lane("https://api.cardo.example/v1/chat/completions", &cfg),
+        OutboundLane::External
+    );
+    assert_eq!(
+        classify_outbound_lane("https://api.example.com/v1/models", &cfg),
+        OutboundLane::External
+    );
+
+    // Loopback-only proxy guard (fail-closed on remote proxy hosts)
+    let mut valid_cfg = CardoConfig::default();
+    valid_cfg.outbound.external_proxy_url = Some("socks5h://127.0.0.1:7890".to_string());
+    valid_cfg.outbound.tailnet_socks_url = Some("socks5h://127.0.0.1:1055".to_string());
+    assert!(valid_cfg.validate().is_ok());
+
+    let mut bad_ext = CardoConfig::default();
+    bad_ext.outbound.external_proxy_url = Some("socks5h://proxy.example.com:7890".to_string());
+    assert!(
+        bad_ext.validate().is_err(),
+        "non-loopback external_proxy_url must be rejected fail-closed"
+    );
+
+    let mut bad_ts = CardoConfig::default();
+    bad_ts.outbound.tailnet_socks_url = Some("http://100.64.0.9:1055".to_string());
+    assert!(
+        bad_ts.validate().is_err(),
+        "non-loopback tailnet_socks_url must be rejected fail-closed"
+    );
+
+    // Multi-platform manifest merge deduplicates deterministically
+    let now = chrono::Utc::now();
+    let m1 = SignedReleaseManifest {
+        schema_version: 1,
+        version: "0.2.0".to_string(),
+        tag: "v0.2.0".to_string(),
+        published_at: now,
+        artifacts: vec![SignedReleaseArtifact {
+            component: "cardo".to_string(),
+            platform: "linux-x86_64".to_string(),
+            asset_name: "cardo-linux-x86_64".to_string(),
+            size: 100,
+            sha256: "a".repeat(64),
+            ed25519_sig: "b".repeat(128),
+        }],
+        deltas: vec![],
+    };
+    let m2 = SignedReleaseManifest {
+        schema_version: 1,
+        version: "0.2.0".to_string(),
+        tag: "v0.2.0".to_string(),
+        published_at: now,
+        artifacts: vec![SignedReleaseArtifact {
+            component: "cardo".to_string(),
+            platform: "android-aarch64".to_string(),
+            asset_name: "cardo-android-aarch64".to_string(),
+            size: 90,
+            sha256: "c".repeat(64),
+            ed25519_sig: "d".repeat(128),
+        }],
+        deltas: vec![],
+    };
+    let merged = merge_signed_manifests(&[m1, m2]).expect("merge manifests");
+    assert_eq!(merged.artifacts.len(), 2);
+    assert_eq!(merged.artifacts[0].platform, "android-aarch64");
+    assert_eq!(merged.artifacts[1].platform, "linux-x86_64");
+}

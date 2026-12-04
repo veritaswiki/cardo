@@ -5,7 +5,7 @@
       "ts": "2026-12-03T14:50:00Z",
       "data": {
         "status": "ok",
-        "version": "0.1.0",
+        "version": "0.2.0",
         "active_streams": 2,
         "dropped_events": 0,
         "rss_kib": 14200,
@@ -19,7 +19,7 @@
       "ok": true,
       "ts": "2026-12-03T14:50:00Z",
       "data": {
-        "version": "0.1.0",
+        "version": "0.2.0",
         "generated_at": "2026-12-03T14:50:00Z",
         "overall": "warn",
         "active_streams": 3,
@@ -58,7 +58,7 @@
           {
             "slot": "identity",
             "module_id": "cardo.builtin.identity",
-            "version": "0.1.0",
+            "version": "0.2.0",
             "builtin": true,
             "state": "active",
             "health": {
@@ -75,7 +75,7 @@
           {
             "slot": "ai_pipe",
             "module_id": "cardo.builtin.ai_pipe",
-            "version": "0.1.0",
+            "version": "0.2.0",
             "builtin": true,
             "state": "active",
             "health": {
@@ -96,7 +96,7 @@
           {
             "slot": "mesh",
             "module_id": "cardo.builtin.mesh",
-            "version": "0.1.0",
+            "version": "0.2.0",
             "builtin": true,
             "state": "draining",
             "health": {
@@ -113,7 +113,7 @@
           }
         ],
         "update": {
-          "current_version": "0.1.0",
+          "current_version": "0.2.0",
           "latest_version": "0.2.0",
           "update_available": true,
           "state": "deferred",
@@ -329,7 +329,7 @@
       "ts": "2026-12-03T14:50:00Z",
       "data": {
         "generated_at": "2026-12-03T14:50:00Z",
-        "cardo_version": "0.1.0",
+        "cardo_version": "0.2.0",
         "overall": "warn",
         "active_streams": 1,
         "dropped_events": 0,
@@ -392,7 +392,7 @@
           {
             "slot": "identity",
             "module_id": "cardo.builtin.identity",
-            "version": "0.1.0",
+            "version": "0.2.0",
             "builtin": true,
             "state": "active",
             "health": {
@@ -409,7 +409,7 @@
           {
             "slot": "ai_pipe",
             "module_id": "cardo.builtin.ai_pipe",
-            "version": "0.1.0",
+            "version": "0.2.0",
             "builtin": true,
             "state": "active",
             "health": {
@@ -430,7 +430,7 @@
           {
             "slot": "mesh",
             "module_id": "cardo.builtin.mesh",
-            "version": "0.1.0",
+            "version": "0.2.0",
             "builtin": true,
             "state": "draining",
             "health": {
@@ -491,7 +491,7 @@
         {
           "slot": "identity",
           "module_id": "cardo.builtin.identity",
-          "version": "0.1.0",
+          "version": "0.2.0",
           "builtin": true,
           "state": "active",
           "health": {
@@ -508,7 +508,7 @@
         {
           "slot": "ai_pipe",
           "module_id": "cardo.builtin.ai_pipe",
-          "version": "0.1.0",
+          "version": "0.2.0",
           "builtin": true,
           "state": "active",
           "health": {
@@ -529,7 +529,7 @@
         {
           "slot": "mesh",
           "module_id": "cardo.builtin.mesh",
-          "version": "0.1.0",
+          "version": "0.2.0",
           "builtin": true,
           "state": "draining",
           "health": {
@@ -552,7 +552,7 @@
       "ok": true,
       "ts": "2026-12-03T14:50:00Z",
       "data": {
-        "current_version": "0.1.0",
+        "current_version": "0.2.0",
         "latest_version": "0.2.0",
         "update_available": true,
         "state": "deferred",

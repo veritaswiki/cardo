@@ -1527,11 +1527,18 @@ async function scenarioSelfUpdate(ctx) {
   const seedFile = path.join(secretsDir, "self-update-ed25519.seed");
   fs.writeFileSync(seedFile, `${seedHex}\n`, { mode: 0o600 });
 
+  const currentVer = execFileSync(CARDO_BIN, ["--version"], { encoding: "utf8" })
+    .trim()
+    .split(/\s+/)
+    .pop();
+  const [maj = 0, min = 0, pat = 0] = currentVer.split(".").map((n) => Number.parseInt(n, 10) || 0);
+  const nextVer = `${maj}.${min + 1}.${pat}`;
+
   const padding = "# ".concat("cardo-e2e-padding-".repeat(80), "\n");
   const oldBinSrc = path.join(updDir, "old-payload.sh");
   const newBinSrc = path.join(updDir, "new-payload.sh");
-  fs.writeFileSync(oldBinSrc, `#!/bin/sh\n${padding}echo "cardo-synth 0.1.0"\n`, { mode: 0o755 });
-  fs.writeFileSync(newBinSrc, `#!/bin/sh\n${padding}echo "cardo-synth 0.2.0"\n`, { mode: 0o755 });
+  fs.writeFileSync(oldBinSrc, `#!/bin/sh\n${padding}echo "cardo-synth ${currentVer}"\n`, { mode: 0o755 });
+  fs.writeFileSync(newBinSrc, `#!/bin/sh\n${padding}echo "cardo-synth ${nextVer}"\n`, { mode: 0o755 });
 
   const targetCardoBin = path.join(targetDir, "cardo");
   const targetProbeBin = path.join(targetDir, "cardo-probe");
@@ -1540,74 +1547,54 @@ async function scenarioSelfUpdate(ctx) {
   fs.copyFileSync(oldBinSrc, targetProbeBin);
   fs.chmodSync(targetProbeBin, 0o755);
 
-  // Pack signed bsdiff40 delta releases for both cardo and cardo-probe
-  const packCardo = JSON.parse(
-    execFileSync(
-      CARDO_BIN,
-      [
-        "pack-release",
-        "--component",
-        "cardo",
-        "--old",
-        oldBinSrc,
-        "--new",
-        newBinSrc,
-        "--out",
-        cardoOutDir,
-        "--version",
-        "0.2.0",
-        "--from-version",
-        "0.1.0",
-        "--signing-key-file",
-        seedFile,
-      ],
-      { env: cleanEnv(), encoding: "utf8" },
-    ),
+  // Pack signed bsdiff40 delta releases for both cardo and cardo-probe using --merge
+  execFileSync(
+    CARDO_BIN,
+    [
+      "pack-release",
+      "--component",
+      "cardo",
+      "--old",
+      oldBinSrc,
+      "--new",
+      newBinSrc,
+      "--out",
+      combinedDir,
+      "--version",
+      nextVer,
+      "--from-version",
+      currentVer,
+      "--signing-key-file",
+      seedFile,
+    ],
+    { env: cleanEnv(), encoding: "utf8" },
   );
-  const packProbe = JSON.parse(
-    execFileSync(
-      CARDO_BIN,
-      [
-        "pack-release",
-        "--component",
-        "cardo-probe",
-        "--old",
-        oldBinSrc,
-        "--new",
-        newBinSrc,
-        "--out",
-        probeOutDir,
-        "--version",
-        "0.2.0",
-        "--from-version",
-        "0.1.0",
-        "--signing-key-file",
-        seedFile,
-      ],
-      { env: cleanEnv(), encoding: "utf8" },
-    ),
-  );
-
-  // Merge assets & release-manifest.json into one mock GitHub release directory
-  for (const dir of [cardoOutDir, probeOutDir]) {
-    for (const f of fs.readdirSync(dir)) {
-      if (f === "release-manifest.json" || f === "SHA256SUMS") continue;
-      fs.copyFileSync(path.join(dir, f), path.join(combinedDir, f));
-    }
-  }
-  const combinedManifest = {
-    ...packCardo.manifest,
-    artifacts: [...packCardo.manifest.artifacts, ...packProbe.manifest.artifacts],
-    deltas: [...packCardo.manifest.deltas, ...packProbe.manifest.deltas],
-  };
-  fs.writeFileSync(
-    path.join(combinedDir, "release-manifest.json"),
-    JSON.stringify(combinedManifest, null, 2),
+  execFileSync(
+    CARDO_BIN,
+    [
+      "pack-release",
+      "--merge",
+      "--component",
+      "cardo-probe",
+      "--old",
+      oldBinSrc,
+      "--new",
+      newBinSrc,
+      "--out",
+      combinedDir,
+      "--version",
+      nextVer,
+      "--from-version",
+      currentVer,
+      "--signing-key-file",
+      seedFile,
+    ],
+    { env: cleanEnv(), encoding: "utf8" },
   );
 
   const mockGh = createMockGithubReleasesServer({
     repo: "example-org/cardo",
-    tagName: "v0.2.0",
+    tagName: `v${nextVer}`,
     assetDir: combinedDir,
   });
   const mockGhPort = await listenServer(mockGh.server);
@@ -1703,7 +1690,7 @@ async function scenarioSelfUpdate(ctx) {
     );
     assert.equal(
       execFileSync(targetCardoBin, ["--version"], { encoding: "utf8" }).trim(),
-      "cardo-synth 0.1.0",
+      `cardo-synth ${currentVer}`,
       "deferred self-update must not mutate target binary",
     );
 
@@ -1738,7 +1725,7 @@ async function scenarioSelfUpdate(ctx) {
       ).stdout,
     );
     assert.equal(cardoCheck.status, "available");
-    assert.equal(cardoCheck.target_version, "0.2.0");
+    assert.equal(cardoCheck.target_version, nextVer);
     assert.equal(cardoCheck.transfer_mode, "delta");
 
     const cardoApply = JSON.parse(
@@ -1764,10 +1751,10 @@ async function scenarioSelfUpdate(ctx) {
       ).stdout,
     );
     assert.equal(cardoApply.status, "updated");
-    assert.equal(cardoApply.to_version, "0.2.0");
+    assert.equal(cardoApply.to_version, nextVer);
     assert.equal(cardoApply.transfer_mode, "delta");
     assert(fs.existsSync(`${targetCardoBin}.bak`), "cardo self-update must create .bak backup");
-    assert.equal(execFileSync(targetCardoBin, ["--version"], { encoding: "utf8" }).trim(), "cardo-synth 0.2.0");
+    assert.equal(execFileSync(targetCardoBin, ["--version"], { encoding: "utf8" }).trim(), `cardo-synth ${nextVer}`);
 
     const cardoRollback = JSON.parse(
       (
@@ -1779,7 +1766,7 @@ async function scenarioSelfUpdate(ctx) {
       ).stdout,
     );
     assert.equal(cardoRollback.status, "rolled_back");
-    assert.equal(execFileSync(targetCardoBin, ["--version"], { encoding: "utf8" }).trim(), "cardo-synth 0.1.0");
+    assert.equal(execFileSync(targetCardoBin, ["--version"], { encoding: "utf8" }).trim(), `cardo-synth ${currentVer}`);
 
     // 10c. cardo-probe self-update --check & --apply (delta + Ed25519 + .bak)
     const probeCheck = JSON.parse(
@@ -1805,7 +1792,7 @@ async function scenarioSelfUpdate(ctx) {
       ).stdout,
     );
     assert.equal(probeCheck.status, "available");
-    assert.equal(probeCheck.target_version, "0.2.0");
+    assert.equal(probeCheck.target_version, nextVer);
     assert.equal(probeCheck.transfer_mode, "delta");
 
     const probeApply = JSON.parse(
@@ -1831,10 +1818,10 @@ async function scenarioSelfUpdate(ctx) {
       ).stdout,
     );
     assert.equal(probeApply.status, "updated");
-    assert.equal(probeApply.to_version, "0.2.0");
+    assert.equal(probeApply.to_version, nextVer);
     assert.equal(probeApply.transfer_mode, "delta");
     assert(fs.existsSync(`${targetProbeBin}.bak`), "cardo-probe self-update must create .bak backup");
-    assert.equal(execFileSync(targetProbeBin, ["--version"], { encoding: "utf8" }).trim(), "cardo-synth 0.2.0");
+    assert.equal(execFileSync(targetProbeBin, ["--version"], { encoding: "utf8" }).trim(), `cardo-synth ${nextVer}`);
 
     summary.scenarios.s10_self_update =
       "PASS (SSE active_streams deferred self-update; cardo delta check/apply/bak/rollback verified; cardo-probe delta check/apply/bak verified)";

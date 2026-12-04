@@ -16,7 +16,8 @@ pub use cardo_core::update::{
 use cardo_core::update::{
     IdleGateConfig, IdleGateDecision, IdleGateInput, MAX_BINARY_BYTES, SignedReleaseArtifact,
     SignedReleaseDelta, SignedReleaseManifest, apply_delta, backup_path_for, build_http_client,
-    create_delta, evaluate_idle_gate, parse_stable_semver, run_component_self_update,
+    create_delta, evaluate_idle_gate, merge_signed_manifests, parse_stable_semver,
+    run_component_self_update,
 };
 use cardo_modules::sandbox::verify_signed_manifest;
 use chrono::Utc;
@@ -35,6 +36,7 @@ pub struct PackReleaseParams {
     pub new_bin: PathBuf,
     pub out_dir: PathBuf,
     pub signing_key_file: Option<PathBuf>,
+    pub merge: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,7 +251,7 @@ pub fn pack_signed_release(params: &PackReleaseParams) -> Result<PackReleaseOutp
         }
     }
 
-    let manifest = SignedReleaseManifest {
+    let mut manifest = SignedReleaseManifest {
         schema_version: 1,
         version: target_ver.to_string(),
         tag: format!("v{target_ver}"),
@@ -258,14 +260,34 @@ pub fn pack_signed_release(params: &PackReleaseParams) -> Result<PackReleaseOutp
         deltas,
     };
 
+    let manifest_path = params.out_dir.join(MANIFEST_ASSET_NAME);
+    if params.merge && manifest_path.exists() {
+        let existing_bytes = std::fs::read(&manifest_path)
+            .with_context(|| format!("failed reading existing {}", manifest_path.display()))?;
+        let existing: SignedReleaseManifest = serde_json::from_slice(&existing_bytes)
+            .context("failed parsing existing release-manifest.json for merge")?;
+        manifest = merge_signed_manifests(&[existing, manifest])?;
+    }
+
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
     let manifest_sha = sha256_hex(&manifest_bytes);
-    std::fs::write(params.out_dir.join(MANIFEST_ASSET_NAME), &manifest_bytes)
+    std::fs::write(&manifest_path, &manifest_bytes)
         .context("failed writing release-manifest.json")?;
-    checksum_rows.push((manifest_sha, MANIFEST_ASSET_NAME.to_string()));
+
+    let mut checksum_map = std::collections::BTreeMap::<String, String>::new();
+    for art in &manifest.artifacts {
+        checksum_map.insert(art.asset_name.clone(), art.sha256.clone());
+    }
+    for d in &manifest.deltas {
+        checksum_map.insert(d.asset_name.clone(), d.patch_sha256.clone());
+    }
+    for (hash, name) in checksum_rows {
+        checksum_map.insert(name, hash);
+    }
+    checksum_map.insert(MANIFEST_ASSET_NAME.to_string(), manifest_sha);
 
     let mut sums = String::new();
-    for (hash, name) in &checksum_rows {
+    for (name, hash) in &checksum_map {
         sums.push_str(hash);
         sums.push_str("  ");
         sums.push_str(name);

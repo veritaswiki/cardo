@@ -14,6 +14,7 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      version_code: ${{ steps.meta.outputs.version_code }}
     steps:
       - uses: actions/checkout@v4
 
@@ -32,8 +33,11 @@ jobs:
             echo "::error::Cargo.toml workspace version ($CARGO_VER) does not match git tag ($VERSION)"
             exit 1
           fi
+          IFS='.' read -r MAJOR MINOR PATCH <<< "$VERSION"
+          VERSION_CODE=$(( MAJOR * 10000 + MINOR * 100 + PATCH ))
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "version_code=$VERSION_CODE" >> "$GITHUB_OUTPUT"
 
   build:
     needs: validate-tag
@@ -114,6 +118,8 @@ jobs:
           fi
 
       - name: Package platform binaries and user archives
+        env:
+          CARDO_PUBLISHER_PUBKEY_HEX: ${{ vars.CARDO_PUBLISHER_PUBKEY_HEX }}
         run: |
           set -euo pipefail
           VERSION="${{ needs.validate-tag.outputs.version }}"
@@ -121,6 +127,7 @@ jobs:
           BIN_DIR="target/${{ matrix.target }}/release"
           OUT="dist-${PLATFORM}"
           STAGE="cardo-v${VERSION}-${PLATFORM}"
+          PUBKEY="${CARDO_PUBLISHER_PUBKEY_HEX:-}"
 
           mkdir -p "$OUT" "$STAGE"
           cp "$BIN_DIR/cardo" "$OUT/cardo-${PLATFORM}"
@@ -137,24 +144,30 @@ jobs:
           chmod +x "$STAGE/cardo" "$STAGE/cardo-probe"
           cp cardo.example.yaml README.md LICENSE "$STAGE/"
 
-          cat > "$STAGE/start-cardo.sh" <<'EOF'
+          cat > "$STAGE/start-cardo.sh" <<EOF
           #!/usr/bin/env bash
           set -euo pipefail
-          DIR="$(cd "$(dirname "$0")" && pwd)"
-          CFG_DIR="${CARDO_CONFIG_DIR:-$HOME/.config/cardo}"
-          DATA_DIR="${CARDO_DATA_DIR:-$HOME/.local/share/cardo}"
-          CFG_FILE="${CARDO_CONFIG:-$CFG_DIR/cardo.yaml}"
-          mkdir -p "$CFG_DIR" "$DATA_DIR"
-          chmod 700 "$CFG_DIR" "$DATA_DIR"
-          if [ ! -f "$CFG_FILE" ]; then
-            cat > "$CFG_FILE" <<YAML
+          DIR="\$(cd "\$(dirname "\$0")" && pwd)"
+          CFG_DIR="\${CARDO_CONFIG_DIR:-\$HOME/.config/cardo}"
+          DATA_DIR="\${CARDO_DATA_DIR:-\$HOME/.local/share/cardo}"
+          CFG_FILE="\${CARDO_CONFIG:-\$CFG_DIR/cardo.yaml}"
+          mkdir -p "\$CFG_DIR" "\$DATA_DIR"
+          chmod 700 "\$CFG_DIR" "\$DATA_DIR"
+          if [ ! -f "\$CFG_FILE" ]; then
+            cat > "\$CFG_FILE" <<YAML
           version: 1
           server:
             bind_host: "127.0.0.1"
-            port: 18080
-            data_dir: "${DATA_DIR}"
+            port: 18088
+            data_dir: "\${DATA_DIR}"
+          outbound:
+            tailnet_domains:
+              - ".ts.net"
+            bypass_domains:
+              - ".local"
+              - ".internal"
           mesh:
-            node_id: "macbook-local"
+            node_id: "desktop-local"
             tailscale_enabled: true
           portal:
             groups:
@@ -163,20 +176,21 @@ jobs:
                 services:
                   - id: "cardo-hub"
                     name: "Cardo Hub"
-                    local_url: "http://127.0.0.1:18080"
+                    local_url: "http://127.0.0.1:18088"
           update:
             enabled: true
             repo: "veritaswiki/cardo"
+          $(if [ -n "$PUBKEY" ]; then printf '  publisher_pubkey_hex: "%s"\n' "$PUBKEY"; fi)
           YAML
-            chmod 600 "$CFG_FILE"
-            echo "[cardo] Created starter desktop config at $CFG_FILE"
-            echo "[cardo] Full production reference config: $DIR/cardo.example.yaml"
+            chmod 600 "\$CFG_FILE"
+            echo "[cardo] Created starter desktop config at \$CFG_FILE"
+            echo "[cardo] Full production reference config: \$DIR/cardo.example.yaml"
           fi
-          echo "[cardo] Starting Cardo Hub on http://127.0.0.1:18080"
-          if [ "$(uname -s)" = "Darwin" ] && command -v open >/dev/null 2>&1; then
-            (sleep 1 && open "http://127.0.0.1:18080") >/dev/null 2>&1 &
+          echo "[cardo] Starting Cardo Hub on http://127.0.0.1:18088"
+          if [ "\$(uname -s)" = "Darwin" ] && command -v open >/dev/null 2>&1; then
+            (sleep 1 && open "http://127.0.0.1:18088") >/dev/null 2>&1 &
           fi
-          exec "$DIR/cardo" --config "$CFG_FILE" "$@"
+          exec "\$DIR/cardo" --config "\$CFG_FILE" "\$@"
           EOF
           chmod +x "$STAGE/start-cardo.sh"
 
@@ -192,11 +206,152 @@ jobs:
           path: dist-${{ matrix.platform }}/*
           if-no-files-found: error
 
+  build-android:
+    needs: validate-tag
+    name: Build android-aarch64 (APK + Termux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Typecheck, build, and test embedded web UI
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+          npm test
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-android-aarch64
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.11.1"
+
+      - name: Prepare Android SDK API 35 and NDK toolchain
+        id: ndk
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          SDKMANAGER="$(find "$SDK/cmdline-tools" -name sdkmanager 2>/dev/null | head -n1 || true)"
+          if [ ! -d "$SDK/platforms/android-35" ] || [ ! -d "$SDK/build-tools/35.0.0" ]; then
+            yes | "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" >/dev/null
+          fi
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK" ] || [ ! -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            NDK="$(find "$SDK/ndk" -maxdepth 1 -mindepth 1 -type d 2>/dev/null | sort -V | tail -n1 || true)"
+          fi
+          if [ -z "$NDK" ] || [ ! -d "$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin" ]; then
+            yes | "$SDKMANAGER" "ndk;27.2.12479018" >/dev/null
+            NDK="$SDK/ndk/27.2.12479018"
+          fi
+          echo "sdk=$SDK" >> "$GITHUB_OUTPUT"
+          echo "ndk=$NDK" >> "$GITHUB_OUTPUT"
+          echo "Using ANDROID_HOME=$SDK NDK=$NDK"
+
+      - name: Cross-compile Cardo Rust binary for aarch64-linux-android
+        run: |
+          set -euo pipefail
+          NDK_BIN="${{ steps.ndk.outputs.ndk }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export PATH="$NDK_BIN:$PATH"
+          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android28-clang"
+          export CXX_aarch64_linux_android="$NDK_BIN/aarch64-linux-android28-clang++"
+          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
+          export RANLIB_aarch64_linux_android="$NDK_BIN/llvm-ranlib"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android28-clang"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$NDK_BIN/llvm-ar"
+          cargo build --release --locked --bin cardo --target aarch64-linux-android
+          file target/aarch64-linux-android/release/cardo
+          ls -lh target/aarch64-linux-android/release/cardo
+
+      - name: Build signed zero-VPN Android APK and Termux tarball
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASS: ${{ secrets.ANDROID_KEY_PASS }}
+          CARDO_PUBLISHER_PUBKEY_HEX: ${{ vars.CARDO_PUBLISHER_PUBKEY_HEX }}
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.validate-tag.outputs.version }}"
+          VERSION_CODE="${{ needs.validate-tag.outputs.version_code }}"
+          SDK="${{ steps.ndk.outputs.sdk }}"
+          BIN="target/aarch64-linux-android/release/cardo"
+          OUT="dist-android-aarch64"
+          STAGE="cardo-v${VERSION}-android-aarch64"
+
+          mkdir -p "$OUT" "$STAGE" android/app/src/main/jniLibs/arm64-v8a
+          cp "$BIN" "$OUT/cardo-android-aarch64"
+          chmod +x "$OUT/cardo-android-aarch64"
+          cp "$BIN" android/app/src/main/jniLibs/arm64-v8a/libcardo_bin.so
+          chmod +x android/app/src/main/jniLibs/arm64-v8a/libcardo_bin.so
+
+          # Package Termux tarball alongside APK
+          cp "$BIN" "$STAGE/cardo"
+          chmod +x "$STAGE/cardo"
+          cp cardo.example.yaml README.md LICENSE "$STAGE/"
+          tar -czf "$OUT/${STAGE}.tar.gz" "$STAGE"
+
+          # Decode release signing keystore (never committed to repo)
+          KS_FILE="$(mktemp /tmp/cardo-ks-XXXXXX.p12)"
+          trap 'rm -f "$KS_FILE"' EXIT
+          chmod 600 "$KS_FILE"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KS_FILE"
+
+          export ANDROID_HOME="$SDK"
+          export CARDO_ANDROID_KEYSTORE_PATH="$KS_FILE"
+          export CARDO_ANDROID_KEYSTORE_PASS="$ANDROID_KEYSTORE_PASS"
+          export CARDO_ANDROID_KEY_ALIAS="$ANDROID_KEY_ALIAS"
+          export CARDO_ANDROID_KEY_PASS="$ANDROID_KEY_PASS"
+
+          gradle -p android assembleRelease --no-daemon \
+            -PcardoVersionName="$VERSION" \
+            -PcardoVersionCode="$VERSION_CODE" \
+            -PcardoPublisherPubkeyHex="${CARDO_PUBLISHER_PUBKEY_HEX:-}"
+
+          APK_SRC="android/app/build/outputs/apk/release/app-release.apk"
+          APK_DST="$OUT/cardo-v${VERSION}-android-aarch64.apk"
+          cp "$APK_SRC" "$APK_DST"
+
+          # Verify APK signature and prove zero VPN permission in compiled manifest
+          "$SDK/build-tools/35.0.0/apksigner" verify --verbose "$APK_DST"
+          PERMS="$("$SDK/build-tools/35.0.0/aapt2" dump permissions "$APK_DST")"
+          echo "$PERMS"
+          if printf '%s\n' "$PERMS" | grep -qi "VPN"; then
+            echo "::error::Compiled APK unexpectedly requests a VPN permission!"
+            exit 1
+          fi
+          ls -lh "$OUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android-aarch64
+          path: dist-android-aarch64/*
+          if-no-files-found: error
+
   publish-release:
-    needs: [validate-tag, build]
+    needs: [validate-tag, build, build-android]
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
+      CARDO_RELEASE_SIGNING_KEY: ${{ secrets.CARDO_RELEASE_SIGNING_KEY }}
+      CARDO_PUBLISHER_PUBKEY_HEX: ${{ vars.CARDO_PUBLISHER_PUBKEY_HEX }}
     steps:
       - uses: actions/checkout@v4
 
@@ -204,15 +359,98 @@ jobs:
         with:
           pattern: release-*
           merge-multiple: true
-          path: dist-release
+          path: dist-raw
 
-      - name: Generate unified SHA256SUMS and verify checksums
+      - name: Download previous stable release binaries for qbsdiff incremental deltas
+        id: prev
         run: |
           set -euo pipefail
+          TAG="${{ needs.validate-tag.outputs.tag }}"
+          mkdir -p prev-release
+          PREV_TAG="$(gh release list --exclude-drafts --exclude-pre-releases --limit 20 --json tagName \
+            --jq "[.[] | select(.tagName != \"$TAG\") | .tagName][0] // empty")"
+          echo "prev_tag=$PREV_TAG" >> "$GITHUB_OUTPUT"
+          if [ -n "$PREV_TAG" ]; then
+            PREV_VER="${PREV_TAG#v}"
+            echo "prev_version=$PREV_VER" >> "$GITHUB_OUTPUT"
+            echo "Downloading previous stable release binaries from $PREV_TAG..."
+            for PAT in "cardo-linux-x86_64" "cardo-darwin-aarch64" "cardo-darwin-x86_64" "cardo-android-aarch64" \
+                       "cardo-probe-linux-x86_64" "cardo-probe-darwin-aarch64" "cardo-probe-darwin-x86_64"; do
+              gh release download "$PREV_TAG" --pattern "$PAT" --dir prev-release || true
+            done
+            ls -lh prev-release || true
+          else
+            echo "prev_version=" >> "$GITHUB_OUTPUT"
+            echo "No previous stable release found; skipping delta generation."
+          fi
+
+      - name: Sign artifacts, generate verified qbsdiff deltas & unified release-manifest.json
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.validate-tag.outputs.version }}"
+          PREV_VER="${{ steps.prev.outputs.prev_version }}"
+
+          mkdir -p dist-release
+          # Copy user archives (.apk, .zip, .tar.gz) to dist-release
+          for f in dist-raw/*.apk dist-raw/*.zip dist-raw/*.tar.gz; do
+            [ -f "$f" ] && cp "$f" dist-release/
+          done
+
+          # Copy packer outside dist-release to avoid ETXTBSY while packing cardo-linux-x86_64
+          cp dist-raw/cardo-linux-x86_64 /tmp/cardo-packer
+          chmod +x /tmp/cardo-packer
+
+          KEY_FILE="$(mktemp /tmp/cardo-ed25519-XXXXXX.hex)"
+          trap 'rm -f "$KEY_FILE" /tmp/cardo-packer' EXIT
+          chmod 600 "$KEY_FILE"
+          printf '%s\n' "$CARDO_RELEASE_SIGNING_KEY" > "$KEY_FILE"
+
+          pack_one() {
+            local comp="$1"
+            local plat="$2"
+            local new_bin="dist-raw/${comp}-${plat}"
+            local old_bin="prev-release/${comp}-${plat}"
+            [ -f "$new_bin" ] || return 0
+
+            local args=(
+              pack-release
+              --merge
+              --new "$new_bin"
+              --out dist-release
+              --version "$VERSION"
+              --component "$comp"
+              --platform "$plat"
+              --signing-key-file "$KEY_FILE"
+            )
+            if [ -n "$PREV_VER" ] && [ -f "$old_bin" ]; then
+              args+=(--old "$old_bin" --from-version "$PREV_VER")
+            fi
+            /tmp/cardo-packer "${args[@]}"
+          }
+
+          pack_one cardo linux-x86_64
+          pack_one cardo darwin-aarch64
+          pack_one cardo darwin-x86_64
+          pack_one cardo android-aarch64
+          pack_one cardo-probe linux-x86_64
+          pack_one cardo-probe darwin-aarch64
+          pack_one cardo-probe darwin-x86_64
+
+          if [ -n "${CARDO_PUBLISHER_PUBKEY_HEX:-}" ]; then
+            ACTUAL_PUB="$(tr -d '\r\n' < dist-release/publisher.pub.hex)"
+            if [ "$ACTUAL_PUB" != "$CARDO_PUBLISHER_PUBKEY_HEX" ]; then
+              echo "::error::Derived publisher.pub.hex ($ACTUAL_PUB) does not match CARDO_PUBLISHER_PUBKEY_HEX"
+              exit 1
+            fi
+          fi
+
+          # Regenerate unified SHA256SUMS across ALL release assets (binaries, deltas, APK, zips, tarballs, manifest)
           cd dist-release
+          rm -f SHA256SUMS
           LC_ALL=C sha256sum * > SHA256SUMS
           sha256sum -c SHA256SUMS
           ls -lh
+          cat release-manifest.json
 
       - name: Publish formal GitHub Release
         run: |

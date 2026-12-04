@@ -7,11 +7,12 @@
 import { useState } from "preact/hooks";
 import { ArrowUpRightIcon } from "../components/Icons.tsx";
 import {
-  Badge,
   EmptyState,
   InlineErrorBanner,
+  MetaText,
   SectionHeader,
   StatusDot,
+  ViewSkeleton,
 } from "../components/Primitives.tsx";
 import {
   accessBadgeLabel,
@@ -67,13 +68,18 @@ function ServiceTile({ service }: { service: PortalServiceView }) {
 
       <div class="service-tile-bottom">
         <div class="service-tile-meta">
-          <Badge tone={accessBadgeTone(service.access_badge)}>
+          <MetaText tone={accessBadgeTone(service.access_badge)}>
             {accessBadgeLabel(service.access_badge)}
-          </Badge>
+          </MetaText>
           {service.issue_badge ? (
-            <Badge tone={tone === "crit" ? "crit" : "warn"}>
-              {service.issue_badge}
-            </Badge>
+            <>
+              <span class="cell-sub" aria-hidden="true">
+                ·
+              </span>
+              <MetaText tone={tone === "crit" ? "crit" : "warn"}>
+                {service.issue_badge}
+              </MetaText>
+            </>
           ) : null}
         </div>
         {service.latency_ms !== null ? (
@@ -130,9 +136,15 @@ export function HubView({ snapshot, loading, error, onRetry }: HubViewProps) {
   if (!snapshot) {
     return (
       <div class="view-stack" data-cardo-view="hub">
-        <EmptyState
-          text={loading ? "Loading hub state..." : "No hub snapshot available."}
-        />
+        {loading ? (
+          <ViewSkeleton variant="hub" />
+        ) : (
+          <EmptyState
+            text="No hub snapshot available."
+            actionLabel="Retry"
+            onAction={onRetry}
+          />
+        )}
       </div>
     );
   }
@@ -212,14 +224,18 @@ export function HubView({ snapshot, loading, error, onRetry }: HubViewProps) {
                   tone={severityTone(alert.severity)}
                   label={alert.severity}
                 />
-                <Badge tone={severityTone(alert.severity)} mono>
+                <MetaText
+                  tone={severityTone(alert.severity)}
+                  mono
+                  className="alert-source"
+                >
                   {alert.source}
-                </Badge>
+                </MetaText>
                 <span class="alert-title">{alert.title}</span>
                 <span class="alert-detail" title={alert.detail}>
                   {alert.detail}
                 </span>
-                <span class="cell-sub mono num">
+                <span class="alert-ts cell-sub mono num">
                   {formatRelativeTime(alert.ts)}
                 </span>
               </li>
@@ -235,9 +251,9 @@ export function HubView({ snapshot, loading, error, onRetry }: HubViewProps) {
             />
             <span class="cell-primary">All systems nominal</span>
             {snapshot.dropped_events > 0 ? (
-              <Badge tone="warn" mono>
-                {snapshot.dropped_events} dropped pulses
-              </Badge>
+              <MetaText tone="warn" mono>
+                · {snapshot.dropped_events} dropped pulses
+              </MetaText>
             ) : null}
           </div>
           {statusControls}

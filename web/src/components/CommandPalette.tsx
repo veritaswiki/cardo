@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "preact/hooks";
 import { ArrowUpRightIcon, CloseIcon, SearchIcon } from "./Icons.tsx";
-import { Badge, Kbd, StatusDot } from "./Primitives.tsx";
+import { Kbd, MetaText, StatusDot } from "./Primitives.tsx";
 
 export type PaletteGroup =
   | "Navigate"
@@ -222,16 +222,18 @@ export function CommandPalette({
                   >
                     <div class="palette-item-left">
                       {item.dotTone ? <StatusDot tone={item.dotTone} /> : null}
-                      <span class="palette-item-label">{item.label}</span>
-                      {item.subtitle ? (
-                        <span class="palette-item-sub mono">{item.subtitle}</span>
-                      ) : null}
+                      <span class="palette-item-text">
+                        <span class="palette-item-label">{item.label}</span>
+                        {item.subtitle ? (
+                          <span class="palette-item-sub mono">{item.subtitle}</span>
+                        ) : null}
+                      </span>
                     </div>
                     <div class="palette-item-right">
                       {item.badge ? (
-                        <Badge tone={item.badgeTone ?? "muted"} mono>
+                        <MetaText tone={item.badgeTone ?? "muted"} mono>
                           {item.badge}
-                        </Badge>
+                        </MetaText>
                       ) : null}
                       {item.shortcut ? <Kbd>{item.shortcut}</Kbd> : null}
                       {item.external ? (

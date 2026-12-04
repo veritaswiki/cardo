@@ -28,16 +28,23 @@ import {
   Kbd,
   KvItem,
   SectionHeader,
+  ViewSkeleton,
 } from "../components/Primitives.tsx";
 import {
   VirtualLogList,
   filterLogEntriesOptimistic,
 } from "../components/VirtualLogList.tsx";
-import { formatShortSha } from "../lib/format.ts";
+import {
+  formatBytes,
+  formatLatencyMs,
+  formatShortSha,
+  streamKindLabel,
+} from "../lib/format.ts";
 import { useCopyFeedback } from "../lib/useCopyFeedback.ts";
 import { useResource } from "../lib/useResource.ts";
 import type {
   DiagnosticBundle,
+  LogEntry,
   LogQueryParams,
   LogsResponse,
   StreamKind,
@@ -137,6 +144,83 @@ function DiagnosticDrawer({
   );
 }
 
+function LogEntryDrawer({
+  entry,
+  onClose,
+}: {
+  entry: LogEntry;
+  onClose: () => void;
+}) {
+  const { copiedKey, copyError, copy, clearCopyError } = useCopyFeedback();
+  const formattedJson = `${JSON.stringify(entry, null, 2)}\n`;
+  const copied = copiedKey === "log-entry-json";
+
+  return (
+    <Drawer
+      title={entry.source}
+      subtitle={`${entry.ts} · ${streamKindLabel(entry.kind)}`}
+      closeLabel="Close log entry detail"
+      entity="log-detail"
+      entityId={String(entry.id ?? entry.req_id ?? entry.ts)}
+      onClose={onClose}
+    >
+      {copyError ? (
+        <InlineBanner tone="crit" onDismiss={clearCopyError}>
+          <span>{copyError}</span>
+        </InlineBanner>
+      ) : null}
+
+      <dl class="kv-grid">
+        <KvItem
+          label="Severity / Class"
+          value={`${entry.severity} · ${entry.err_class}`}
+        />
+        <KvItem
+          label="HTTP Status"
+          value={entry.status !== null ? String(entry.status) : "—"}
+        />
+        <KvItem
+          label="Node / Service"
+          value={[entry.node_id, entry.service].filter(Boolean).join(" · ") || "—"}
+        />
+        <KvItem
+          label="Timing / Bytes"
+          value={
+            [
+              entry.ttft_ms !== null ? `ttft ${formatLatencyMs(entry.ttft_ms)}` : null,
+              entry.total_ms !== null ? formatLatencyMs(entry.total_ms) : null,
+              entry.bytes !== null ? formatBytes(entry.bytes) : null,
+            ]
+              .filter(Boolean)
+              .join(" · ") || "—"
+          }
+        />
+      </dl>
+
+      <div class="section-actions">
+        <button
+          type="button"
+          class="btn btn-primary"
+          onClick={() => void copy(formattedJson, "log-entry-json")}
+        >
+          {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+          {copied ? "Copied JSON" : "Copy Entry JSON"}
+        </button>
+      </div>
+
+      <section class="section-block">
+        <h3 class="section-eyebrow">Redacted Message</h3>
+        <pre class="code-block">
+          <code>
+            {entry.message}
+            {entry.req_id ? `\nreq_id: ${entry.req_id}` : ""}
+          </code>
+        </pre>
+      </section>
+    </Drawer>
+  );
+}
+
 export function LogsView({
   refreshSeq,
   autoExport = false,
@@ -152,6 +236,7 @@ export function LogsView({
   const [exportError, setExportError] = useState<string | null>(null);
   const [diagnosticBundle, setDiagnosticBundle] =
     useState<DiagnosticBundle | null>(null);
+  const [selectedEntry, setSelectedEntry] = useState<LogEntry | null>(null);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -337,12 +422,39 @@ export function LogsView({
       </section>
 
       {!response && loading ? (
-        <EmptyState text="Loading redacted log stream..." />
+        <ViewSkeleton variant="logs" />
       ) : displayedEntries.length === 0 ? (
-        <EmptyState text="No redacted log entries match the active filters." />
+        <EmptyState
+          text="No redacted log entries match the active filters."
+          actionLabel={
+            sourceFilter !== "all" || onlyErrors || keywordInput
+              ? "Reset filters"
+              : undefined
+          }
+          onAction={
+            sourceFilter !== "all" || onlyErrors || keywordInput
+              ? () => {
+                  setSourceFilter("all");
+                  setOnlyErrors(false);
+                  setKeywordInput("");
+                  setDebouncedKeyword("");
+                }
+              : undefined
+          }
+        />
       ) : (
-        <VirtualLogList entries={displayedEntries} />
+        <VirtualLogList
+          entries={displayedEntries}
+          onSelectEntry={setSelectedEntry}
+        />
       )}
+
+      {selectedEntry ? (
+        <LogEntryDrawer
+          entry={selectedEntry}
+          onClose={() => setSelectedEntry(null)}
+        />
+      ) : null}
 
       {diagnosticBundle ? (
         <DiagnosticDrawer

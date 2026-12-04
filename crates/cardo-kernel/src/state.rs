@@ -7,7 +7,8 @@ use crate::updater::build_update_status_view;
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use cardo_core::config::{
-    CardoConfig, SecretRef, consume_config_backup, list_config_backups, write_config_backup,
+    CardoConfig, OutboundConfig, OutboundLane, SecretRef, consume_config_backup,
+    list_config_backups, write_config_backup,
 };
 use cardo_core::crypto::{ReplayGuard, ensure_dir_0700, write_file_0600};
 use cardo_core::model::{
@@ -52,10 +53,101 @@ impl std::fmt::Display for RollbackError {
 
 impl std::error::Error for RollbackError {}
 
+fn build_proxy_http_client(
+    proxy_url: Option<&str>,
+    disable_keepalive: bool,
+) -> Result<reqwest::Client> {
+    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+    if disable_keepalive {
+        builder = builder.pool_max_idle_per_host(0);
+    }
+    if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let proxy = reqwest::Proxy::all(raw_proxy).with_context(|| {
+            format!(
+                "failed configuring outbound proxy '{}'",
+                redact_text(raw_proxy)
+            )
+        })?;
+        builder = builder.proxy(proxy);
+    } else {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .context("failed building outbound proxy HTTP client")
+}
+
+/// 3-lane outbound HTTP client pool swapped atomically via `ArcSwap<RuntimeState>`.
+/// - Lane 1 (`LoopbackOrLan`): always direct (`no_proxy`), zero loop risk
+/// - Lane 2 (`Tailnet`): optional loopback SOCKS5/HTTP userspace `tsnet` bridge
+/// - Lane 3 (`External`): optional loopback proxy (e.g. Bettbox/Mihomo mixed port)
+pub struct OutboundClients {
+    loopback_no_keepalive: reqwest::Client,
+    loopback_keepalive: reqwest::Client,
+    tailnet_no_keepalive: reqwest::Client,
+    tailnet_keepalive: reqwest::Client,
+    external_no_keepalive: reqwest::Client,
+    external_keepalive: reqwest::Client,
+}
+
+impl OutboundClients {
+    pub fn from_config(cfg: &OutboundConfig) -> Result<Self> {
+        let loopback_no_keepalive = build_proxy_http_client(None, true)?;
+        let loopback_keepalive = build_proxy_http_client(None, false)?;
+
+        let tailnet_proxy = cfg
+            .tailnet_socks_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (tailnet_no_keepalive, tailnet_keepalive) = match tailnet_proxy {
+            Some(url) => (
+                build_proxy_http_client(Some(url), true)?,
+                build_proxy_http_client(Some(url), false)?,
+            ),
+            None => (loopback_no_keepalive.clone(), loopback_keepalive.clone()),
+        };
+
+        let external_proxy = cfg
+            .external_proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (external_no_keepalive, external_keepalive) = match external_proxy {
+            Some(url) => (
+                build_proxy_http_client(Some(url), true)?,
+                build_proxy_http_client(Some(url), false)?,
+            ),
+            None => (loopback_no_keepalive.clone(), loopback_keepalive.clone()),
+        };
+
+        Ok(Self {
+            loopback_no_keepalive,
+            loopback_keepalive,
+            tailnet_no_keepalive,
+            tailnet_keepalive,
+            external_no_keepalive,
+            external_keepalive,
+        })
+    }
+
+    pub fn select(&self, lane: OutboundLane, disable_keepalive: bool) -> &reqwest::Client {
+        match (lane, disable_keepalive) {
+            (OutboundLane::LoopbackOrLan, true) => &self.loopback_no_keepalive,
+            (OutboundLane::LoopbackOrLan, false) => &self.loopback_keepalive,
+            (OutboundLane::Tailnet, true) => &self.tailnet_no_keepalive,
+            (OutboundLane::Tailnet, false) => &self.tailnet_keepalive,
+            (OutboundLane::External, true) => &self.external_no_keepalive,
+            (OutboundLane::External, false) => &self.external_keepalive,
+        }
+    }
+}
+
 /// Immutable Yang-plane snapshot swapped atomically via `ArcSwap`.
 pub struct RuntimeState {
     pub config: CardoConfig,
     pub modules: CardoModules,
+    pub outbound_clients: OutboundClients,
     pub inflight_limiter: Arc<Semaphore>,
     pub loaded_at: chrono::DateTime<Utc>,
     pub config_sha256: String,
@@ -64,10 +156,12 @@ pub struct RuntimeState {
 impl RuntimeState {
     pub fn new(config: CardoConfig, modules: CardoModules) -> Result<Self> {
         let config_sha256 = config.canonical_sha256()?;
+        let outbound_clients = OutboundClients::from_config(&config.outbound)?;
         let max_inflight = config.server.max_inflight_streams.max(1);
         Ok(Self {
             config,
             modules,
+            outbound_clients,
             inflight_limiter: Arc::new(Semaphore::new(max_inflight)),
             loaded_at: Utc::now(),
             config_sha256,
@@ -159,8 +253,6 @@ pub struct KernelState {
     pub hub_snapshot: Arc<RwLock<Option<HubSnapshot>>>,
     pub network_snapshot: Arc<RwLock<Option<NetworkSnapshot>>>,
     pub update_status: Arc<RwLock<UpdateStatusView>>,
-    pub loopback_client: reqwest::Client,
-    pub keepalive_client: reqwest::Client,
     module_builder: ModuleBuilder,
 }
 
@@ -210,21 +302,6 @@ impl KernelState {
         let (shutdown_tx, _shutdown_rx) = watch::channel(false);
         let (pulse_shutdown_tx, _pulse_shutdown_rx) = watch::channel(false);
 
-        // Dedicated non-keepalive loopback client eliminates ECONNRESET 502 races
-        // against local MCP/model upstreams with short idle timeouts.
-        let loopback_client = reqwest::Client::builder()
-            .pool_max_idle_per_host(0)
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .context("failed building non-keepalive proxy HTTP client")?;
-
-        let keepalive_client = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(10))
-            .build()
-            .context("failed building keepalive proxy HTTP client")?;
-
         let initial_update = build_update_status_view(&config.update, 0, 0, false, None, None);
 
         let state = Arc::new(Self {
@@ -245,8 +322,6 @@ impl KernelState {
             hub_snapshot: Arc::new(RwLock::new(None)),
             network_snapshot: Arc::new(RwLock::new(None)),
             update_status: Arc::new(RwLock::new(initial_update)),
-            loopback_client,
-            keepalive_client,
             module_builder,
         });
 
