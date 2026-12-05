@@ -1296,6 +1296,13 @@ pub fn validate_workspace_resources(doc: &WorkspaceResourcesDoc) -> Vec<String> 
                 "model_contracts[{idx}] ('{alias}') context_window must be > 0"
             ));
         }
+        if let Some(budget) = mc.daily_budget_usd
+            && (!budget.is_finite() || budget < 0.0)
+        {
+            errors.push(format!(
+                "model_contracts[{idx}] ('{alias}') daily_budget_usd ({budget}) must be a finite number >= 0.0"
+            ));
+        }
     }
 
     // 5. Nodes (unique IDs + safe URL if scheme present)

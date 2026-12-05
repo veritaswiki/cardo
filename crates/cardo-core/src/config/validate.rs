@@ -88,6 +88,9 @@ fn validate_url_field(raw: &str, field: &str, allowed_schemes: &[&str]) -> Resul
             allowed_schemes.join(", ")
         );
     }
+    if parsed.host_str().is_none() {
+        bail!("URL at '{field}' must specify a host");
+    }
     Ok(())
 }
 
@@ -439,6 +442,14 @@ impl CardoConfig {
                 self.mesh.disk_warn_pct, self.mesh.disk_critical_pct
             ));
         }
+        if !self.mesh.steal_warn_pct.is_finite()
+            || !(0.0..=100.0).contains(&self.mesh.steal_warn_pct)
+        {
+            errors.push(format!(
+                "invalid mesh.steal_warn_pct ({}): must be a finite number within 0.0..=100.0",
+                self.mesh.steal_warn_pct
+            ));
+        }
         for unit in self
             .mesh
             .system_units
@@ -542,6 +553,13 @@ impl CardoConfig {
             if alias.context_window == 0 {
                 errors.push(format!(
                     "ai_pipe.model_aliases[{idx}] ('{name}') context_window must be > 0"
+                ));
+            }
+            if let Some(budget) = alias.daily_budget_usd
+                && (!budget.is_finite() || budget < 0.0)
+            {
+                errors.push(format!(
+                    "ai_pipe.model_aliases[{idx}] ('{name}') daily_budget_usd ({budget}) must be a finite number >= 0.0"
                 ));
             }
         }

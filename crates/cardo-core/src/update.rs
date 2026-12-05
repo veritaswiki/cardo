@@ -422,7 +422,11 @@ pub fn parse_hhmm(raw: &str) -> Result<u16> {
     let Some((hh_str, mm_str)) = trimmed.split_once(':') else {
         bail!("invalid HH:MM time '{raw}'");
     };
-    if hh_str.len() != 2 || mm_str.len() != 2 {
+    if hh_str.len() != 2
+        || mm_str.len() != 2
+        || !hh_str.bytes().all(|b| b.is_ascii_digit())
+        || !mm_str.bytes().all(|b| b.is_ascii_digit())
+    {
         bail!("time '{raw}' must use zero-padded HH:MM format");
     }
     let hh: u16 = hh_str
@@ -525,12 +529,13 @@ fn write_staged_executable(dest: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 fn atomic_replace_from(src: &Path, dst: &Path) -> Result<()> {
-    let bytes = std::fs::read(src)
-        .with_context(|| format!("failed reading source binary {}", src.display()))?;
+    let bytes =
+        std::fs::read(src) // ASYNC-SYNC-OK: sync helper for atomic binary staging/swap
+            .with_context(|| format!("failed reading source binary {}", src.display()))?;
     #[cfg(unix)]
     let mode = {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(dst)
+        std::fs::metadata(dst) // ASYNC-SYNC-OK: sync helper reading target permissions before swap
             .map(|m| (m.permissions().mode() & 0o777) | 0o700)
             .unwrap_or(0o755)
     };
@@ -636,9 +641,16 @@ pub fn current_platform() -> Result<&'static str> {
 /// Validates that an update API or asset URL uses HTTPS (or loopback HTTP for offline tests).
 pub fn validate_update_url(url: &str) -> Result<()> {
     let safe_url = redact_text(url);
-    let parsed = Url::parse(url).with_context(|| format!("invalid update URL '{safe_url}'"))?;
+    let parsed =
+        Url::parse(url.trim()).with_context(|| format!("invalid update URL '{safe_url}'"))?;
     match parsed.scheme() {
-        "https" => Ok(()),
+        "https" => {
+            if parsed.host_str().is_some() {
+                Ok(())
+            } else {
+                bail!("update URL '{safe_url}' must specify a host")
+            }
+        }
         "http" => {
             if parsed.host_str().is_some_and(is_loopback_host) {
                 Ok(())
@@ -697,7 +709,7 @@ struct StagedCleanupGuard(PathBuf);
 
 impl Drop for StagedCleanupGuard {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(&self.0); // ASYNC-SYNC-OK: synchronous Drop cleanup of staged temp file
     }
 }
 
@@ -851,7 +863,8 @@ pub async fn run_component_self_update(opts: &ComponentUpdateOptions) -> Result<
     if let Some(delta) = matching_delta
         && let Some(delta_asset) = release.assets.iter().find(|a| a.name == delta.asset_name)
     {
-        let old_bytes = std::fs::read(&target_bin)
+        let old_bytes = tokio::fs::read(&target_bin)
+            .await
             .with_context(|| format!("failed reading current binary {}", target_bin.display()))?;
         let delta_bytes = download_bounded(
             &client,

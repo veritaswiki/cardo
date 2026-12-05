@@ -102,6 +102,14 @@ fn diff_json(
                         n_by_key.insert(k, v);
                     }
                 }
+                if o_by_key.len() != o_arr.len() || n_by_key.len() != n_arr.len() {
+                    changed.push(ConfigDiffChange {
+                        path: prefix.to_string(),
+                        before: old.clone(),
+                        after: new.clone(),
+                    });
+                    return;
+                }
                 let mut keys: BTreeSet<&String> = BTreeSet::new();
                 keys.extend(o_by_key.keys());
                 keys.extend(n_by_key.keys());

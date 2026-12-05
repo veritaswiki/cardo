@@ -228,14 +228,12 @@ fn domain_matches_suffix(host_lower: &str, suffix: &str) -> bool {
         return false;
     }
     if let Some(bare) = clean.strip_prefix('.') {
-        host_lower == bare || host_lower.ends_with(&clean)
+        !bare.is_empty() && (host_lower == bare || host_lower.ends_with(&clean))
     } else {
         host_lower == clean
-            || (host_lower.ends_with(&clean)
-                && host_lower
-                    .as_bytes()
-                    .get(host_lower.len().saturating_sub(clean.len() + 1))
-                    == Some(&b'.'))
+            || host_lower
+                .strip_suffix(&clean)
+                .is_some_and(|prefix| prefix.ends_with('.'))
     }
 }
 
