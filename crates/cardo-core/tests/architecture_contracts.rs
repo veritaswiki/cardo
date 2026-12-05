@@ -5,7 +5,7 @@ use cardo_core::crypto::{
     DEFAULT_PROBE_REPLAY_WINDOW_SECS, ReplayGuard, generate_ed25519_keypair, sha256_hex,
     sign_ed25519_hex, sign_probe_payload, verify_ed25519_hex, verify_probe_payload,
 };
-use cardo_core::exec::{run_cmd, run_cmd_with_allowlist};
+use cardo_core::exec::{MAX_TIMEOUT_SECS, run_cmd, run_cmd_with_allowlist};
 use cardo_core::module::{
     Capability, CapabilityGuard, ModuleManifest, SandboxGuard, SlotKind, sign_manifest_hex,
     verify_manifest_signature,
@@ -533,6 +533,72 @@ async fn exec_run_cmd_enforces_allowlist_forbids_shell_and_times_out() {
         .await
         .unwrap_err();
     assert!(timeout_err.to_string().contains("timed out"));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn exec_run_cmd_rejects_path_spoofing_dangerous_envs_and_invalid_timeouts() {
+    for spoofed in [
+        "/tmp/evil/uname",
+        "./uname",
+        "sub/uname",
+        "/usr/bin/./uname",
+        "/usr/bin/../bin/uname",
+        "/usr/bin/uname/",
+    ] {
+        assert!(
+            run_cmd(spoofed, &["-s"], None, 5).await.is_err(),
+            "spoofed path '{spoofed}' must be rejected"
+        );
+    }
+
+    assert!(
+        run_cmd_with_allowlist("uname", &["-s"], None, 5, &[])
+            .await
+            .is_err(),
+        "empty allowlist must be rejected"
+    );
+    assert!(
+        run_cmd_with_allowlist("tool", &[], None, 5, &["/opt/app/tool"])
+            .await
+            .is_err(),
+        "path allowlist entry must not match bare program name"
+    );
+
+    let secret_val = "DO_NOT_LEAK_ENV_VALUE_12345";
+    for bad_key in ["ld_preload", "LD_LIBRARY_PATH", "BASH_ENV", "", "BAD=KEY"] {
+        let mut envs = std::collections::HashMap::new();
+        envs.insert(bad_key.to_string(), secret_val.to_string());
+        let err = run_cmd("uname", &["-s"], Some(&envs), 5)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains(secret_val),
+            "error for env key '{bad_key}' must not leak value: {err}"
+        );
+    }
+
+    let mut nul_envs = std::collections::HashMap::new();
+    nul_envs.insert("LC_ALL".to_string(), format!("{secret_val}\0x"));
+    let nul_err = run_cmd("uname", &["-s"], Some(&nul_envs), 5)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(!nul_err.contains(secret_val));
+
+    assert!(run_cmd("uname", &["-s"], None, 0).await.is_err());
+    assert!(
+        run_cmd("uname", &["-s"], None, MAX_TIMEOUT_SECS + 1)
+            .await
+            .is_err()
+    );
+
+    let mut safe_envs = std::collections::HashMap::new();
+    safe_envs.insert("LC_ALL".to_string(), "C".to_string());
+    let ok = run_cmd("uname", &["-s"], Some(&safe_envs), 1)
+        .await
+        .unwrap();
+    assert_eq!(ok.status_code, 0);
 }
 
 // ---------------------------------------------------------------------------
