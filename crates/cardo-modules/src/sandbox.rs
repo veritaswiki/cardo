@@ -81,6 +81,19 @@ pub fn verify_signed_manifest(
     manifest: &ModuleManifest,
     expected_slot: SlotKind,
 ) -> Result<CapabilityGuard> {
+    if pubkey_hex.trim().is_empty() {
+        bail!("module verification pubkey_hex must not be empty");
+    }
+    if manifest.id.trim().is_empty() {
+        bail!("module manifest id must not be empty");
+    }
+    if manifest.version.trim().is_empty() {
+        bail!("module manifest version must not be empty");
+    }
+    let sha = manifest.sha256.as_str();
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("module manifest sha256 must be 64 ASCII hex characters");
+    }
     if manifest.slot != expected_slot {
         bail!(
             "manifest slot mismatch: expected {:?}, got {:?}",
@@ -173,5 +186,58 @@ mod tests {
         escalated.ed25519_sig = sign_manifest_hex(&sk, &escalated);
         let err = verify_signed_manifest(&pk_hex, &escalated, SlotKind::Portal).unwrap_err();
         assert!(err.to_string().contains("least-privilege"));
+    }
+
+    #[test]
+    fn structural_manifest_invariants_rejected_even_when_signed() {
+        let (sk, pk_hex) = generate_ed25519_keypair();
+
+        // Empty / whitespace pubkey_hex
+        let mut valid = sample_manifest(SlotKind::Portal, vec![Capability::ReadConfig]);
+        valid.ed25519_sig = sign_manifest_hex(&sk, &valid);
+        assert!(verify_signed_manifest("   ", &valid, SlotKind::Portal).is_err());
+
+        // Empty id
+        let mut empty_id = sample_manifest(SlotKind::Portal, vec![Capability::ReadConfig]);
+        empty_id.id = "   ".to_string();
+        empty_id.ed25519_sig = sign_manifest_hex(&sk, &empty_id);
+        assert!(verify_signed_manifest(&pk_hex, &empty_id, SlotKind::Portal).is_err());
+
+        // Empty version
+        let mut empty_ver = sample_manifest(SlotKind::Portal, vec![Capability::ReadConfig]);
+        empty_ver.version = " ".to_string();
+        empty_ver.ed25519_sig = sign_manifest_hex(&sk, &empty_ver);
+        assert!(verify_signed_manifest(&pk_hex, &empty_ver, SlotKind::Portal).is_err());
+
+        // Short sha256
+        let mut short_sha = sample_manifest(SlotKind::Portal, vec![Capability::ReadConfig]);
+        short_sha.sha256 = "deadbeef".to_string();
+        short_sha.ed25519_sig = sign_manifest_hex(&sk, &short_sha);
+        assert!(verify_signed_manifest(&pk_hex, &short_sha, SlotKind::Portal).is_err());
+
+        // Non-hex 64-char sha256
+        let mut non_hex_sha = sample_manifest(SlotKind::Portal, vec![Capability::ReadConfig]);
+        non_hex_sha.sha256 = "z".repeat(64);
+        non_hex_sha.ed25519_sig = sign_manifest_hex(&sk, &non_hex_sha);
+        assert!(verify_signed_manifest(&pk_hex, &non_hex_sha, SlotKind::Portal).is_err());
+    }
+
+    #[test]
+    fn cross_slot_least_privilege_isolation_blocks_unauthorized_capabilities() {
+        let (sk, pk_hex) = generate_ed25519_keypair();
+
+        for (slot, forbidden_cap) in [
+            (SlotKind::Ingress, Capability::ReadSecretsRef),
+            (SlotKind::AiPipe, Capability::ApplyConfig),
+            (SlotKind::Ledger, Capability::RouteModels),
+        ] {
+            let mut manifest = sample_manifest(slot, vec![Capability::ReadConfig, forbidden_cap]);
+            manifest.ed25519_sig = sign_manifest_hex(&sk, &manifest);
+            let err = verify_signed_manifest(&pk_hex, &manifest, slot).unwrap_err();
+            assert!(
+                err.to_string().contains("least-privilege"),
+                "slot {slot:?} must reject {forbidden_cap:?}: {err}"
+            );
+        }
     }
 }

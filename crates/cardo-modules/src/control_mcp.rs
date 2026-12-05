@@ -33,6 +33,7 @@ use uuid::Uuid;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_STORED_PLANS: usize = 64;
+const MAX_PROPOSED_YAML_BYTES: usize = 512 * 1024;
 const PLANS_STATE_FILENAME: &str = "control-plans.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -660,6 +661,17 @@ impl ControlMcpSlot for DefaultControlMcp {
             .check_capability(Capability::ProposeConfig)
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
+        if proposed_yaml.trim().is_empty() {
+            bail!("proposed_yaml must not be empty");
+        }
+        if proposed_yaml.len() > MAX_PROPOSED_YAML_BYTES {
+            bail!(
+                "proposed_yaml exceeds maximum allowed size ({} > {} bytes)",
+                proposed_yaml.len(),
+                MAX_PROPOSED_YAML_BYTES
+            );
+        }
+
         let proposed = CardoConfig::load_from_yaml_str(proposed_yaml)
             .map_err(|e| anyhow::anyhow!("{}", self.vault.redact_text(&e.to_string())))?;
 
@@ -731,6 +743,10 @@ impl ControlMcpSlot for DefaultControlMcp {
         if !self.config.allow_apply {
             bail!("apply_plan is disabled by control_mcp.allow_apply=false");
         }
+        let plan_id = plan_id.trim();
+        if plan_id.is_empty() {
+            bail!("plan_id must not be empty");
+        }
 
         let current_sha = current.canonical_sha256()?;
         let now = Utc::now();
@@ -761,7 +777,14 @@ impl ControlMcpSlot for DefaultControlMcp {
                 .clone()
                 .ok_or_else(|| anyhow::anyhow!("plan '{plan_id}' payload already finalized"))?;
             proposed.validate()?;
-            (proposed, plan.proposed_sha256.clone())
+            let actual_sha = proposed.canonical_sha256()?;
+            if actual_sha != plan.proposed_sha256 {
+                bail!(
+                    "plan '{plan_id}' integrity check failed (expected proposed_sha256={}, actual={actual_sha})",
+                    plan.proposed_sha256
+                );
+            }
+            (proposed, actual_sha)
         };
 
         // Single-owner commit invariant: backup writing, atomic swap, and plan
@@ -1258,5 +1281,86 @@ mod tests {
             .unwrap();
         assert!(!blocked_apply.ok);
         assert_eq!(blocked_apply.err_class, ErrorClass::PolicyBlocked);
+
+        let blocked_rollback = control
+            .handle_call(
+                &ControlMcpCall {
+                    jsonrpc_id: Some(json!(2)),
+                    method: "tools/call".to_string(),
+                    tool_name: Some("cardo_rollback".to_string()),
+                    arguments: json!({}),
+                    principal: admin_principal(),
+                },
+                &ctx,
+            )
+            .await
+            .unwrap();
+        assert!(!blocked_rollback.ok);
+        assert_eq!(blocked_rollback.err_class, ErrorClass::PolicyBlocked);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn plan_yaml_bounds_and_tampered_plan_hash_are_rejected_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault: Arc<dyn VaultRefSlot> = Arc::new(DefaultVaultRef::new(
+            test_manifest(
+                SlotKind::VaultRef,
+                vec![Capability::ReadConfig, Capability::ReadSecretsRef],
+            ),
+            VaultConfig::default(),
+        ));
+        let control = DefaultControlMcp::new(
+            test_manifest(
+                SlotKind::ControlMcp,
+                vec![
+                    Capability::ReadConfig,
+                    Capability::ProposeConfig,
+                    Capability::ApplyConfig,
+                ],
+            ),
+            ControlMcpConfig::default(),
+            dir.path().to_path_buf(),
+            vault,
+        );
+
+        let base_cfg =
+            CardoConfig::load_from_yaml_str(include_str!("../../../cardo.example.yaml")).unwrap();
+
+        // 1. Blank proposed_yaml rejected before YAML parsing
+        let blank_err = control
+            .plan_config(&base_cfg, "   \n\t  ")
+            .await
+            .unwrap_err();
+        assert!(blank_err.to_string().contains("empty"));
+
+        // 2. Oversized proposed_yaml rejected before YAML parsing
+        let oversized = "a".repeat(MAX_PROPOSED_YAML_BYTES + 1);
+        let size_err = control
+            .plan_config(&base_cfg, &oversized)
+            .await
+            .unwrap_err();
+        assert!(size_err.to_string().contains("maximum allowed size"));
+
+        // 3. Blank plan_id rejected fail-closed
+        let blank_id_err = control.apply_plan("   ", &base_cfg).await.unwrap_err();
+        assert!(blank_id_err.to_string().contains("empty"));
+
+        // 4. Tampered proposed_sha256 on stored plan rejected fail-closed
+        let mut next_cfg = base_cfg.clone();
+        next_cfg.server.port = 18095;
+        let receipt = control
+            .plan_config(&base_cfg, &next_cfg.to_yaml_string().unwrap())
+            .await
+            .unwrap();
+        {
+            let mut plans = control.plans.write().unwrap();
+            let stored = plans.get_mut(&receipt.plan_id).unwrap();
+            stored.proposed_sha256 = "0".repeat(64);
+        }
+        let tamper_err = control
+            .apply_plan(&receipt.plan_id, &base_cfg)
+            .await
+            .unwrap_err();
+        assert!(tamper_err.to_string().contains("integrity"));
     }
 }

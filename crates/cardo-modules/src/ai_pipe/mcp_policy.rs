@@ -22,6 +22,7 @@ enum CompiledGlob {
     WildcardAll,
     Prefix(String),
     Suffix(String),
+    Contains(String),
 }
 
 enum ExactToolLookup {
@@ -51,8 +52,15 @@ impl CompiledToolSet {
         let mut globs = Vec::new();
         for raw in patterns {
             let pat = raw.trim();
+            if pat.is_empty() {
+                continue;
+            }
             if pat == "*" {
                 globs.push(CompiledGlob::WildcardAll);
+            } else if let Some(inner) = pat.strip_prefix('*').and_then(|s| s.strip_suffix('*'))
+                && !inner.is_empty()
+            {
+                globs.push(CompiledGlob::Contains(inner.to_string()));
             } else if let Some(prefix) = pat.strip_suffix('*') {
                 globs.push(CompiledGlob::Prefix(prefix.to_string()));
             } else if let Some(suffix) = pat.strip_prefix('*') {
@@ -61,6 +69,7 @@ impl CompiledToolSet {
                 exact_vec.push(pat.to_string());
             }
         }
+        let is_empty = exact_vec.is_empty() && globs.is_empty();
         let exact = if exact_vec.len() <= 16 {
             ExactToolLookup::Small(exact_vec)
         } else {
@@ -69,7 +78,7 @@ impl CompiledToolSet {
         Self {
             exact,
             globs,
-            is_empty: patterns.is_empty(),
+            is_empty,
         }
     }
 
@@ -83,6 +92,7 @@ impl CompiledToolSet {
                 CompiledGlob::WildcardAll => return true,
                 CompiledGlob::Prefix(p) if candidate.starts_with(p.as_str()) => return true,
                 CompiledGlob::Suffix(s) if candidate.ends_with(s.as_str()) => return true,
+                CompiledGlob::Contains(c) if candidate.contains(c.as_str()) => return true,
                 _ => {}
             }
         }
@@ -295,8 +305,16 @@ fn json_serialized_len(val: &Value) -> usize {
 
 fn glob_matches(pattern: &str, candidate: &str) -> bool {
     let pat = pattern.trim();
+    if pat.is_empty() {
+        return false;
+    }
     if pat == "*" {
         return true;
+    }
+    if let Some(inner) = pat.strip_prefix('*').and_then(|s| s.strip_suffix('*'))
+        && !inner.is_empty()
+    {
+        return candidate.contains(inner);
     }
     if let Some(prefix) = pat.strip_suffix('*') {
         return candidate.starts_with(prefix);
@@ -314,22 +332,30 @@ fn split_identifier_tokens(name: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut prev_lower = false;
+    let mut prev_upper = false;
+    let mut chars = name.chars().peekable();
 
-    for ch in name.chars() {
+    while let Some(ch) = chars.next() {
         if matches!(ch, '_' | '-' | '.' | '/' | ':' | ' ') {
             if !current.is_empty() {
                 tokens.push(current.to_ascii_lowercase());
                 current.clear();
             }
             prev_lower = false;
+            prev_upper = false;
             continue;
         }
-        if ch.is_ascii_uppercase() && prev_lower && !current.is_empty() {
+        let next_is_lower = chars.peek().is_some_and(|n| n.is_ascii_lowercase());
+        if ch.is_ascii_uppercase()
+            && !current.is_empty()
+            && (prev_lower || (prev_upper && next_is_lower))
+        {
             tokens.push(current.to_ascii_lowercase());
             current.clear();
         }
         current.push(ch);
         prev_lower = ch.is_ascii_lowercase() || ch.is_ascii_digit();
+        prev_upper = ch.is_ascii_uppercase();
     }
     if !current.is_empty() {
         tokens.push(current.to_ascii_lowercase());
@@ -371,16 +397,18 @@ pub fn evaluate_tool_policy(
     if profile
         .deny_tools
         .iter()
+        .filter(|pat| !pat.trim().is_empty())
         .any(|pat| glob_matches(pat, trimmed))
     {
         return Err(format!(
             "tool '{trimmed}' is explicitly denied by deny_tools"
         ));
     }
-    if !profile.allow_tools.is_empty() {
+    if profile.allow_tools.iter().any(|pat| !pat.trim().is_empty()) {
         if profile
             .allow_tools
             .iter()
+            .filter(|pat| !pat.trim().is_empty())
             .any(|pat| glob_matches(pat, trimmed))
         {
             return Ok(());
@@ -673,28 +701,42 @@ impl DefaultAiPipe {
             };
         };
 
-        let mut original_tools_count = None;
-        let mut filtered_tools_count = None;
+        let mut total_orig = 0usize;
+        let mut total_filtered = 0usize;
+        let mut matched_tools_list = false;
+        let read_only = profile.read_only;
 
-        // 1. Filter `result.tools` on `tools/list` responses (zero-alloc boolean policy check)
-        if let Some(tools) = body
-            .get_mut("result")
-            .and_then(|r| r.get_mut("tools"))
-            .and_then(Value::as_array_mut)
-        {
-            let orig = tools.len();
-            let read_only = profile.read_only;
-            tools.retain(|tool| {
-                tool.get("name")
-                    .and_then(Value::as_str)
-                    .is_some_and(|name| compiled.is_tool_allowed(read_only, name))
-            });
-            let filtered = tools.len();
-            original_tools_count = Some(orig);
-            filtered_tools_count = Some(filtered);
-
-            compiled.record_observed_counts(orig, filtered);
+        // 1. Filter `result.tools` on `tools/list` responses (single object or JSON-RPC batch array)
+        let items: &mut [Value] = match &mut body {
+            Value::Array(arr) => arr.as_mut_slice(),
+            obj @ Value::Object(_) => std::slice::from_mut(obj),
+            _ => &mut [],
+        };
+        for item in items {
+            if let Some(tools) = item
+                .get_mut("result")
+                .and_then(|r| r.get_mut("tools"))
+                .and_then(Value::as_array_mut)
+            {
+                let orig = tools.len();
+                tools.retain(|tool| {
+                    tool.get("name")
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| compiled.is_tool_allowed(read_only, name))
+                });
+                let filtered = tools.len();
+                total_orig = total_orig.saturating_add(orig);
+                total_filtered = total_filtered.saturating_add(filtered);
+                matched_tools_list = true;
+            }
         }
+
+        let (original_tools_count, filtered_tools_count) = if matched_tools_list {
+            compiled.record_observed_counts(total_orig, total_filtered);
+            (Some(total_orig), Some(total_filtered))
+        } else {
+            (None, None)
+        };
 
         // 2. Enforce `max_response_bytes`
         let truncated = match profile.max_response_bytes {
@@ -723,5 +765,144 @@ impl DefaultAiPipe {
             return (raw.to_string(), false);
         }
         truncate_utf8_with_marker(raw, limit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_profile() -> McpProfileConfig {
+        let cfg = cardo_core::config::CardoConfig::load_from_yaml_str(include_str!(
+            "../../../../cardo.example.yaml"
+        ))
+        .unwrap();
+        let mut profile = cfg
+            .ai_pipe
+            .mcp_profiles
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| {
+                serde_json::from_value(json!({
+                    "id": "test-ro",
+                    "path": "/mcp/test",
+                    "upstream_id": "test-up",
+                }))
+                .unwrap()
+            });
+        profile.id = "test-ro".to_string();
+        profile.read_only = true;
+        profile.allow_tools.clear();
+        profile.deny_tools.clear();
+        profile.write_tool_prefixes.clear();
+        profile.max_response_bytes = None;
+        profile
+    }
+
+    #[test]
+    fn acronym_camelcase_write_tools_blocked_and_safe_tools_allowed() {
+        assert_eq!(
+            split_identifier_tokens("HTTPDelete"),
+            vec!["http", "delete"]
+        );
+        assert_eq!(split_identifier_tokens("MCPWrite"), vec!["mcp", "write"]);
+        assert_eq!(split_identifier_tokens("SQLDrop"), vec!["sql", "drop"]);
+        assert_eq!(
+            split_identifier_tokens("dataset_read"),
+            vec!["dataset", "read"]
+        );
+        assert_eq!(split_identifier_tokens("offset_get"), vec!["offset", "get"]);
+
+        let profile = sample_profile();
+        for write_tool in ["HTTPDelete", "MCPWrite", "SQLDrop"] {
+            assert!(
+                evaluate_tool_policy(&profile, write_tool).is_err(),
+                "read_only profile must block acronym write tool '{write_tool}'"
+            );
+        }
+        for safe_tool in ["dataset_read", "offset_get"] {
+            assert!(
+                evaluate_tool_policy(&profile, safe_tool).is_ok(),
+                "read_only profile must allow safe tool '{safe_tool}'"
+            );
+        }
+    }
+
+    #[test]
+    fn whitespace_only_allow_and_deny_patterns_are_ignored() {
+        let mut profile = sample_profile();
+        profile.read_only = false;
+        profile.allow_tools = vec!["".to_string(), "   ".to_string(), "\t\n".to_string()];
+        profile.deny_tools = vec![" ".to_string(), "\t".to_string()];
+
+        assert!(evaluate_tool_policy(&profile, "dataset_read").is_ok());
+        assert!(evaluate_tool_policy(&profile, "custom_tool").is_ok());
+
+        let compiled = CompiledToolSet::compile(&profile.allow_tools);
+        assert!(compiled.is_empty);
+        assert!(!compiled.matches("dataset_read"));
+    }
+
+    #[test]
+    fn contains_glob_matching_in_policy_and_compiled_set() {
+        let mut profile = sample_profile();
+        profile.read_only = false;
+        profile.deny_tools = vec!["*secret*".to_string()];
+        profile.allow_tools = vec!["*read*".to_string()];
+
+        assert!(evaluate_tool_policy(&profile, "fetch_read_only").is_ok());
+        assert!(evaluate_tool_policy(&profile, "read_secret_key").is_err());
+        assert!(evaluate_tool_policy(&profile, "list_items").is_err());
+
+        let compiled = CompiledToolSet::compile(&profile.allow_tools);
+        assert!(!compiled.is_empty);
+        assert!(compiled.matches("fetch_read_only"));
+        assert!(!compiled.matches("list_items"));
+    }
+
+    #[test]
+    fn truncate_utf8_with_marker_respects_multibyte_boundaries_and_small_caps() {
+        let raw = "你好世界🚀这是一段包含多字节字符的测试文本🎉abcdef";
+        for max_bytes in [1usize, 5, 32, 64] {
+            let (out, truncated) = truncate_utf8_with_marker(raw, max_bytes);
+            assert!(truncated, "expected truncation for max_bytes={max_bytes}");
+            assert!(
+                out.len() <= max_bytes,
+                "output length {} exceeded max_bytes={max_bytes}",
+                out.len()
+            );
+            assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+        }
+    }
+
+    #[test]
+    fn enforce_json_response_budget_handles_oversized_strings_and_arrays() {
+        let mut str_body = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "content": [{
+                    "type": "text",
+                    "text": "a".repeat(4096)
+                }]
+            }
+        });
+        assert!(enforce_json_response_budget(&mut str_body, 512));
+        assert!(json_serialized_len(&str_body) <= 512);
+        let text = str_body["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("[cardo: truncated from"));
+
+        let numbers: Vec<i32> = (0..1000).collect();
+        let mut arr_body = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "result": {
+                "numbers": numbers
+            }
+        });
+        assert!(enforce_json_response_budget(&mut arr_body, 512));
+        assert!(json_serialized_len(&arr_body) <= 512);
+        assert_eq!(arr_body["id"], 2);
+        assert_eq!(arr_body["result"]["truncated"], true);
     }
 }
