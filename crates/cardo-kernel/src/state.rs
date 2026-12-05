@@ -1294,8 +1294,8 @@ impl KernelState {
             bytes: Some(new_yaml.len() as u64),
             redacted_summary: format!(
                 "config {action}: {} -> {}",
-                &old_sha[..old_sha.len().min(12)],
-                &new_sha[..new_sha.len().min(12)]
+                crate::http_util::safe_utf8_prefix(&old_sha, 12),
+                crate::http_util::safe_utf8_prefix(&new_sha, 12)
             ),
         });
 
@@ -1399,8 +1399,8 @@ impl KernelState {
             bytes: Some(prev_yaml.len() as u64),
             redacted_summary: format!(
                 "config rollback ({via}): {} -> {} from {restored_from}",
-                &old_sha[..old_sha.len().min(12)],
-                &restored_sha[..restored_sha.len().min(12)]
+                crate::http_util::safe_utf8_prefix(&old_sha, 12),
+                crate::http_util::safe_utf8_prefix(&restored_sha, 12)
             ),
         });
 

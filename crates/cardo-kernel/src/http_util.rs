@@ -732,6 +732,23 @@ pub async fn require_admin_auth(
         .map(|ctx| ctx.principal)
 }
 
+/// Returns the longest valid UTF-8 prefix of `s` whose byte length does not exceed `max_bytes`.
+/// Never panics on multi-byte UTF-8 boundaries or short strings.
+pub fn safe_utf8_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    s.get(..end).unwrap_or("")
+}
+
 /// Reads an HTTP request body dynamically capped by the live hot-reloaded
 /// `rt.config.server.max_request_body_bytes` (minimum 1024 bytes).
 pub async fn read_body_bounded(

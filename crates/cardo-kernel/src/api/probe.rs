@@ -1,6 +1,8 @@
 //! Edge Probe HMAC-SHA256 anti-replay heartbeat and redacted log batch ingest endpoints.
 
-use crate::http_util::{PulseParams, api_err, emit_gateway_pulse, read_body_bounded, scrub_text};
+use crate::http_util::{
+    PulseParams, api_err, emit_gateway_pulse, read_body_bounded, safe_utf8_prefix, scrub_text,
+};
 use crate::state::{KernelState, RuntimeState, resolve_secret_value};
 use axum::Json;
 use axum::extract::{Request, State};
@@ -12,6 +14,12 @@ use cardo_core::model::{
 };
 use chrono::Utc;
 use std::sync::Arc;
+use tracing::warn;
+
+/// Hard upper bound on probe log records accepted in a single ingest batch.
+pub const MAX_PROBE_LOG_BATCH_RECORDS: usize = 1_000;
+/// Hard upper bound (in UTF-8 bytes) per probe log record message before scrubbing/persistence.
+pub const MAX_PROBE_LOG_MESSAGE_BYTES: usize = 16 * 1024;
 
 fn verify_probe_hmac_request(
     state: &KernelState,
@@ -176,12 +184,16 @@ pub(super) async fn api_probe_heartbeat_handler(
     let received_at = match state.with_store(move |s| s.upsert_heartbeat(&hb_db)).await {
         Ok(ts) => ts,
         Err(err) => {
+            warn!(
+                error = %scrub_text(&rt, &err.to_string()),
+                "failed to persist probe heartbeat"
+            );
             return api_err(
                 &rt,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "heartbeat_persist_failed",
                 ErrorClass::Internal,
-                err.to_string(),
+                "failed to persist probe heartbeat",
             );
         }
     };
@@ -261,20 +273,35 @@ pub(super) async fn api_probe_logs_handler(
         );
     }
 
+    if batch.records.len() > MAX_PROBE_LOG_BATCH_RECORDS {
+        return api_err(
+            &rt,
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "probe_log_batch_too_large",
+            ErrorClass::PolicyBlocked,
+            format!("probe log batch exceeds maximum of {MAX_PROBE_LOG_BATCH_RECORDS} records"),
+        );
+    }
+
     for rec in &mut batch.records {
-        rec.message = scrub_text(&rt, &rec.message);
+        let bounded = safe_utf8_prefix(&rec.message, MAX_PROBE_LOG_MESSAGE_BYTES);
+        rec.message = scrub_text(&rt, bounded);
     }
 
     let node_id = batch.node_id.clone();
     let persisted = match state.with_store(move |s| s.insert_probe_logs(&batch)).await {
         Ok(n) => n,
         Err(err) => {
+            warn!(
+                error = %scrub_text(&rt, &err.to_string()),
+                "failed to persist probe log batch"
+            );
             return api_err(
                 &rt,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "probe_logs_persist_failed",
                 ErrorClass::Internal,
-                err.to_string(),
+                "failed to persist probe log batch",
             );
         }
     };

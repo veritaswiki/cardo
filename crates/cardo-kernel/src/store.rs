@@ -14,6 +14,13 @@ pub use tenants::{
 };
 
 pub const DEFAULT_WORKSPACE_ID: &str = "default";
+/// Hard upper bound on SQLite `LIMIT` clauses to prevent `usize::MAX as i64 == -1`
+/// (which SQLite interprets as unlimited rows) and unbounded read amplification.
+pub const MAX_STORE_QUERY_LIMIT: usize = 5_000;
+
+fn clamp_store_limit(limit: usize) -> i64 {
+    limit.clamp(1, MAX_STORE_QUERY_LIMIT) as i64
+}
 
 use anyhow::{Context, Result};
 use cardo_core::crypto::{ensure_dir_0700, set_file_0600};
@@ -598,7 +605,7 @@ impl KernelStore {
              LIMIT ?1",
         )?;
         let mut rows = stmt
-            .query_map(params![limit.max(1) as i64], |r| {
+            .query_map(params![clamp_store_limit(limit)], |r| {
                 let ts_raw: String = r.get(0)?;
                 let mem_used: Option<i64> = r.get(4)?;
                 let mem_total: Option<i64> = r.get(5)?;
@@ -923,7 +930,8 @@ impl KernelStore {
         };
         let total_matched = usize::try_from(total_matched).unwrap_or(0);
 
-        let effective_limit = query.limit.clamp(1, max_limit.max(1));
+        let bounded_max = max_limit.clamp(1, MAX_STORE_QUERY_LIMIT);
+        let effective_limit = query.limit.clamp(1, bounded_max);
         let mut query_binds = binds;
         query_binds.push(Value::Integer(effective_limit as i64));
         let select_sql = format!(
@@ -1058,7 +1066,7 @@ impl KernelStore {
                  ORDER BY ts DESC, id DESC
                  LIMIT ?2",
             )?;
-            stmt.query_map(params![ws, limit.max(1) as i64], map_row)?
+            stmt.query_map(params![ws, clamp_store_limit(limit)], map_row)?
                 .filter_map(std::result::Result::ok)
                 .collect()
         } else {
@@ -1070,7 +1078,7 @@ impl KernelStore {
                  ORDER BY ts DESC, id DESC
                  LIMIT ?1",
             )?;
-            stmt.query_map(params![limit.max(1) as i64], map_row)?
+            stmt.query_map(params![clamp_store_limit(limit)], map_row)?
                 .filter_map(std::result::Result::ok)
                 .collect()
         };
@@ -1152,7 +1160,7 @@ impl KernelStore {
              LIMIT ?1",
         )?;
         let rows = stmt
-            .query_map(params![limit.max(1) as i64], |r| {
+            .query_map(params![clamp_store_limit(limit)], |r| {
                 let ts_raw: String = r.get(1)?;
                 Ok(ConfigAuditRow {
                     id: r.get(0)?,

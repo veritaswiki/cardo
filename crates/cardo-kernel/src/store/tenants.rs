@@ -204,7 +204,7 @@ pub(crate) fn slugify_candidate(raw: &str, fallback: &str) -> String {
     }
     let trimmed = out.trim_matches('-');
     let truncated = if trimmed.len() > 42 {
-        trimmed[..42].trim_matches('-')
+        crate::http_util::safe_utf8_prefix(trimmed, 42).trim_matches('-')
     } else {
         trimmed
     };
@@ -264,9 +264,10 @@ fn allocate_unique_workspace_slug(
             return Ok(cand);
         }
     }
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
     Ok(format!(
         "{base}-{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
+        crate::http_util::safe_utf8_prefix(&suffix, 8)
     ))
 }
 
@@ -295,7 +296,7 @@ fn allocate_unique_username(tx: &Transaction<'_>, raw: &str) -> rusqlite::Result
     let base = if base_trimmed.len() < 2 {
         "user".to_string()
     } else if base_trimmed.len() > 36 {
-        base_trimmed[..36].to_string()
+        crate::http_util::safe_utf8_prefix(base_trimmed, 36).to_string()
     } else {
         base_trimmed.to_string()
     };
@@ -308,9 +309,10 @@ fn allocate_unique_username(tx: &Transaction<'_>, raw: &str) -> rusqlite::Result
             return Ok(cand);
         }
     }
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
     Ok(format!(
         "user-{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..8]
+        crate::http_util::safe_utf8_prefix(&suffix, 8)
     ))
 }
 
@@ -1505,7 +1507,7 @@ impl KernelStore {
         let inv_id = format!("inv_{}", uuid::Uuid::new_v4().simple());
         let code = generate_prefixed_token("cardo_inv");
         let code_hash = hash_token_sha256_hex(&code);
-        let code_preview = format!("{}...", &code[..code.len().min(14)]);
+        let code_preview = format!("{}...", crate::http_util::safe_utf8_prefix(&code, 14));
 
         let conn = self.lock_conn();
         conn.execute(
@@ -1638,7 +1640,7 @@ impl KernelStore {
         let token_id = format!("tok_{}", uuid::Uuid::new_v4().simple());
         let secret = generate_prefixed_token("cardo_pat");
         let token_hash = hash_token_sha256_hex(&secret);
-        let prefix = format!("{}...", &secret[..secret.len().min(14)]);
+        let prefix = format!("{}...", crate::http_util::safe_utf8_prefix(&secret, 14));
         let scopes_json = serde_json::to_string(&clean_scopes).unwrap_or_else(|_| "[]".to_string());
         let routes_json = serde_json::to_string(&clean_routes).unwrap_or_else(|_| "[]".to_string());
 

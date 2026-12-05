@@ -19,6 +19,10 @@ use cardo_core::update::current_platform;
 use chrono::Utc;
 use std::collections::HashMap;
 use std::sync::Arc;
+use tracing::warn;
+
+/// Hard upper bound (in bytes) for log filter query parameters (`keyword`, `source`, `node_id`, `service`).
+pub const MAX_LOG_FILTER_LEN: usize = 256;
 
 pub(super) async fn healthz_handler(
     State(state): State<Arc<KernelState>>,
@@ -236,13 +240,37 @@ pub(super) async fn api_logs_handler(
         .and_then(|s| chrono::DateTime::parse_from_rfc3339(&s).ok())
         .map(|dt| dt.with_timezone(&Utc));
 
+    let source = non_empty_param(&params, "source");
+    let node_id = non_empty_param(&params, "node_id");
+    let service = non_empty_param(&params, "service");
+    let keyword = non_empty_param(&params, "keyword");
+
+    for (name, val) in [
+        ("source", source.as_deref()),
+        ("node_id", node_id.as_deref()),
+        ("service", service.as_deref()),
+        ("keyword", keyword.as_deref()),
+    ] {
+        if val.is_some_and(|s| s.len() > MAX_LOG_FILTER_LEN) {
+            return api_err(
+                &rt,
+                StatusCode::BAD_REQUEST,
+                "query_param_too_long",
+                ErrorClass::PolicyBlocked,
+                format!(
+                    "query parameter '{name}' exceeds maximum length of {MAX_LOG_FILTER_LEN} bytes"
+                ),
+            );
+        }
+    }
+
     let query = LogQuery {
-        source: non_empty_param(&params, "source"),
-        node_id: non_empty_param(&params, "node_id"),
-        service: non_empty_param(&params, "service"),
+        source,
+        node_id,
+        service,
         kind: non_empty_param(&params, "kind").and_then(|s| s.parse::<StreamKind>().ok()),
         only_errors,
-        keyword: non_empty_param(&params, "keyword"),
+        keyword,
         since,
         limit,
         workspace_id: Some(caller.workspace_id),
@@ -250,13 +278,19 @@ pub(super) async fn api_logs_handler(
 
     match state.query_merged_logs(&query).await {
         Ok(resp) => Json(ApiEnvelope::<LogsResponse>::ok(resp)).into_response(),
-        Err(err) => api_err(
-            &rt,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "logs_query_failed",
-            ErrorClass::Internal,
-            err.to_string(),
-        ),
+        Err(err) => {
+            warn!(
+                error = %scrub_text(&rt, &err.to_string()),
+                "failed to query merged logs"
+            );
+            api_err(
+                &rt,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "logs_query_failed",
+                ErrorClass::Internal,
+                "failed to query logs",
+            )
+        }
     }
 }
 
