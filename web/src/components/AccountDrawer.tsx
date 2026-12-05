@@ -159,6 +159,14 @@ export function AccountDrawer({
   const [wsSlug, setWsSlug] = useState("");
   const [joinCode, setJoinCode] = useState("");
   const createRef = useRef<HTMLInputElement | null>(null);
+  const mountedRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [members, setMembers] = useState<WorkspaceMemberView[]>([]);
   const [invites, setInvites] = useState<WorkspaceInviteView[]>([]);
@@ -252,9 +260,13 @@ export function AccountDrawer({
     try {
       await fn();
     } catch (err) {
-      setError(err instanceof Error ? err.message : fallback);
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : fallback);
+      }
     } finally {
-      setBusy(false);
+      if (mountedRef.current) {
+        setBusy(false);
+      }
     }
   }
 

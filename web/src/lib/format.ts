@@ -9,7 +9,7 @@ import type {
 } from "../types/cardo.ts";
 
 export function formatBytes(bytes: number | null | undefined): string {
-  if (bytes == null || !Number.isFinite(bytes)) return "—";
+  if (bytes == null || !Number.isFinite(bytes) || bytes < 0) return "—";
   if (bytes < 1024) return `${Math.round(bytes)} B`;
   const kib = bytes / 1024;
   if (kib < 1024) return `${kib.toFixed(kib >= 100 ? 0 : 1)} KiB`;
@@ -19,14 +19,18 @@ export function formatBytes(bytes: number | null | undefined): string {
 }
 
 export function formatLatencyMs(ms: number | null | undefined): string {
-  if (ms == null || !Number.isFinite(ms)) return "—";
-  if (ms < 10) return `${ms.toFixed(1)} ms`;
-  if (ms < 1000) return `${Math.round(ms)} ms`;
-  return `${(ms / 1000).toFixed(2)} s`;
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return "—";
+  const normalized = ms === 0 ? 0 : ms;
+  if (normalized < 10) return `${normalized.toFixed(1)} ms`;
+  if (normalized < 1000) return `${Math.round(normalized)} ms`;
+  return `${(normalized / 1000).toFixed(2)} s`;
 }
 
 export function formatPct(val: number | null | undefined): string {
-  return val == null || !Number.isFinite(val) ? "—" : `${val.toFixed(1)}%`;
+  if (val == null || !Number.isFinite(val)) return "—";
+  const normalized = val === 0 ? 0 : val;
+  const formatted = normalized.toFixed(1);
+  return `${formatted === "-0.0" ? "0.0" : formatted}%`;
 }
 
 export function formatUptime(secs: number | null | undefined): string {
@@ -38,8 +42,8 @@ export function formatUptime(secs: number | null | undefined): string {
   return d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${m}m` : `${m}m`;
 }
 
-export function formatContextWindow(tokens: number): string {
-  if (!Number.isFinite(tokens) || tokens <= 0) return "—";
+export function formatContextWindow(tokens: number | null | undefined): string {
+  if (tokens == null || !Number.isFinite(tokens) || tokens <= 0) return "—";
   if (tokens >= 1_000_000) {
     const m = tokens / 1_000_000;
     return `${m.toFixed(Number.isInteger(m) ? 0 : 1)}M`;
@@ -48,11 +52,12 @@ export function formatContextWindow(tokens: number): string {
     const k = tokens / 1_000;
     return `${k.toFixed(Number.isInteger(k) ? 0 : 1)}k`;
   }
-  return String(tokens);
+  return String(Math.round(tokens));
 }
 
 export function formatShortSha(sha: string | null | undefined): string {
-  return sha ? sha.slice(0, 10) : "—";
+  const trimmed = sha?.trim();
+  return trimmed ? trimmed.slice(0, 10) : "—";
 }
 
 const pad2 = (n: number) => String(n).padStart(2, "0");
@@ -64,6 +69,7 @@ export function formatTimestampShort(iso: string): string {
 }
 
 export function formatRelativeTime(iso: string, nowMs = Date.now()): string {
+  if (!Number.isFinite(nowMs)) return "—";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   const sec = Math.round((nowMs - d.getTime()) / 1000);

@@ -31,11 +31,49 @@ export interface UseResourceResult<T> {
   reload: () => void;
 }
 
+export interface ShouldPollResourceOptions {
+  pollEnabled?: boolean;
+  pollIntervalMs?: number;
+  visibilityState?: DocumentVisibilityState | string;
+  online?: boolean;
+}
+
+/**
+ * Pure boundary predicate deciding whether a scheduled background poll tick
+ * should execute. Pauses polling when disabled, offline, hidden, or given a
+ * non-finite / non-positive interval.
+ */
+export function shouldPollResource({
+  pollEnabled = true,
+  pollIntervalMs,
+  visibilityState = "visible",
+  online = true,
+}: ShouldPollResourceOptions): boolean {
+  if (!pollEnabled) return false;
+  if (
+    typeof pollIntervalMs !== "number" ||
+    !Number.isFinite(pollIntervalMs) ||
+    pollIntervalMs <= 0
+  ) {
+    return false;
+  }
+  if (online === false) return false;
+  if (visibilityState !== "visible") return false;
+  return true;
+}
+
+interface InflightPrefetch {
+  controller: AbortController;
+  epoch: number;
+  promise: Promise<unknown>;
+}
+
 const EMPTY_DEPS: ReadonlyArray<unknown> = [];
 const DEFAULT_PREFETCH_STALE_MS = 5000;
 
+let prefetchEpoch = 0;
 const resourceCache = new Map<string, ResourceCacheEntry>();
-const inflightPrefetches = new Map<string, Promise<unknown>>();
+const inflightPrefetches = new Map<string, InflightPrefetch>();
 
 export function getCachedResource<T>(
   cacheKey: string,
@@ -67,6 +105,10 @@ export function setCachedResource<T>(
 export function invalidateResourceCache(cacheKey?: string): void {
   if (cacheKey === undefined) {
     resourceCache.clear();
+    for (const inflight of inflightPrefetches.values()) {
+      inflight.controller.abort();
+    }
+    inflightPrefetches.clear();
     return;
   }
   if (cacheKey.endsWith("*")) {
@@ -76,9 +118,20 @@ export function invalidateResourceCache(cacheKey?: string): void {
         resourceCache.delete(key);
       }
     }
+    for (const [key, inflight] of inflightPrefetches.entries()) {
+      if (key.startsWith(prefix)) {
+        inflight.controller.abort();
+        inflightPrefetches.delete(key);
+      }
+    }
     return;
   }
   resourceCache.delete(cacheKey);
+  const inflight = inflightPrefetches.get(cacheKey);
+  if (inflight) {
+    inflight.controller.abort();
+    inflightPrefetches.delete(cacheKey);
+  }
 }
 
 /**
@@ -97,25 +150,41 @@ export function prefetchResource<T>(
   }
 
   const existing = inflightPrefetches.get(cacheKey);
-  if (existing) {
-    return existing
-      .then((val) => val as T)
+  if (existing && !existing.controller.signal.aborted) {
+    return existing.promise
+      .then((val) => (existing.controller.signal.aborted ? null : (val as T)))
       .catch(() => null);
   }
 
-  const ctrl = new AbortController();
-  const promise = fetcher(ctrl.signal).then((data) => {
+  const controller = new AbortController();
+  const epoch = ++prefetchEpoch;
+  const entry: InflightPrefetch = {
+    controller,
+    epoch,
+    promise: Promise.resolve(null),
+  };
+
+  const promise = fetcher(controller.signal).then((data) => {
+    const current = inflightPrefetches.get(cacheKey);
+    if (
+      controller.signal.aborted ||
+      current !== entry ||
+      current.epoch !== epoch
+    ) {
+      return null;
+    }
     setCachedResource(cacheKey, data);
     return data;
   });
 
-  inflightPrefetches.set(cacheKey, promise);
+  entry.promise = promise;
+  inflightPrefetches.set(cacheKey, entry);
 
   return promise
-    .then((data) => data)
+    .then((data) => (controller.signal.aborted ? null : data))
     .catch(() => null)
     .finally(() => {
-      if (inflightPrefetches.get(cacheKey) === promise) {
+      if (inflightPrefetches.get(cacheKey) === entry) {
         inflightPrefetches.delete(cacheKey);
       }
     });
@@ -156,6 +225,7 @@ export function useResource<T>(
   const fetcherRef = useRef(fetcher);
   const fallbackRef = useRef(errorFallback);
   const cacheKeyRef = useRef<string | undefined>(cacheKey);
+  const prevCacheKeyRef = useRef<string | undefined>(cacheKey);
   const prevRefreshSeqRef = useRef<number>(refreshSeq);
 
   fetcherRef.current = fetcher;
@@ -208,9 +278,18 @@ export function useResource<T>(
         mode !== "manual" && activeKey
           ? inflightPrefetches.get(activeKey)
           : undefined;
-      const next = pendingPrefetch
-        ? ((await pendingPrefetch) as T)
-        : await fetcherRef.current(ctrl.signal);
+      let next: T;
+      if (pendingPrefetch && !pendingPrefetch.controller.signal.aborted) {
+        const prefetched = await pendingPrefetch.promise;
+        if (!mountedRef.current || ctrl.signal.aborted || seq !== reqSeqRef.current) {
+          return;
+        }
+        next = pendingPrefetch.controller.signal.aborted
+          ? await fetcherRef.current(ctrl.signal)
+          : (prefetched as T);
+      } else {
+        next = await fetcherRef.current(ctrl.signal);
+      }
 
       if (!mountedRef.current || ctrl.signal.aborted || seq !== reqSeqRef.current) {
         return;
@@ -244,6 +323,9 @@ export function useResource<T>(
     const isExplicitRefresh = refreshSeq !== prevRefreshSeqRef.current;
     prevRefreshSeqRef.current = refreshSeq;
 
+    const cacheKeyChanged = cacheKey !== prevCacheKeyRef.current;
+    prevCacheKeyRef.current = cacheKey;
+
     const cached = cacheKey ? getCachedResource<T>(cacheKey) : null;
     if (cached && !isExplicitRefresh) {
       hasDataRef.current = true;
@@ -252,6 +334,10 @@ export function useResource<T>(
       setError(null);
       void execute("revalidate");
     } else {
+      if (cacheKeyChanged && !cached) {
+        hasDataRef.current = false;
+        setLoading(true);
+      }
       void execute("manual");
     }
 
@@ -261,11 +347,27 @@ export function useResource<T>(
   }, [execute, refreshSeq, depsVersion, cacheKey]);
 
   useEffect(() => {
-    if (!pollIntervalMs || pollIntervalMs <= 0 || !pollEnabled) {
+    if (
+      !pollEnabled ||
+      typeof pollIntervalMs !== "number" ||
+      !Number.isFinite(pollIntervalMs) ||
+      pollIntervalMs <= 0
+    ) {
       return undefined;
     }
     const interval = window.setInterval(() => {
-      if (typeof document === "undefined" || document.visibilityState === "visible") {
+      const visibilityState =
+        typeof document === "undefined" ? "visible" : document.visibilityState;
+      const online =
+        typeof navigator === "undefined" ? true : navigator.onLine !== false;
+      if (
+        shouldPollResource({
+          pollEnabled,
+          pollIntervalMs,
+          visibilityState,
+          online,
+        })
+      ) {
         void execute("poll");
       }
     }, pollIntervalMs);

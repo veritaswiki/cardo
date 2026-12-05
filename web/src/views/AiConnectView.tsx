@@ -4,7 +4,7 @@
  * 或上游模型变更触发 404 雪崩；同时提供 30 秒脱敏接入片段与可 Dry-Run / 回滚的 Cardo MCP 控制面。
  */
 
-import { useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import {
   CACHE_KEYS,
   CardoApiError,
@@ -114,35 +114,89 @@ function PlanDiffDrawer({
   const [planReceipt, setPlanReceipt] = useState<PlanReceipt | null>(null);
   const [applyReceipt, setApplyReceipt] = useState<ApplyReceipt | null>(null);
 
+  const mountedRef = useRef<boolean>(false);
+  const planCtrlRef = useRef<AbortController | null>(null);
+  const applyCtrlRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      planCtrlRef.current?.abort();
+      planCtrlRef.current = null;
+      applyCtrlRef.current?.abort();
+      applyCtrlRef.current = null;
+    };
+  }, []);
+
   async function handlePlan() {
+    if (planCtrlRef.current || applyCtrlRef.current) return;
     if (!yamlText.trim()) {
       setDrawerError("Provide YAML configuration content before running a dry-run plan.");
       return;
     }
+    const ctrl = new AbortController();
+    planCtrlRef.current = ctrl;
     setPlanning(true);
     setDrawerError(null);
     setApplyReceipt(null);
     try {
-      const res = await postControlPlan(yamlText);
+      const res = await postControlPlan(yamlText, ctrl.signal);
+      if (
+        !mountedRef.current ||
+        ctrl.signal.aborted ||
+        planCtrlRef.current !== ctrl
+      ) {
+        return;
+      }
       setPlanReceipt(res.data);
     } catch (err) {
+      if (
+        !mountedRef.current ||
+        ctrl.signal.aborted ||
+        planCtrlRef.current !== ctrl
+      ) {
+        return;
+      }
       setPlanReceipt(null);
       setDrawerError(err instanceof Error ? err.message : "Plan dry-run failed");
     } finally {
-      setPlanning(false);
+      if (planCtrlRef.current === ctrl) {
+        planCtrlRef.current = null;
+        if (mountedRef.current) {
+          setPlanning(false);
+        }
+      }
     }
   }
 
   async function handleApply() {
+    if (applyCtrlRef.current || planCtrlRef.current) return;
     if (!planReceipt || !planReceipt.diff.valid) return;
+    const ctrl = new AbortController();
+    applyCtrlRef.current = ctrl;
     setApplying(true);
     setDrawerError(null);
     try {
-      const res = await postControlApply(planReceipt.plan_id);
+      const res = await postControlApply(planReceipt.plan_id, ctrl.signal);
+      if (
+        !mountedRef.current ||
+        ctrl.signal.aborted ||
+        applyCtrlRef.current !== ctrl
+      ) {
+        return;
+      }
       setApplyReceipt(res.data);
       invalidateResourceCache();
       onApplied(res.data);
     } catch (err) {
+      if (
+        !mountedRef.current ||
+        ctrl.signal.aborted ||
+        applyCtrlRef.current !== ctrl
+      ) {
+        return;
+      }
       if (err instanceof CardoApiError && isApplyReceipt(err.data)) {
         setApplyReceipt(err.data);
         setDrawerError(err.message);
@@ -152,7 +206,12 @@ function PlanDiffDrawer({
         setDrawerError(err instanceof Error ? err.message : "Apply plan failed");
       }
     } finally {
-      setApplying(false);
+      if (applyCtrlRef.current === ctrl) {
+        applyCtrlRef.current = null;
+        if (mountedRef.current) {
+          setApplying(false);
+        }
+      }
     }
   }
 
@@ -325,11 +384,33 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
     },
   );
 
+  const mountedRef = useRef<boolean>(false);
+  const rollbackCtrlRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      rollbackCtrlRef.current?.abort();
+      rollbackCtrlRef.current = null;
+    };
+  }, []);
+
   async function handleRollback() {
+    if (rollbackCtrlRef.current) return;
+    const ctrl = new AbortController();
+    rollbackCtrlRef.current = ctrl;
     setRollingBack(true);
     setActionError(null);
     try {
-      const res = await postControlRollback();
+      const res = await postControlRollback(ctrl.signal);
+      if (
+        !mountedRef.current ||
+        ctrl.signal.aborted ||
+        rollbackCtrlRef.current !== ctrl
+      ) {
+        return;
+      }
       const receipt: RollbackReceipt = res.data;
       setConfirmRollback(false);
       setControlNotice({
@@ -339,9 +420,21 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
       invalidateResourceCache();
       reload();
     } catch (err) {
+      if (
+        !mountedRef.current ||
+        ctrl.signal.aborted ||
+        rollbackCtrlRef.current !== ctrl
+      ) {
+        return;
+      }
       setActionError(err instanceof Error ? err.message : "Rollback failed");
     } finally {
-      setRollingBack(false);
+      if (rollbackCtrlRef.current === ctrl) {
+        rollbackCtrlRef.current = null;
+        if (mountedRef.current) {
+          setRollingBack(false);
+        }
+      }
     }
   }
 
