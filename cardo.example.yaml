@@ -342,8 +342,9 @@ update:
 #       timeout_secs: 60
 #     - id: "patch-verify-local"
 #       kind: "mcp_upstream"
-#       url: "http://127.0.0.1:19430/mcp"
-#       auth_mode: "bearer_inject"
+#       url: "http://127.0.0.1:18087/mcp"
+#       auth_mode: "header_inject"
+#       auth_header: "X-Internal-Gateway-Token"
 #       auth_secret_ref: "file:/run/secrets/internal-backends.env#env:PATCH_VERIFY_INTERNAL_TOKEN"
 #       disable_keepalive: true
 #       timeout_secs: 120
@@ -401,8 +402,9 @@ update:
 #     - id: "gemini-patch-verify"
 #       path: "/gemini/patch-verify/mcp"
 #       upstream_id: "patch-verify-local"
-#       auth_scheme: "static_bearer"
+#       auth_scheme: "oauth21"
 #       read_only: false
+#       strip_headers: ["origin"]
 #       scopes: ["patch:verify"]
 #     - id: "gemini-norma"
 #       path: "/gemini/norma/mcp"

@@ -1,4 +1,4 @@
-use cardo_core::config::CardoConfig;
+use cardo_core::config::{AuthSchemeRequirement, CardoConfig, UpstreamAuthMode};
 
 #[test]
 fn cardo_example_yaml_commented_9_plus_5_cutover_template_validates() {
@@ -61,4 +61,38 @@ fn cardo_example_yaml_commented_9_plus_5_cutover_template_validates() {
     ] {
         assert!(paths.contains(&required), "missing {required}");
     }
+
+    let patch_verify_upstream = cfg
+        .ai_pipe
+        .upstreams
+        .iter()
+        .find(|u| u.id == "patch-verify-local")
+        .expect("patch-verify-local upstream");
+    assert_eq!(patch_verify_upstream.url, "http://127.0.0.1:18087/mcp");
+    assert_eq!(
+        patch_verify_upstream.auth_mode,
+        UpstreamAuthMode::HeaderInject
+    );
+    assert_eq!(
+        patch_verify_upstream.auth_header.as_deref(),
+        Some("X-Internal-Gateway-Token")
+    );
+
+    let patch_verify_profile = cfg
+        .ai_pipe
+        .mcp_profiles
+        .iter()
+        .find(|p| p.id == "gemini-patch-verify")
+        .expect("gemini-patch-verify profile");
+    assert_eq!(
+        patch_verify_profile.auth_scheme,
+        AuthSchemeRequirement::OAuth21
+    );
+    assert!(
+        patch_verify_profile
+            .strip_headers
+            .iter()
+            .any(|h| h == "origin"),
+        "gemini-patch-verify strip_headers must contain origin"
+    );
 }
