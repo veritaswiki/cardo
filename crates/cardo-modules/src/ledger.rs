@@ -618,4 +618,74 @@ mod tests {
         assert!(!serialized.contains(&leaked_email));
         assert!(!serialized.contains("987654"));
     }
+
+    #[tokio::test]
+    async fn ledger_ring_buffer_bounds_and_extreme_query_limits_never_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault: Arc<dyn VaultRefSlot> = Arc::new(DefaultVaultRef::new(
+            test_manifest(
+                SlotKind::VaultRef,
+                vec![Capability::ReadConfig, Capability::ReadSecretsRef],
+            ),
+            VaultConfig::default(),
+        ));
+        let ledger = DefaultLedger::new(
+            test_manifest(
+                SlotKind::Ledger,
+                vec![
+                    Capability::ReadConfig,
+                    Capability::ReadLogs,
+                    Capability::WriteLogs,
+                ],
+            ),
+            LedgerConfig {
+                max_query_limit: 4,
+                ..LedgerConfig::default()
+            },
+            dir.path().to_path_buf(),
+            "hub-local".to_string(),
+            vault,
+        );
+
+        let now = Utc::now();
+        for i in 0..10u64 {
+            ledger
+                .record_pulse(StreamEvent {
+                    ts: now,
+                    req_id: format!("req-ring-{i}"),
+                    source: "ledger:ring".to_string(),
+                    endpoint_id: None,
+                    kind: StreamKind::GatewayPulse,
+                    severity: Severity::Ok,
+                    status: Some(200),
+                    err_class: ErrorClass::None,
+                    ttft_ms: Some(1),
+                    total_ms: Some(2),
+                    bytes: Some(8),
+                    redacted_summary: format!("entry {i}"),
+                })
+                .unwrap();
+        }
+
+        let all = ledger
+            .query_logs(&LogQuery {
+                limit: usize::MAX,
+                ..LogQuery::default()
+            })
+            .await
+            .unwrap();
+        assert!(
+            all.entries.len() <= 4,
+            "query_logs must clamp to max_query_limit"
+        );
+
+        let zero = ledger
+            .query_logs(&LogQuery {
+                limit: 0,
+                ..LogQuery::default()
+            })
+            .await
+            .unwrap();
+        assert!(zero.entries.len() <= 4);
+    }
 }

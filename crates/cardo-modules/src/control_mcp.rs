@@ -1378,4 +1378,96 @@ mod tests {
             .unwrap_err();
         assert!(tamper_err.to_string().contains("integrity"));
     }
+
+    #[tokio::test]
+    async fn plan_config_rejects_malformed_yaml_and_apply_rejects_unknown_plan_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_cfg = CardoConfig::default();
+        let control = DefaultControlMcp::new(
+            test_manifest(
+                SlotKind::ControlMcp,
+                vec![
+                    Capability::ReadConfig,
+                    Capability::ProposeConfig,
+                    Capability::ApplyConfig,
+                    Capability::ReadLogs,
+                ],
+            ),
+            ControlMcpConfig {
+                allow_apply: true,
+                ..ControlMcpConfig::default()
+            },
+            dir.path().to_path_buf(),
+            Arc::new(DefaultVaultRef::new(
+                test_manifest(
+                    SlotKind::VaultRef,
+                    vec![Capability::ReadConfig, Capability::ReadSecretsRef],
+                ),
+                VaultConfig::default(),
+            )),
+        );
+
+        assert!(
+            control
+                .plan_config(&base_cfg, ":::not valid yaml[[[")
+                .await
+                .is_err(),
+            "malformed YAML must be rejected fail-closed"
+        );
+        assert!(
+            control
+                .apply_plan("plan_nonexistent_id", &base_cfg)
+                .await
+                .is_err(),
+            "unknown plan_id must be rejected fail-closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_plan_rejects_replay_after_finalization() {
+        let dir = tempfile::tempdir().unwrap();
+        let base_cfg = CardoConfig::default();
+        let control = DefaultControlMcp::new(
+            test_manifest(
+                SlotKind::ControlMcp,
+                vec![
+                    Capability::ReadConfig,
+                    Capability::ProposeConfig,
+                    Capability::ApplyConfig,
+                    Capability::ReadLogs,
+                ],
+            ),
+            ControlMcpConfig {
+                allow_apply: true,
+                ..ControlMcpConfig::default()
+            },
+            dir.path().to_path_buf(),
+            Arc::new(DefaultVaultRef::new(
+                test_manifest(
+                    SlotKind::VaultRef,
+                    vec![Capability::ReadConfig, Capability::ReadSecretsRef],
+                ),
+                VaultConfig::default(),
+            )),
+        );
+
+        let mut next_cfg = base_cfg.clone();
+        next_cfg.server.port = 18099;
+        let receipt = control
+            .plan_config(&base_cfg, &next_cfg.to_yaml_string().unwrap())
+            .await
+            .unwrap();
+
+        control.finalize_plan(&receipt.plan_id, true).unwrap();
+        let replay_err = control
+            .apply_plan(&receipt.plan_id, &base_cfg)
+            .await
+            .unwrap_err();
+        assert!(
+            replay_err.to_string().contains("no longer pending")
+                || replay_err.to_string().contains("applied")
+                || replay_err.to_string().contains("status"),
+            "replayed finalized plan must be rejected: {replay_err}"
+        );
+    }
 }

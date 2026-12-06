@@ -17,8 +17,6 @@ const DEFAULT_MAX_PROD_LOC = 650;
 const LEGACY_LOC_RATCHET = {
   "crates/cardo-core/src/config/validate.rs": 656,
   "crates/cardo-core/src/module.rs": 678,
-  "crates/cardo-core/src/update.rs": 955,
-  "crates/cardo-kernel/src/api/auth.rs": 1428,
   "crates/cardo-kernel/src/api/control.rs": 696,
   "crates/cardo-kernel/src/api/workspaces.rs": 924,
   "crates/cardo-kernel/src/http_util.rs": 783,
@@ -26,7 +24,6 @@ const LEGACY_LOC_RATCHET = {
   "crates/cardo-kernel/src/proxy/models.rs": 693,
   "crates/cardo-modules/src/ai_pipe/mcp_policy.rs": 770,
   "crates/cardo-modules/src/control_mcp.rs": 901,
-  "crates/cardo-modules/src/identity/oauth_server.rs": 1386,
   "web/src/views/NetworkView.tsx": 675,
 };
 

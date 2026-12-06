@@ -287,4 +287,38 @@ mod tests {
 
         let _ = srv.await;
     }
+
+    #[test]
+    fn resolve_route_handles_case_port_and_unknown_host_fail_closed() {
+        let cfg = IngressConfig {
+            routes: vec![IngressRouteConfig {
+                id: "api-v1".to_string(),
+                host: "api.cardo.example".to_string(),
+                path_prefix: "/v1".to_string(),
+                exposure: ExposureKind::CloudflarePublic,
+                auth_mode: AuthSchemeRequirement::None,
+                target_url: "http://127.0.0.1:18080".to_string(),
+                endpoint_id: None,
+                track: "primary".to_string(),
+            }],
+            ..IngressConfig::default()
+        };
+        let ingress = DefaultIngress::new(test_manifest(), cfg);
+
+        let r = ingress
+            .resolve_route(Some("API.CARDO.EXAMPLE:443"), "/v1/items")
+            .unwrap();
+        assert_eq!(r.id, "api-v1");
+
+        assert!(
+            ingress
+                .resolve_route(Some("api.cardo.example"), "/v10/items")
+                .is_none()
+        );
+        assert!(
+            ingress
+                .resolve_route(Some("evil.cardo.example"), "/v1/items")
+                .is_none()
+        );
+    }
 }
