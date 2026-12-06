@@ -47,19 +47,22 @@ fn cardo_example_yaml_commented_9_plus_5_cutover_template_validates() {
     for required in [
         "/mcp",
         "/mcp/nmem",
-        "/mcp/ov",
         "/mcp/norma",
         "/gemini/nmem/mcp",
         "/agy/nmem/mcp",
         "/gemini/patch-verify/mcp",
-        "/gemini/norma/mcp",
-        "/gemini/animus/mcp",
         "/search/mcp",
         "/gemini-orchestrator/mcp",
         "/nmem/mcp",
         "/norma/mcp",
     ] {
         assert!(paths.contains(&required), "missing {required}");
+    }
+    for retired in ["/mcp/ov", "/gemini/norma/mcp", "/gemini/animus/mcp"] {
+        assert!(
+            !paths.contains(&retired),
+            "retired route {retired} must not exist"
+        );
     }
 
     let patch_verify_upstream = cfg

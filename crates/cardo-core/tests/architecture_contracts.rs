@@ -25,7 +25,7 @@ fn cardo_example_yaml_loads_validates_and_projects_primitives() {
     let cfg = CardoConfig::load_from_yaml_str(raw).expect("cardo.example.yaml must validate");
     assert_eq!(cfg.version, 1);
     assert_eq!(cfg.server.bind_host, "127.0.0.1");
-    assert_eq!(cfg.ai_pipe.mcp_profiles.len(), 3);
+    assert_eq!(cfg.ai_pipe.mcp_profiles.len(), 2);
     assert_eq!(cfg.ai_pipe.model_aliases.len(), 2);
 
     let endpoints = cfg.to_endpoints();

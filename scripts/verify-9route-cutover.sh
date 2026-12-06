@@ -22,7 +22,7 @@ Usage: $(basename "$0") [OPTIONS]
 
 Options:
   --base-url URL        Target Cardo base URL (default: http://127.0.0.1:18088)
-  --include-extended    Also verify 5 extended compat routes (/gemini/animus/mcp, /search/mcp, /gemini-orchestrator/mcp, /nmem/mcp, /norma/mcp)
+  --include-extended    Also verify 4 extended compat routes (/search/mcp, /gemini-orchestrator/mcp, /nmem/mcp, /norma/mcp)
   --bearer-env VAR      Optional env var holding scoped bearer token for 403/SSE-unwrap checks (value never printed)
   --json                Emit machine-readable JSON summary
   --dry-run             Print planned route checks offline without network I/O and exit 0
@@ -68,16 +68,13 @@ done
 CORE_MCP_ROUTES=(
   "/mcp"
   "/mcp/nmem"
-  "/mcp/ov"
   "/mcp/norma"
   "/gemini/nmem/mcp"
   "/agy/nmem/mcp"
   "/gemini/patch-verify/mcp"
-  "/gemini/norma/mcp"
 )
 
 EXTENDED_MCP_ROUTES=(
-  "/gemini/animus/mcp"
   "/search/mcp"
   "/gemini-orchestrator/mcp"
   "/nmem/mcp"

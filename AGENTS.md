@@ -31,8 +31,9 @@ node scripts/check-governance.mjs                         # static zero-leak & b
 - **Platform & updater boundaries**: Android stays Plan-2 zero-`VpnService` loopback (`127.0.0.1`, never `BIND_VPN_SERVICE`); self-updates require SHA-256 + Ed25519 verification + idle gate + `.bak` rollback; keep core kernel zero-coupled while allowing optional `AiPipe` / `Portal` configuration to connect loosely to external `Norma` instances over standard MCP/HTTP.
 - **Web Pack 3 craft**: limit UI to 4 pages (`Hub`, `Network`, `AI Connect`, `Logs`) per [DESIGN.md](DESIGN.md) (no external CDN, no `transition: all`, no `!important`, bounded formatting, cancellable resource polling, zero JSX secret leaks), verified by `web/test/*`.
 
-## Delivery & Host Red Lines
+## Delivery & Three-Lane SSOT
 
-- **No unauthorized external or host actions**: never run `git push`, publish releases, or modify/restart `cardo.service` or other host services without explicit approval.
-- **Never touch Magpie `agy` plugins**: do not modify, switch, or reinstall any Magpie `agy` plugin or config.
-- **Keep repo portable**: never commit host-specific absolute home paths or real private emails into code, tests, or docs.
+- **Green-lane PRs**: Reversible `feature`/`fix`/`chore` PRs are authorized to `git push`, squash-merge, and immediately clean up their worktree once all local gates, GitHub CI, and (for UI/layout changes) `xhigh` 2× DPR dual-state blind review pass (narrow explicit exemption only for pure computed-value-equivalent CSS token swaps).
+- **Red-lane (explicit human approval required)**: Publishing releases or modifying/restarting `cardo.service` or other host services.
+- **Never touch Magpie `agy` plugins**: Do not modify, switch, or reinstall any Magpie `agy` plugin or config.
+- **Keep repo portable**: Never commit host-specific absolute home paths or real private emails into code, tests, or docs.
