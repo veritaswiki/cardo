@@ -1,7 +1,7 @@
 //! Core Virtual MCP proxy forwarding pipeline: auth, policy inspection,
 //! upstream HTTP/SSE execution, budget enforcement, and telemetry pulse emission.
 
-use super::{build_upstream_headers, build_upstream_url};
+use super::{build_upstream_headers, build_upstream_url, principal_satisfies_profile_scopes};
 use crate::http_util::{
     PulseParams, api_err, auth_error_response, build_resource_uri, emit_workspace_pulse,
     headers_to_btreemap, overloaded_503_response, read_body_bounded, scrub_text,
@@ -75,12 +75,11 @@ pub(super) async fn handle_mcp_proxy_inner(
         };
         match rt.modules.identity().authenticate(&auth_req).await {
             Ok(principal) => {
-                if !profile.scopes.is_empty()
-                    && !profile
-                        .scopes
-                        .iter()
-                        .all(|req_scope| principal.scopes.iter().any(|held| held == req_scope))
-                {
+                if !principal_satisfies_profile_scopes(
+                    principal.scheme,
+                    &principal.scopes,
+                    &profile.scopes,
+                ) {
                     let summary = format!("{method} {norm_path} insufficient_scope");
                     emit_workspace_pulse(
                         &state,

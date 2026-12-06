@@ -186,6 +186,33 @@ pub(in crate::proxy) fn rewrite_sse_frame_for_target(
     (out, rewrite.truncated)
 }
 
+/// Checks whether an authenticated principal satisfies a profile's required
+/// scopes.
+///
+/// - OAuth 2.1, StaticBearer, and other scoped schemes are strictly
+///   fail-closed: every required scope must appear in `held_scopes` (or `"*"`).
+/// - Standard RS256 Amp workload-identity JWTs authenticate via
+///   `iss` + `sub` + `aud` + `token_use: "mcp"` without a `scope` claim, so
+///   `AuthScheme::AmpJwt` with empty `held_scopes` is permitted; if an
+///   `AmpJwt` explicitly carries a `scope` claim, it is still enforced.
+pub(super) fn principal_satisfies_profile_scopes(
+    scheme: cardo_core::module::AuthScheme,
+    held_scopes: &[String],
+    required_scopes: &[String],
+) -> bool {
+    if required_scopes.is_empty() {
+        return true;
+    }
+    if scheme == cardo_core::module::AuthScheme::AmpJwt && held_scopes.is_empty() {
+        return true;
+    }
+    required_scopes.iter().all(|req_scope| {
+        held_scopes
+            .iter()
+            .any(|held| held == "*" || held == req_scope)
+    })
+}
+
 mod forward;
 use forward::handle_mcp_proxy_inner;
 
@@ -222,5 +249,67 @@ mod tests {
             find_sse_frame_end(b"data: hello\r\n\r\nnext"),
             Some((11, 4))
         );
+    }
+
+    #[test]
+    fn principal_satisfies_profile_scopes_allows_unscoped_amp_jwt_and_enforces_others() {
+        use cardo_core::module::AuthScheme;
+
+        let req = vec!["mcp:tools".to_string()];
+        let empty: Vec<String> = Vec::new();
+        let read_only = vec!["mcp:read".to_string()];
+        let matching = vec!["mcp:tools".to_string()];
+        let wildcard = vec!["*".to_string()];
+
+        // RS256 Amp JWT without a `scope` claim is accepted.
+        assert!(principal_satisfies_profile_scopes(
+            AuthScheme::AmpJwt,
+            &empty,
+            &req
+        ));
+        // Amp JWT with an explicit `scope` claim is still enforced.
+        assert!(!principal_satisfies_profile_scopes(
+            AuthScheme::AmpJwt,
+            &read_only,
+            &req
+        ));
+        assert!(principal_satisfies_profile_scopes(
+            AuthScheme::AmpJwt,
+            &matching,
+            &req
+        ));
+
+        // OAuth 2.1 and StaticBearer remain strictly fail-closed.
+        assert!(!principal_satisfies_profile_scopes(
+            AuthScheme::OAuth21,
+            &empty,
+            &req
+        ));
+        assert!(!principal_satisfies_profile_scopes(
+            AuthScheme::OAuth21,
+            &read_only,
+            &req
+        ));
+        assert!(principal_satisfies_profile_scopes(
+            AuthScheme::OAuth21,
+            &matching,
+            &req
+        ));
+        assert!(!principal_satisfies_profile_scopes(
+            AuthScheme::StaticBearer,
+            &empty,
+            &req
+        ));
+        assert!(principal_satisfies_profile_scopes(
+            AuthScheme::StaticBearer,
+            &wildcard,
+            &req
+        ));
+        // No required scopes -> always allowed.
+        assert!(principal_satisfies_profile_scopes(
+            AuthScheme::OAuth21,
+            &empty,
+            &empty
+        ));
     }
 }
