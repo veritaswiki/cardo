@@ -52,7 +52,6 @@ identity:
     allowed_scopes:
       - "mcp:tools"
       - "mcp:nmem"
-      - "mcp:ov"
     access_token_ttl_secs: 86400
     refresh_token_ttl_days: 90
     state_file: "./data/oauth-state.json"
@@ -64,7 +63,6 @@ identity:
         - "mcp:nmem"
       allowed_routes:
         - "/mcp/nmem/ro"
-        - "/mcp/ov/ro"
   # Multi-tenant accounts, workspaces, RBAC & Google/GitHub/OIDC SSO (v0.3.0):
   # Uncomment to enable user sign-in and optional external OAuth SSO providers.
   # All client secrets MUST use `env:` or `file:` references (zero plaintext).
@@ -162,13 +160,6 @@ ai_pipe:
       auth_mode: "strip"
       disable_keepalive: true
       timeout_secs: 60
-    - id: "ov-local"
-      kind: "mcp_upstream"
-      url: "http://127.0.0.1:1933/mcp"
-      auth_mode: "bearer_inject"
-      auth_secret_ref: "file:/run/secrets/ovcli.conf#json:api_key"
-      disable_keepalive: true
-      timeout_secs: 60
     - id: "search-local"
       kind: "mcp_upstream"
       url: "http://127.0.0.1:3431/mcp"
@@ -207,26 +198,6 @@ ai_pipe:
       scopes:
         - "mcp:tools"
         - "mcp:nmem"
-    - id: "ov-ro"
-      path: "/mcp/ov/ro"
-      upstream_id: "ov-local"
-      auth_scheme: "oauth21"
-      read_only: true
-      allow_tools:
-        - "ov_find"
-        - "ov_search"
-        - "ov_read"
-        - "ov_ls"
-      deny_tools: []
-      strip_headers:
-        - "x-nmem-space-protocol"
-      inject_headers: {}
-      max_response_bytes: 262144
-      rate_limit_rpm: 120
-      resource_name: "OpenViking MCP (Read-Only)"
-      scopes:
-        - "mcp:tools"
-        - "mcp:ov"
     - id: "search-lite"
       path: "/mcp/search"
       upstream_id: "search-local"
@@ -348,12 +319,6 @@ update:
 #       auth_secret_ref: "file:/run/secrets/internal-backends.env#env:PATCH_VERIFY_INTERNAL_TOKEN"
 #       disable_keepalive: true
 #       timeout_secs: 120
-#     - id: "animus-local"
-#       kind: "mcp_upstream"
-#       url: "http://127.0.0.1:18085/mcp"
-#       auth_mode: "strip"
-#       disable_keepalive: true
-#       timeout_secs: 60
 #     - id: "orchestrator-local"
 #       kind: "mcp_upstream"
 #       url: "http://127.0.0.1:19430/mcp"
@@ -373,12 +338,6 @@ update:
 #       auth_scheme: "oauth21"
 #       read_only: false
 #       scopes: ["mcp:tools", "mcp:nmem"]
-#     - id: "mcp-ov-compat"
-#       path: "/mcp/ov"
-#       upstream_id: "ov-local"
-#       auth_scheme: "oauth21"
-#       read_only: false
-#       scopes: ["mcp:tools", "mcp:ov"]
 #     - id: "mcp-norma"
 #       path: "/mcp/norma"
 #       upstream_id: "norma-local"
@@ -406,19 +365,6 @@ update:
 #       read_only: false
 #       strip_headers: ["origin"]
 #       scopes: ["patch:verify"]
-#     - id: "gemini-norma"
-#       path: "/gemini/norma/mcp"
-#       upstream_id: "norma-local"
-#       auth_scheme: "static_bearer"
-#       read_only: false
-#       unwrap_sse_json: false
-#       scopes: ["mcp:norma"]
-#     - id: "gemini-animus"
-#       path: "/gemini/animus/mcp"
-#       upstream_id: "animus-local"
-#       auth_scheme: "static_bearer"
-#       read_only: false
-#       scopes: ["mcp:animus"]
 #     - id: "compat-search-mcp"
 #       path: "/search/mcp"
 #       upstream_id: "search-local"
