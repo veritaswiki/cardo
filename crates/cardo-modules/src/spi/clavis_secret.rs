@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClavisSecretConfig {
     pub base_url: String,
     pub agent_token: ZeroizingString,
@@ -18,13 +18,13 @@ pub struct ClavisSecretConfig {
     pub timeout_secs: u64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct LeaseCacheEntry {
     value: ZeroizingString,
     expires_at: Instant,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Serialize)]
 struct LeaseRequest<'a> {
     service: &'a str,
     credential: &'a str,
@@ -228,5 +228,25 @@ impl SecretProvider for ClavisSecretProvider {
             );
         }
         Ok(SecretResolutionOutcome::Resolved(wrapped))
+    }
+}
+
+impl std::fmt::Debug for ClavisSecretConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClavisSecretConfig")
+            .field("base_url", &self.base_url)
+            .field("agent_token", &"[REDACTED]")
+            .field("ttl_secs", &self.ttl_secs)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for LeaseCacheEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LeaseCacheEntry")
+            .field("value", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish()
     }
 }

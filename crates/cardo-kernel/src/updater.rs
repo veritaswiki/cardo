@@ -47,7 +47,7 @@ pub struct PackReleaseOutput {
     pub out_dir: PathBuf,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SelfUpdateOptions {
     pub component: String,
     pub current_version: String,
@@ -403,4 +403,20 @@ pub async fn run_self_update(opts: &SelfUpdateOptions) -> Result<SelfUpdateOutco
         verify_staged_binary: opts.verify_staged_binary,
     };
     run_component_self_update(&component_opts).await
+}
+
+impl std::fmt::Debug for SelfUpdateOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SelfUpdateOptions")
+            .field("component", &self.component)
+            .field("current_version", &self.current_version)
+            .field("target_version", &self.target_version)
+            .field("check_only", &self.check_only)
+            .field("rollback", &self.rollback)
+            .field(
+                "github_token",
+                &self.github_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish_non_exhaustive()
+    }
 }

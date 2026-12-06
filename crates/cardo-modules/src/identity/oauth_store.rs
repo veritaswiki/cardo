@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct RegisteredClient {
     pub(super) client_id: String,
     pub(super) client_name: String,
@@ -24,7 +24,7 @@ pub(super) struct RegisteredClient {
     pub(super) client_secret_hash: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct AccessTokenRecord {
     pub(super) client_id: String,
     pub(super) subject: String,
@@ -35,7 +35,7 @@ pub(super) struct AccessTokenRecord {
     pub(super) expires_at_ms: i64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct RefreshTokenRecord {
     pub(super) client_id: String,
     pub(super) subject: String,
@@ -46,7 +46,7 @@ pub(super) struct RefreshTokenRecord {
     pub(super) expires_at_ms: i64,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct PersistedOAuthState {
     #[serde(default = "default_state_version")]
     pub(super) version: u32,
@@ -92,7 +92,7 @@ pub(super) enum ClientKind {
     Dcr,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(super) struct OAuthStateStore {
     pub(super) file_path: PathBuf,
     pub(super) loaded_mtime: Option<SystemTime>,
@@ -244,5 +244,116 @@ pub(super) fn resolve_oauth_state_path(oauth: Option<&OAuth21Config>, data_dir: 
     match oauth {
         Some(cfg) => resolve_data_path(data_dir, &cfg.state_file.to_string_lossy()),
         None => data_dir.join("oauth-state.json"),
+    }
+}
+
+impl std::fmt::Debug for RegisteredClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RegisteredClient")
+            .field("client_id", &self.client_id)
+            .field("client_name", &self.client_name)
+            .field("scope", &self.scope)
+            .field(
+                "client_secret_hash",
+                &self.client_secret_hash.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for AccessTokenRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AccessTokenRecord")
+            .field("client_id", &self.client_id)
+            .field("subject", &self.subject)
+            .field("scope", &self.scope)
+            .field("resource", &self.resource)
+            .field("family_id", &"[REDACTED]")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for RefreshTokenRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefreshTokenRecord")
+            .field("client_id", &self.client_id)
+            .field("subject", &self.subject)
+            .field("scope", &self.scope)
+            .field("resource", &self.resource)
+            .field("family_id", &"[REDACTED]")
+            .field("expires_at_ms", &self.expires_at_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for PersistedOAuthState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistedOAuthState")
+            .field("version", &self.version)
+            .field("clients_count", &self.clients.len())
+            .field("access_tokens_count", &self.access_tokens.len())
+            .field("refresh_tokens_count", &self.refresh_tokens.len())
+            .field(
+                "rotated_refresh_hashes_count",
+                &self.rotated_refresh_hashes.len(),
+            )
+            .finish()
+    }
+}
+
+impl std::fmt::Debug for OAuthStateStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthStateStore")
+            .field("file_path", &self.file_path)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod debug_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn oauth_store_debug_redacts_secret_and_token_fields() {
+        let client = RegisteredClient {
+            client_id: "cid-1".to_string(),
+            client_name: "Test".to_string(),
+            redirect_uris: vec![],
+            grant_types: vec![],
+            response_types: vec![],
+            token_endpoint_auth_method: "none".to_string(),
+            scope: "mcp:tools".to_string(),
+            client_id_issued_at: 1,
+            client_secret_hash: Some("secret-hash-value".to_string()),
+        };
+        let dbg_client = format!("{client:?}");
+        assert!(!dbg_client.contains("secret-hash-value"));
+        assert!(dbg_client.contains("[REDACTED]"));
+
+        let mut access_tokens = BTreeMap::new();
+        access_tokens.insert(
+            "raw-access-token-secret".to_string(),
+            AccessTokenRecord {
+                client_id: "cid-1".to_string(),
+                subject: "sub-1".to_string(),
+                scope: "mcp:tools".to_string(),
+                resource: "https://mem.cardo.example".to_string(),
+                family_id: "fam-secret-1".to_string(),
+                issued_at_ms: 1,
+                expires_at_ms: 2,
+            },
+        );
+        let state = PersistedOAuthState {
+            version: 1,
+            clients: BTreeMap::new(),
+            access_tokens,
+            refresh_tokens: BTreeMap::new(),
+            rotated_refresh_hashes: BTreeMap::new(),
+        };
+        let dbg_state = format!("{state:?}");
+        assert!(!dbg_state.contains("raw-access-token-secret"));
+        assert!(!dbg_state.contains("fam-secret-1"));
     }
 }

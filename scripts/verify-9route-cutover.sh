@@ -101,7 +101,7 @@ plan = {
     "dry_run": True,
     "base_url": base_url,
     "include_extended": inc_ext,
-    "metadata_routes": ["/healthz", "/.well-known/oauth-authorization-server", "/mcp/oauth"],
+    "metadata_routes": ["/healthz", "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource/gemini/nmem/mcp"],
     "mcp_routes": routes,
     "total_routes": len(routes) + 1,
 }
@@ -154,13 +154,13 @@ else
   record "GET /healthz" "fail" "invalid healthz payload"
 fi
 check_status "GET /.well-known/oauth-authorization-server" "GET" "/.well-known/oauth-authorization-server" "200"
-check_status "GET /mcp/oauth" "GET" "/mcp/oauth" "200"
+check_status "GET /.well-known/oauth-protected-resource/gemini/nmem/mcp" "GET" "/.well-known/oauth-protected-resource/gemini/nmem/mcp" "200"
 
 # 2. MCP routes: OPTIONS CORS 204 & unauthenticated POST 401
 for route in "${ROUTES[@]}"; do
   check_status "OPTIONS ${route}" "OPTIONS" "$route" "204"
   unauth_code="$(curl -sS -o /dev/null -w "%{http_code}" --max-time 5 -X POST \
-    -H "Content-Type: application/json" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+    -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
     "${BASE_URL}${route}" || echo "000")"
   if [[ "$unauth_code" == "401" ]]; then
     record "POST ${route} (unauth)" "pass" "http=401"
@@ -173,7 +173,7 @@ done
 if [[ -n "$BEARER_VAL" ]]; then
   hdr_tmp="$(mktemp)"
   pv_code="$(curl -sS -o "$hdr_tmp" -w "%{http_code}" --max-time 5 -X POST \
-    -H "Authorization: Bearer ${BEARER_VAL}" -H "Content-Type: application/json" \
+    -H "Authorization: Bearer ${BEARER_VAL}" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
     "${BASE_URL}/gemini/patch-verify/mcp" || echo "000")"
   if [[ "$pv_code" == "403" ]] && grep -q "insufficient_scope" "$hdr_tmp"; then
@@ -186,7 +186,7 @@ if [[ -n "$BEARER_VAL" ]]; then
   for unwrap_route in "/gemini/nmem/mcp" "/agy/nmem/mcp"; do
     ct_hdr="$(mktemp)"
     u_code="$(curl -sS -D "$ct_hdr" -o /dev/null -w "%{http_code}" --max-time 5 -X POST \
-      -H "Authorization: Bearer ${BEARER_VAL}" -H "Content-Type: application/json" \
+      -H "Authorization: Bearer ${BEARER_VAL}" -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
       -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
       "${BASE_URL}${unwrap_route}" || echo "000")"
     if [[ "$u_code" == "200" ]] && grep -qi "^content-type:.*application/json" "$ct_hdr"; then
