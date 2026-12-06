@@ -302,3 +302,146 @@ async fn pulse_shutdown_drains_buffered_events_into_sqlite() -> Result<()> {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn stream_guard_backpressure_enforces_max_inflight_ceiling_and_recovers() -> Result<()> {
+    let dir = TempDir::new()?;
+    let mut cfg = CardoConfig::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.server.max_inflight_streams = 2;
+
+    let (state, _rx) = cardo_kernel::state::KernelState::initialize(cfg, None)?;
+    let rt = state.runtime.load();
+    assert_eq!(state.active_stream_count(), 0);
+
+    let g1 = state.try_acquire_stream_guard(&rt);
+    let g2 = state.try_acquire_stream_guard(&rt);
+    assert!(g1.is_some() && g2.is_some());
+    assert_eq!(state.active_stream_count(), 2);
+
+    // Saturated: additional stream acquisitions must fail closed immediately.
+    for _ in 0..3 {
+        assert!(
+            state.try_acquire_stream_guard(&rt).is_none(),
+            "backpressure ceiling must reject streams above max_inflight_streams"
+        );
+    }
+    assert_eq!(state.active_stream_count(), 2);
+
+    // Dropping one guard immediately restores capacity.
+    drop(g1);
+    assert_eq!(state.active_stream_count(), 1);
+    let g3 = state.try_acquire_stream_guard(&rt);
+    assert!(g3.is_some());
+    assert_eq!(state.active_stream_count(), 2);
+
+    drop(g2);
+    drop(g3);
+    assert_eq!(state.active_stream_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn upstream_mcp_proxy_times_out_fail_closed_and_cross_tenant_pat_rejected() -> Result<()> {
+    use cardo_core::config::{
+        AiUpstreamConfig, AuthSchemeRequirement, McpProfileConfig, UpstreamAuthMode,
+    };
+    use cardo_core::model::EndpointKind;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Start a real TCP listener that accepts connections and intentionally hangs forever.
+    let hang_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let hang_addr = hang_listener.local_addr()?;
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_c = Arc::clone(&accepted);
+    let hang_task = tokio::spawn(async move {
+        while let Ok((_stream, _)) = hang_listener.accept().await {
+            accepted_c.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        }
+    });
+
+    let dir = TempDir::new()?;
+    let mut cfg = CardoConfig::default();
+    cfg.server.data_dir = dir.path().to_path_buf();
+    cfg.ai_pipe.upstreams.push(AiUpstreamConfig {
+        id: "hang-up".to_string(),
+        kind: EndpointKind::McpUpstream,
+        url: format!("http://{hang_addr}/mcp"),
+        auth_mode: UpstreamAuthMode::None,
+        auth_header: None,
+        auth_secret_ref: None,
+        timeout_secs: 1,
+        disable_keepalive: false,
+    });
+    cfg.ai_pipe.mcp_profiles.push(McpProfileConfig {
+        id: "hang-prof".to_string(),
+        path: "/mcp/hang".to_string(),
+        upstream_id: "hang-up".to_string(),
+        auth_scheme: AuthSchemeRequirement::None,
+        read_only: false,
+        allow_tools: vec![],
+        deny_tools: vec![],
+        write_tool_prefixes: vec![],
+        strip_headers: vec![],
+        inject_headers: Default::default(),
+        max_response_bytes: Some(4096),
+        rate_limit_rpm: None,
+        resource_name: None,
+        scopes: vec![],
+    });
+
+    let (addr, _state, shutdown_tx) = spawn_test_server(cfg, None, None).await?;
+    let base_url = format!("http://{addr}");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(6))
+        .build()?;
+
+    let started = std::time::Instant::now();
+    let resp = client
+        .post(format!("{base_url}/mcp/hang"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .send()
+        .await?;
+    let elapsed = started.elapsed();
+
+    assert!(
+        accepted.load(Ordering::SeqCst) >= 1,
+        "anti-vacuous check: hang upstream must have accepted a real TCP connection"
+    );
+    assert!(
+        resp.status().as_u16() == 502 || resp.status().as_u16() == 504,
+        "hanging upstream must fail closed with 502/504, got {}",
+        resp.status()
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "upstream timeout must bound latency fail-closed, took {elapsed:?}"
+    );
+
+    // Cross-tenant / forged cardo_pat_ targeting nonexistent workspace must fail closed (401/403/404).
+    let cross_resp = client
+        .post(format!("{base_url}/w/tenant-b/mcp/hang"))
+        .header(
+            "Authorization",
+            "Bearer cardo_pat_forged_cross_tenant_token_0000",
+        )
+        .json(&serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+        .send()
+        .await?;
+    assert!(
+        matches!(cross_resp.status().as_u16(), 401 | 403 | 404),
+        "forged cross-tenant PAT must fail closed, got {}",
+        cross_resp.status()
+    );
+
+    hang_task.abort();
+    let _ = shutdown_tx.send(());
+    Ok(())
+}

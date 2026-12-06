@@ -281,8 +281,17 @@ impl DefaultIdentity {
                     &[],
                 ));
             };
-            if rec.expires_at_ms <= now_ms || rec.client_id != client.client_id {
+            if rec.expires_at_ms <= now_ms {
                 let _ = store.save(now_ms);
+                return Ok(json_response(
+                    400,
+                    &serde_json::json!({ "error": "invalid_grant" }),
+                    &[],
+                ));
+            }
+            if rec.client_id != client.client_id {
+                // Restore untouched so a cross-client probe cannot DoS the legitimate owner's token.
+                store.state.refresh_tokens.insert(old_hash, rec);
                 return Ok(json_response(
                     400,
                     &serde_json::json!({ "error": "invalid_grant" }),
