@@ -411,7 +411,7 @@ pub(super) async fn handle_mcp_proxy_inner(
     let is_sse = contains_ascii_ci(content_type, "text/event-stream");
     let is_json = !is_sse && contains_ascii_ci(content_type, "application/json");
     let is_text = !is_sse && !is_json && starts_with_ascii_ci(content_type, "text/");
-    let out_headers = copy_safe_response_headers(upstream_resp.headers());
+    let mut out_headers = copy_safe_response_headers(upstream_resp.headers());
     let tool_suffix = tool_name
         .as_deref()
         .map(|t| format!(" tool={t}"))
@@ -442,6 +442,7 @@ pub(super) async fn handle_mcp_proxy_inner(
         if let Some(mut unwrapped) = unwrap_sse_json_frame(&raw_sse) {
             rt.modules.vault_ref().redact_json(&mut unwrapped);
             redact_json_value(&mut unwrapped);
+            out_headers.remove(header::CONTENT_TYPE);
             return (status, out_headers, Json(unwrapped)).into_response();
         }
         return api_err(

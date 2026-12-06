@@ -1,0 +1,187 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680" role="img" aria-labelledby="title-dark desc-dark">
+  <title id="title-dark">Cardo Microkernel Architecture (dark theme)</title>
+  <desc id="desc-dark">Single-operator Yang/Yin dual-plane microkernel with lock-free ArcSwap runtime state and OperatorTokenTable, AiPipe 9-route MCP and Model gateway, hot-swappable Clavis and vault SPI, and loosely coupled Norma/NMEM/Patch-Verify upstreams.</desc>
+  <defs>
+    <marker id="arrow-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#8B9590" />
+    </marker>
+    <marker id="arrow-accent-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#60A5FA" />
+    </marker>
+    <style>
+      .sans { font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, &quot;Segoe UI&quot;, Roboto, Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+      .title { font-size: 18px; font-weight: 700; fill: #F0F2F1; letter-spacing: 0.4px; }
+      .subtitle { font-size: 12.5px; font-weight: 400; fill: #9CA6A0; }
+      .figtag { font-size: 12px; font-weight: 600; fill: #60A5FA; }
+      .kicker { font-size: 12px; font-weight: 700; fill: #60A5FA; letter-spacing: 0.5px; }
+      .kicker-muted { font-size: 12px; font-weight: 700; fill: #9CA6A0; letter-spacing: 0.5px; }
+      .card-title { font-size: 14px; font-weight: 700; fill: #F0F2F1; }
+      .sub-title { font-size: 13px; font-weight: 700; fill: #F0F2F1; }
+      .body { font-size: 12px; font-weight: 400; fill: #9CA6A0; }
+      .body-strong { font-size: 12px; font-weight: 600; fill: #F0F2F1; }
+      .code { font-size: 12px; font-weight: 500; fill: #F0F2F1; }
+      .code-muted { font-size: 12px; font-weight: 400; fill: #9CA6A0; }
+      .metric-val { font-size: 13.5px; font-weight: 700; fill: #F0F2F1; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1200" height="680" fill="#0B0D0C" />
+
+  <!-- Header -->
+  <text x="32" y="44" class="sans title">CARDO MICROKERNEL ARCHITECTURE</text>
+  <text x="32" y="66" class="sans subtitle">Single-Operator Yang/Yin Dual-Plane Hub · AiPipe 9-Route MCP/Model Gateway · Hot-Swappable Secret/Identity SPI</text>
+  <text x="1168" y="44" text-anchor="end" class="mono figtag">FIG. 1 · v0.3.0 · PAPER SPEC</text>
+  <text x="1168" y="66" text-anchor="end" class="mono code-muted">BASE 80a2274759f2 · ZERO EXTERNAL CDN</text>
+  <line x1="32" y1="82" x2="1168" y2="82" stroke="#262D29" stroke-width="1" />
+
+  <!-- LEFT COLUMN: Ingress, Operator & SPI (x=32..244) -->
+  <!-- Card L1: Public Edge & AI Clients -->
+  <rect x="32" y="102" width="216" height="126" rx="6" fill="#121614" stroke="#262D29" stroke-width="1.2" />
+  <rect x="32" y="102" width="4" height="126" rx="2" fill="#60A5FA" />
+  <text x="48" y="126" class="sans card-title">Public Edge &amp; Agents</text>
+  <text x="48" y="148" class="sans body">Cloudflare Tunnel / Access</text>
+  <text x="48" y="168" class="mono code">Amp · Gemini · Agy</text>
+  <text x="48" y="188" class="sans body">Streamable HTTP + SSE</text>
+  <text x="48" y="208" class="mono code-muted">OPTIONS CORS -&gt; 204</text>
+
+  <!-- Card L2: Tailnet & Operator -->
+  <rect x="32" y="246" width="216" height="122" rx="6" fill="#121614" stroke="#262D29" stroke-width="1.2" />
+  <text x="48" y="270" class="sans card-title">Operator &amp; Tailnet</text>
+  <text x="48" y="292" class="sans body">Tailscale L3/L4 WireGuard</text>
+  <text x="48" y="312" class="sans body">Embedded Preact UI (30 KiB)</text>
+  <text x="48" y="332" class="mono code">cardo-probe (1T · HMAC)</text>
+  <text x="48" y="352" class="sans body">4 Views · 0 Cross-Imports</text>
+
+  <!-- Card L3: Hot-Swappable SPI -->
+  <rect x="32" y="386" width="216" height="154" rx="6" fill="#121614" stroke="#1967D2" stroke-width="1.2" />
+  <rect x="32" y="386" width="216" height="28" rx="6" fill="#132338" />
+  <text x="48" y="405" class="mono kicker">PLUGGABLE SPI</text>
+  <text x="48" y="434" class="sans sub-title">Secret / IdentityProvider</text>
+  <text x="48" y="456" class="mono code">Clavis /api/v1/gateway/*</text>
+  <text x="48" y="476" class="sans body">OIDC + WebAuthn 202 Hold</text>
+  <text x="48" y="496" class="mono code">op:// · bw:// · env · file</text>
+  <text x="48" y="518" class="sans body">Enforced 0600 · Zeroize</text>
+
+  <!-- CENTER COLUMN: Single-Operator Microkernel (x=292..880) -->
+  <rect x="292" y="102" width="588" height="438" rx="8" fill="#121614" stroke="#333D37" stroke-width="1.4" />
+  <text x="312" y="128" class="mono kicker">CARDO-KERNEL · SINGLE-OPERATOR MICROKERNEL</text>
+  <text x="860" y="128" text-anchor="end" class="mono code-muted">YANG / YIN DECOUPLED</text>
+
+  <!-- Yang Data Plane -->
+  <rect x="310" y="142" width="552" height="222" rx="6" fill="#171C19" stroke="#1967D2" stroke-width="1.2" />
+  <rect x="310" y="142" width="552" height="28" rx="6" fill="#132338" />
+  <text x="326" y="161" class="mono kicker">YANG DATA PLANE · LOCK-FREE HOT PATH</text>
+  <text x="846" y="161" text-anchor="end" class="mono code-muted">ZERO SQLITE / SYNC LOCKS</text>
+
+  <!-- Yang Left Subcard: Lock-Free State & Auth -->
+  <rect x="324" y="182" width="252" height="168" rx="5" fill="#121614" stroke="#262D29" stroke-width="1" />
+  <text x="338" y="204" class="sans sub-title">Lock-Free State &amp; Auth</text>
+  <text x="338" y="226" class="mono code">ArcSwap&lt;RuntimeState&gt;</text>
+  <text x="338" y="246" class="mono code">ArcSwap&lt;OperatorTokenTable&gt;</text>
+  <line x1="338" y1="258" x2="562" y2="258" stroke="#262D29" stroke-width="1" />
+  <text x="338" y="278" class="mono code">AmpJwt (RS256 + JWKS)</text>
+  <text x="338" y="298" class="mono code">OAuth21 (PKCE / DCR / 8707)</text>
+  <text x="338" y="318" class="mono code">StaticBearer + required_scope</text>
+  <text x="338" y="338" class="sans body">Fail-Closed 401 / 403 Guard</text>
+
+  <!-- Yang Right Subcard: AiPipe 9-Route Gateway -->
+  <rect x="590" y="182" width="258" height="168" rx="5" fill="#121614" stroke="#262D29" stroke-width="1" />
+  <text x="604" y="204" class="sans sub-title">AiPipe 9-Route Gateway</text>
+  <text x="604" y="226" class="mono code">/mcp/* · /gemini/* · /agy/*</text>
+  <text x="604" y="246" class="mono code">unwrap_sse_json (SSE-&gt;JSON)</text>
+  <line x1="604" y1="258" x2="834" y2="258" stroke="#262D29" stroke-width="1" />
+  <text x="604" y="278" class="sans body-strong">Prompt-Cache Byte-Order Lock</text>
+  <text x="604" y="298" class="sans body">Tool Prune + Header Strip/Inject</text>
+  <text x="604" y="318" class="mono code">/v1/* Model Alias &amp; Caps</text>
+  <text x="604" y="338" class="sans body">RAII ActiveStreamGuard</text>
+
+  <!-- Yang -> Yin Bounded Channel -->
+  <line x1="586" y1="364" x2="586" y2="398" stroke="#60A5FA" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrow-accent-dark)" />
+  <rect x="436" y="370" width="300" height="22" rx="4" fill="#121614" stroke="#262D29" stroke-width="1" />
+  <text x="586" y="385" text-anchor="middle" class="mono code-muted">Bounded Async Pulse Channel (0 Drop)</text>
+
+  <!-- Yin Ops Plane -->
+  <rect x="310" y="402" width="552" height="122" rx="6" fill="#101412" stroke="#262D29" stroke-width="1.2" />
+  <text x="326" y="424" class="mono kicker-muted">YIN OPS PLANE · ASYNC STORAGE, CONTROL &amp; SELF-UPDATE</text>
+
+  <!-- Yin 3 Subcards -->
+  <rect x="324" y="436" width="168" height="74" rx="5" fill="#121614" stroke="#262D29" stroke-width="1" />
+  <text x="336" y="458" class="sans sub-title">SQLite WAL Store</text>
+  <text x="336" y="478" class="mono code-muted">256-row WAL batch</text>
+  <text x="336" y="496" class="sans body">Redacted · 0700 dir</text>
+
+  <rect x="502" y="436" width="168" height="74" rx="5" fill="#121614" stroke="#262D29" stroke-width="1" />
+  <text x="514" y="458" class="sans sub-title">Control MCP</text>
+  <text x="514" y="478" class="mono code-muted">read / plan / apply</text>
+  <text x="514" y="496" class="sans body">0600 backup · rollback</text>
+
+  <rect x="680" y="436" width="168" height="74" rx="5" fill="#121614" stroke="#262D29" stroke-width="1" />
+  <text x="692" y="458" class="sans sub-title">Idle Self-Updater</text>
+  <text x="692" y="478" class="mono code-muted">bsdiff40 + Ed25519</text>
+  <text x="692" y="496" class="sans body">Idle gate · .bak swap</text>
+
+  <!-- RIGHT COLUMN: Loosely Coupled Upstreams (x=924..1168) -->
+  <!-- Card R1: Loosely Coupled Memory MCPs -->
+  <rect x="924" y="102" width="244" height="126" rx="6" fill="#121614" stroke="#262D29" stroke-width="1.2" />
+  <rect x="1164" y="102" width="4" height="126" rx="2" fill="#60A5FA" />
+  <text x="940" y="126" class="sans card-title">Memory MCP Upstreams</text>
+  <text x="940" y="148" class="mono code">Norma (Loose MCP/HTTP)</text>
+  <text x="940" y="168" class="mono code">Nowledge Mem (NMEM)</text>
+  <text x="940" y="188" class="mono code">Generic MCP/HTTP</text>
+  <text x="940" y="208" class="sans body">Zero Core Kernel Coupling</text>
+
+  <!-- Card R2: Patch-Verify & Tool MCPs -->
+  <rect x="924" y="246" width="244" height="126" rx="6" fill="#121614" stroke="#262D29" stroke-width="1.2" />
+  <text x="940" y="270" class="sans card-title">Isolated Tool MCPs</text>
+  <text x="940" y="292" class="mono code">/gemini/patch-verify/mcp</text>
+  <text x="940" y="312" class="sans body">Strict Scope: patch:verify</text>
+  <text x="940" y="332" class="sans body">Isolated Git Worktree Gate</text>
+  <text x="940" y="352" class="mono code-muted">127.0.0.1 Loopback Egress</text>
+
+  <!-- Card R3: Model Pool & 3-Lane Egress -->
+  <rect x="924" y="390" width="244" height="150" rx="6" fill="#121614" stroke="#262D29" stroke-width="1.2" />
+  <text x="940" y="414" class="sans card-title">3-Lane Outbound</text>
+  <text x="940" y="436" class="sans body">Lane 1: Loopback / Direct</text>
+  <text x="940" y="456" class="sans body">Lane 2: Tailnet SOCKS5</text>
+  <text x="940" y="476" class="sans body">Lane 3: External Model Pool</text>
+  <text x="940" y="498" class="mono code-muted">Android Plan-2 Zero-VPN</text>
+  <text x="940" y="520" class="sans body">Zero Overlap w/ Magpie</text>
+
+  <!-- CONNECTORS -->
+  <!-- L1 -> Yang -->
+  <line x1="248" y1="165" x2="290" y2="165" stroke="#60A5FA" stroke-width="1.6" marker-end="url(#arrow-accent-dark)" />
+  <!-- L2 -> Kernel -->
+  <line x1="248" y1="307" x2="290" y2="307" stroke="#8B9590" stroke-width="1.4" marker-end="url(#arrow-dark)" />
+  <!-- L3 (SPI) -> Kernel -->
+  <line x1="248" y1="463" x2="290" y2="463" stroke="#60A5FA" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrow-accent-dark)" />
+  <!-- Yang -> R1 -->
+  <line x1="880" y1="165" x2="922" y2="165" stroke="#60A5FA" stroke-width="1.6" marker-end="url(#arrow-accent-dark)" />
+  <!-- Yang -> R2 -->
+  <line x1="880" y1="307" x2="922" y2="307" stroke="#60A5FA" stroke-width="1.6" marker-end="url(#arrow-accent-dark)" />
+  <!-- Kernel -> R3 -->
+  <line x1="880" y1="463" x2="922" y2="463" stroke="#8B9590" stroke-width="1.4" marker-end="url(#arrow-dark)" />
+
+  <!-- FOOTER METRICS STRIP (y=564..648) -->
+  <rect x="32" y="564" width="1136" height="84" rx="6" fill="#121614" stroke="#262D29" stroke-width="1.2" />
+  <line x1="316" y1="578" x2="316" y2="634" stroke="#262D29" stroke-width="1" />
+  <line x1="600" y1="578" x2="600" y2="634" stroke="#262D29" stroke-width="1" />
+  <line x1="884" y1="578" x2="884" y2="634" stroke="#262D29" stroke-width="1" />
+
+  <text x="52" y="592" class="mono kicker-muted">FOOTPRINT &amp; MEMORY</text>
+  <text x="52" y="614" class="sans metric-val">7.22 MiB / 13.82 MiB RSS</text>
+  <text x="52" y="634" class="sans body">Release bin &amp; steady microkernel</text>
+
+  <text x="336" y="592" class="mono kicker-muted">P0-2b 9-ROUTE ISOLATION</text>
+  <text x="336" y="614" class="sans metric-val">9/9 Routes · 403 Fail-Closed</text>
+  <text x="336" y="634" class="sans body">Scope, SSE unwrap, CORS, RS256</text>
+
+  <text x="620" y="592" class="mono kicker-muted">CHAOS SOAK (10s STORM)</text>
+  <text x="620" y="614" class="sans metric-val">26.26 MiB Peak · 0 Dropped</text>
+  <text x="620" y="634" class="sans body">5 vectors · 7 threads · 6 ms drain</text>
+
+  <text x="904" y="592" class="mono kicker-muted">RUST L1 &amp; GOVERNANCE</text>
+  <text x="904" y="614" class="sans metric-val">unsafe=forbid · 0 unwrap()</text>
+  <text x="904" y="634" class="sans body">Acyclic 4-crate DAG · 0 leaks</text>
+</svg>
