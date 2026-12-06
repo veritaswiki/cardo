@@ -14,11 +14,7 @@ import fs from "node:fs";
 const DEFAULT_MAX_PROD_LOC = 650;
 // Monotonic LOC ratchet: legacy files above 650 LOC are pinned at their current
 // line count and may only shrink. All newly created or modularized files must stay <= 650 LOC.
-const LEGACY_LOC_RATCHET = {
-  "crates/cardo-core/src/config/validate.rs": 656,
-  "crates/cardo-core/src/module.rs": 678,
-  "web/src/views/NetworkView.tsx": 675,
-};
+const LEGACY_LOC_RATCHET = {};
 
 function walkFiles(dir, out = []) {
   if (!fs.existsSync(dir)) return out;
