@@ -1,7 +1,10 @@
 //! Core Virtual MCP proxy forwarding pipeline: auth, policy inspection,
 //! upstream HTTP/SSE execution, budget enforcement, and telemetry pulse emission.
 
-use super::{build_upstream_headers, build_upstream_url, principal_satisfies_profile_scopes};
+use super::{
+    build_unwrapped_sse_json_response, build_upstream_headers, build_upstream_url,
+    principal_satisfies_profile_scopes, unwrap_sse_json_frame,
+};
 use crate::http_util::{
     PulseParams, api_err, auth_error_response, build_resource_uri, emit_workspace_pulse,
     headers_to_btreemap, overloaded_503_response, read_body_bounded, scrub_text,
@@ -411,7 +414,7 @@ pub(super) async fn handle_mcp_proxy_inner(
     let is_sse = contains_ascii_ci(content_type, "text/event-stream");
     let is_json = !is_sse && contains_ascii_ci(content_type, "application/json");
     let is_text = !is_sse && !is_json && starts_with_ascii_ci(content_type, "text/");
-    let mut out_headers = copy_safe_response_headers(upstream_resp.headers());
+    let out_headers = copy_safe_response_headers(upstream_resp.headers());
     let tool_suffix = tool_name
         .as_deref()
         .map(|t| format!(" tool={t}"))
@@ -442,8 +445,7 @@ pub(super) async fn handle_mcp_proxy_inner(
         if let Some(mut unwrapped) = unwrap_sse_json_frame(&raw_sse) {
             rt.modules.vault_ref().redact_json(&mut unwrapped);
             redact_json_value(&mut unwrapped);
-            out_headers.remove(header::CONTENT_TYPE);
-            return (status, out_headers, Json(unwrapped)).into_response();
+            return build_unwrapped_sse_json_response(status, out_headers, unwrapped);
         }
         return api_err(
             &rt,
@@ -629,21 +631,4 @@ fn build_mcp_cors_preflight_response(req_headers: &axum::http::HeaderMap) -> Res
     builder
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::NO_CONTENT.into_response())
-}
-
-pub fn unwrap_sse_json_frame(raw: &[u8]) -> Option<serde_json::Value> {
-    let text = std::str::from_utf8(raw).ok()?;
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if let Some(payload) = trimmed.strip_prefix("data:") {
-            let candidate = payload.trim();
-            if candidate.is_empty() || candidate == "[DONE]" {
-                continue;
-            }
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(candidate) {
-                return Some(val);
-            }
-        }
-    }
-    None
 }

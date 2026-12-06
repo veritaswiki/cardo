@@ -6,7 +6,7 @@
 //! Single-operator routing and PAT validation run strictly lock-free against `ArcSwap<RuntimeState>` and `ArcSwap<OperatorTokenTable>`.
 //! Pulses are emitted via bounded `try_send`; backpressure increments `dropped_events`.
 
-mod mcp;
+pub mod mcp;
 mod models;
 
 pub use crate::http_util::{auth_error_response, build_resource_uri, headers_to_btreemap};

@@ -195,7 +195,7 @@ pub(in crate::proxy) fn rewrite_sse_frame_for_target(
 ///   `iss` + `sub` + `aud` + `token_use: "mcp"` without a `scope` claim, so
 ///   `AuthScheme::AmpJwt` with empty `held_scopes` is permitted; if an
 ///   `AmpJwt` explicitly carries a `scope` claim, it is still enforced.
-pub(super) fn principal_satisfies_profile_scopes(
+pub fn principal_satisfies_profile_scopes(
     scheme: cardo_core::module::AuthScheme,
     held_scopes: &[String],
     required_scopes: &[String],
@@ -215,6 +215,8 @@ pub(super) fn principal_satisfies_profile_scopes(
 
 mod forward;
 use forward::handle_mcp_proxy_inner;
+mod sse_unwrap;
+pub use sse_unwrap::{build_unwrapped_sse_json_response, unwrap_sse_json_frame};
 
 #[cfg(test)]
 mod tests {
