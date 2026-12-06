@@ -579,7 +579,7 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
         })
         .await;
 
-    let (user, _ws_id, _sid) = match upsert_res {
+    let (user, _sid) = match upsert_res {
         Ok(Ok(tuple)) => tuple,
         Ok(Err(err)) => {
             let mut resp = map_tenant_store_error(&rt, err);
@@ -598,8 +598,6 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
             return resp;
         }
     };
-
-    let _ = state.refresh_tenant_routes().await;
 
     let summary = format!(
         "user '{}' authenticated via OAuth provider '{}'",

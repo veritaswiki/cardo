@@ -122,7 +122,8 @@ a {
   text-wrap: balance;
 }
 
-/* Zero-Pill version readout: quiet mono text, zero capsule box */
+/* Zero-Pill version readout: quiet mono text,
+zero capsule box */
 .brand-version {
   font-family: var(--font-mono);
   font-size: 11.5px;
@@ -343,7 +344,11 @@ a {
 }
 
 /* -------------------------------------------------------------------------
- * Precision Micro-Instrumentation: Dots, MetaText, Badges, Keycaps, Bars
+ * Precision Micro-Instrumentation: Dots,
+MetaText,
+Badges,
+Keycaps,
+Bars
  * ------------------------------------------------------------------------- */
 
 .dot {
@@ -572,7 +577,9 @@ a {
 }
 
 /* -------------------------------------------------------------------------
- * Section Headers, Empty States, Banners & Geometric Skeletons
+ * Section Headers,
+Empty States,
+Banners & Geometric Skeletons
  * ------------------------------------------------------------------------- */
 
 .section-block {
@@ -1173,7 +1180,8 @@ a {
 }
 
 /* -------------------------------------------------------------------------
- * Right-Hand Slide Drawer (Node Detail, Log Detail & Plan/Diff Dry-Run)
+ * Right-Hand Slide Drawer (Node Detail,
+Log Detail & Plan/Diff Dry-Run)
  * ------------------------------------------------------------------------- */
 
 .drawer-scrim {
@@ -1351,7 +1359,9 @@ a {
 }
 
 /* -------------------------------------------------------------------------
- * Page 3: AI Connect (Split Setup & Control Plane, YAML Editor, Diff)
+ * Page 3: AI Connect (Split Setup & Control Plane,
+YAML Editor,
+Diff)
  * ------------------------------------------------------------------------- */
 
 .split-surface {
@@ -1858,7 +1868,8 @@ a {
 }
 
 /* -------------------------------------------------------------------------
- * Multi-Tenant Auth Gate, Workspace Switcher & Account Drawer (v0.3.0)
+ * Multi-Tenant Auth Gate,
+Workspace Switcher & Account Drawer (v0.3.0)
  * ------------------------------------------------------------------------- */
 
 .auth-shell {
@@ -1892,9 +1903,6 @@ a {
 .auth-oauth-list,
 .auth-form,
 .auth-field,
-.ws-popover-list,
-.ws-option-main,
-.ws-popover-foot,
 .account-list,
 .account-row-main,
 .account-panel,
@@ -2045,68 +2053,15 @@ a {
   flex-shrink: 0;
 }
 
-.ws-trigger,
-.ws-avatar-btn,
-.ws-option,
-.ws-action-btn {
+.ws-avatar-btn {
   cursor: pointer;
   user-select: none;
   transition-timing-function: var(--ease-out-expo);
   transition-duration: var(--dur-fast);
 }
 
-.ws-trigger {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  height: 30px;
-  max-width: 184px;
-  min-width: 0;
-  padding: 0 8px 0 9px;
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-sm);
-  background-color: var(--bg-inset);
-  color: var(--ink-primary);
-  font-size: 12px;
-  font-weight: 500;
-  transition-property: border-color, background-color, color, transform;
-}
-
-.ws-trigger:active:not(:disabled),
-.ws-avatar-btn:active,
-.ws-option:active:not(:disabled),
-.ws-action-btn:active {
+.ws-avatar-btn:active {
   transform: scale(0.97);
-}
-
-.ws-trigger:disabled,
-.ws-option:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
-.ws-kind-icon,
-.ws-trigger-chevron,
-.ws-option-check {
-  flex-shrink: 0;
-  pointer-events: none;
-}
-
-.ws-kind-icon,
-.ws-trigger-chevron {
-  color: var(--ink-muted);
-}
-
-.ws-option-check {
-  color: var(--accent-ink);
-}
-
-.ws-trigger-name,
-.ws-option-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .ws-avatar-btn {
@@ -2139,105 +2094,18 @@ a {
   pointer-events: none;
 }
 
-.ws-popover {
-  position: absolute;
-  top: calc(100% + 6px);
-  right: 0;
-  z-index: var(--z-popover);
-  width: 268px;
-  max-width: calc(100vw - 24px);
-  background-color: var(--bg-surface);
-  border: 1px solid var(--border-strong);
-  border-radius: var(--radius-md);
-  box-shadow: var(--shadow-palette);
-  overflow: hidden;
-  animation: cardo-modal-in var(--dur-fast) var(--ease-out-expo);
-}
-
-.ws-popover-head {
-  padding: 10px 12px;
-  border-bottom: 1px solid var(--border-hairline);
-  background-color: var(--bg-subtle);
-}
-
-.ws-popover-list {
-  gap: 2px;
-  padding: 6px;
-  max-height: 240px;
-  overflow-y: auto;
-}
-
-.ws-option {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 7px 9px;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--ink-primary);
-  text-align: left;
-  transition-property: background-color, border-color, transform;
-}
-
-.ws-option-active {
-  background-color: var(--bg-elevated);
-  border-color: var(--border-hairline);
-}
-
-.ws-option-main,
 .account-row-main {
   gap: 2px;
   min-width: 0;
   flex: 1;
 }
 
-.ws-option-name {
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--ink-primary);
-}
-
-.ws-popover-foot {
-  gap: 2px;
-  padding: 6px;
-  border-top: 1px solid var(--border-hairline);
-  background-color: var(--bg-subtle);
-}
-
-.ws-action-btn {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 7px 9px;
-  border: none;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--ink-secondary);
-  font-size: 12.5px;
-  font-weight: 500;
-  text-align: left;
-  transition-property: background-color, color, transform;
-}
-
-.account-identity-bar,
 .account-row,
 .secret-callout-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   min-width: 0;
-}
-
-.account-identity-bar {
-  gap: 12px;
-  padding: 10px 12px;
-  background-color: var(--bg-inset);
-  border: 1px solid var(--border-hairline);
-  border-radius: var(--radius-sm);
 }
 
 .account-list {
@@ -2272,40 +2140,16 @@ a {
   gap: 10px;
 }
 
-.account-inline-form {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 .account-panel .control-input,
 .account-panel .control-select,
-.account-panel .btn,
-.account-inline-form .control-input,
-.account-inline-form .btn {
+.account-panel .btn {
   height: 36px;
-}
-
-.account-inline-form .control-input {
-  flex: 1;
-  min-width: 0;
-}
-
-.account-role-select {
-  min-width: 104px;
-  height: 28px;
-  font-size: 12px;
 }
 
 .scope-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
-}
-
-.account-resource-summary {
-  display: flex;
-  flex-wrap: wrap;
 }
 
 .secret-callout {
@@ -2342,18 +2186,6 @@ a {
   user-select: all;
   min-width: 0;
   flex: 1;
-}
-
-.account-resource-summary {
-  gap: 6px 12px;
-  font-size: 12px;
-  color: var(--ink-muted);
-}
-
-.account-json-editor {
-  min-height: 260px;
-  white-space: pre;
-  overflow-x: auto;
 }
 
 /* -------------------------------------------------------------------------
@@ -2433,24 +2265,13 @@ a {
     background-color: var(--bg-subtle);
   }
 
-  .ws-trigger:hover:not(:disabled) {
-    border-color: var(--border-strong);
-    background-color: var(--bg-elevated);
-  }
 
   .ws-avatar-btn:hover {
     border-color: var(--border-strong);
     background-color: var(--bg-hover);
   }
 
-  .ws-option:hover:not(:disabled) {
-    background-color: var(--bg-hover);
-  }
 
-  .ws-action-btn:hover {
-    background-color: var(--bg-hover);
-    color: var(--ink-primary);
-  }
 }
 
 /* -------------------------------------------------------------------------
@@ -2462,9 +2283,6 @@ a {
     gap: 14px;
   }
 
-  .ws-trigger {
-    max-width: 148px;
-  }
 
   .split-surface {
     grid-template-columns: minmax(0, 1fr);
@@ -2978,9 +2796,7 @@ a {
   .auth-submit,
   .account-panel .control-input,
   .account-panel .control-select,
-  .account-panel .btn,
-  .account-inline-form .control-input,
-  .account-inline-form .btn {
+  .account-panel .btn {
     height: 44px;
   }
 
@@ -2988,36 +2804,15 @@ a {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  .ws-trigger,
   .ws-avatar-btn {
     height: 44px;
     min-width: 44px;
-  }
-
-  .ws-option,
-  .ws-action-btn {
-    min-height: 44px;
   }
 
   .account-form-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .account-inline-form {
-    flex-direction: column;
-    align-items: stretch;
-  }
-
-  .account-inline-form .control-input {
-    flex: 0 0 auto;
-  }
-
-  .account-role-select {
-    height: 44px;
-    min-width: 112px;
-  }
-
-  .account-identity-bar,
   .account-row {
     flex-wrap: wrap;
     align-items: flex-start;
@@ -3052,25 +2847,6 @@ a {
   .ws-switcher {
     gap: 4px;
   }
-
-  .ws-trigger {
-    width: 44px;
-    padding: 0;
-    justify-content: center;
-  }
-
-  .ws-trigger-name {
-    display: none;
-  }
-
-  .ws-popover {
-    position: fixed;
-    left: 12px;
-    right: 12px;
-    top: calc(56px + env(safe-area-inset-top));
-    width: auto;
-    max-width: none;
-  }
 }
 
 @media (max-width: 359px) {
@@ -3099,7 +2875,6 @@ a {
   .drawer-panel,
   .palette-scrim,
   .palette-dialog,
-  .ws-popover,
   .auth-card {
     animation: none;
   }

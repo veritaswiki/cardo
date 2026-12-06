@@ -59,9 +59,8 @@ Cardo 以《周易》「一生二，二生三，八卦定方位，三生万物�
 | **Cloudflare** | 公网边缘大枢纽（Tunnel / Access / DNS） | 与其 API/MCP 协同；Cardo 做私网侧小枢纽，不复刻 CF 控制台 |
 | **Magpie** | 南向多模型池与订阅引擎 | 保持独立（**严禁触碰 Magpie `agy` 插件**）；Cardo 仅在北向做逻辑别名与硬预算护栏 |
 | **Clavis** (`clavis.wiki`) | 身份、密码库与高敏密钥 WebAuthn 审批 | Cardo 不建密码库；后期接 Clavis OIDC IdP 与高危审批回调 |
-| **NMEM / OpenViking** | 双记忆真相源 | 保持独立存储与检索；Cardo 负责虚拟 MCP 裁剪、坏头清洗、截断与统一接入 |
+| **Nowledge Mem / Norma** | AI 记忆真相源 | 核心内核保持零强耦合，允许通过可选 `AiPipe` / `Portal` 配置以标准 MCP/HTTP 松耦合连接外部 `Norma` / `NMEM` 实例 |
 | **Lectio / Animus** | 上层应用 / Agent Harness | 通过 Cardo 连接底层网络、模型与记忆 |
-| **`norma.wiki`** | 用途未定 | 留白占位，**不与 Cardo 或原 OPS 绑定** |
 
 ## License
 

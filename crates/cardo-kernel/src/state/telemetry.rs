@@ -78,11 +78,11 @@ impl KernelState {
                     }
                     if !used_tokens.is_empty()
                         && let Err(err) =
-                            store_bg.touch_api_tokens_last_used(&used_tokens, Utc::now())
+                            store_bg.touch_operator_tokens_last_used(&used_tokens, Utc::now())
                     {
                         warn!(
                             error = %redact_text(&err.to_string()),
-                            "sqlite touch_api_tokens_last_used failed"
+                            "sqlite touch_operator_tokens_last_used failed"
                         );
                     }
                 })

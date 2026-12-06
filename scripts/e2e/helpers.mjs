@@ -14,8 +14,11 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, "..", "..");
 
-export const CARDO_BIN = path.join(REPO_ROOT, "target", "release", "cardo");
-export const PROBE_BIN = path.join(REPO_ROOT, "target", "release", "cardo-probe");
+const TARGET_DIR = process.env.CARGO_TARGET_DIR
+  ? path.resolve(process.env.CARGO_TARGET_DIR)
+  : path.join(REPO_ROOT, "target");
+export const CARDO_BIN = path.join(TARGET_DIR, "release", "cardo");
+export const PROBE_BIN = path.join(TARGET_DIR, "release", "cardo-probe");
 
 export const CARDO_RSS_BUDGET_KIB = 35 * 1024; // < 35 MiB
 export const PROBE_RSS_BUDGET_KIB = 8 * 1024; // < 8 MiB

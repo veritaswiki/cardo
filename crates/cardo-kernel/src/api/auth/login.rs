@@ -173,11 +173,11 @@ pub(in crate::api) async fn api_auth_login_handler(
 
     let created = state
         .with_store(move |s| {
-            Ok(s.create_user_session(&uid_db, None, &hash_db, ua_db.as_deref(), ttl_hours))
+            Ok(s.create_user_session(&uid_db, &hash_db, ua_db.as_deref(), ttl_hours))
         })
         .await;
 
-    let (session_id, active_workspace_id) = match created {
+    let session_id = match created {
         Ok(Ok(pair)) => pair,
         Ok(Err(err)) => return map_tenant_store_error(&rt, err),
         Err(err) => {
@@ -195,7 +195,6 @@ pub(in crate::api) async fn api_auth_login_handler(
     let sess_rec = SessionAuthRecord {
         session_id,
         user: user.clone(),
-        active_workspace_id,
         expires_at: now + ChronoDuration::hours(ttl_hours as i64),
         last_seen_at: now,
     };

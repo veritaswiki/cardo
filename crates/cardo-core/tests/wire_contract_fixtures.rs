@@ -12,20 +12,16 @@
 
 use cardo_core::CARDO_VERSION;
 use cardo_core::config::{
-    AiUpstreamConfig, AuthSchemeRequirement, ConfigDiff, ConfigDiffChange, ConfigDiffEntry,
-    ExternalOAuthKind, IngressRouteConfig, McpProfileConfig, MeshNodeConfig, ModelAliasConfig,
-    PortalGroupConfig, PortalServiceConfig, RegistrationMode, SecretRef, UpstreamAuthMode,
+    ConfigDiff, ConfigDiffChange, ConfigDiffEntry, ExternalOAuthKind, RegistrationMode,
 };
 use cardo_core::model::{
     AccountUserView, AiConnectSnapshot, AiPipeProfileView, AlertBannerItem, ApiEnvelope, ApiError,
     ApiTokenCreated, ApiTokenView, AuthSessionState, ClientSnippetBundle, ControlPlanSummary,
-    DiagnosticBundle, DiskUsageView, EndpointKind, ErrorClass, ExposureKind, HealthStatus,
-    HealthzResponse, HubSnapshot, IngressRouteView, LogEntry, LogsResponse, ModelContractView,
-    ModuleStatusView, NetworkSnapshot, NodeSource, NodeStatus, PortalAccessBadge, PortalGroupView,
-    PortalServiceView, ProbeHeartbeatAck, ProbeLogsAck, PublicOAuthProviderView, ServiceUnitStatus,
-    Severity, StreamEvent, StreamKind, TailscaleExposure, UpdateStatusView, UserSessionView,
-    WorkspaceInviteCreated, WorkspaceInviteView, WorkspaceMemberView, WorkspaceResourcesDoc,
-    WorkspaceRole, WorkspaceView, validate_workspace_resources,
+    DiagnosticBundle, DiskUsageView, ErrorClass, ExposureKind, HealthStatus, HealthzResponse,
+    HubSnapshot, IngressRouteView, LogEntry, LogsResponse, ModelContractView, ModuleStatusView,
+    NetworkSnapshot, NodeSource, NodeStatus, PortalAccessBadge, PortalGroupView, PortalServiceView,
+    ProbeHeartbeatAck, ProbeLogsAck, PublicOAuthProviderView, ServiceUnitStatus, Severity,
+    StreamEvent, StreamKind, TailscaleExposure, UpdateStatusView, UserSessionView,
 };
 use cardo_core::module::{
     ApplyReceipt, Capability, PlanReceipt, RollbackReceipt, SlotHealth, SlotKind,
@@ -61,11 +57,8 @@ struct EnvelopesFixture {
     control_rollback: ApiEnvelope<RollbackReceipt>,
     api_error: ApiEnvelope<()>,
     auth_session: ApiEnvelope<AuthSessionState>,
-    workspace_members: ApiEnvelope<Vec<WorkspaceMemberView>>,
-    workspace_invite_created: ApiEnvelope<WorkspaceInviteCreated>,
     api_token_created: ApiEnvelope<ApiTokenCreated>,
     user_sessions: ApiEnvelope<Vec<UserSessionView>>,
-    workspace_resources: ApiEnvelope<WorkspaceResourcesDoc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,7 +75,6 @@ struct EnumsFixture {
     capability: Vec<Capability>,
     slot_health: Vec<SlotHealth>,
     slot_lifecycle_state: Vec<SlotLifecycleState>,
-    workspace_role: Vec<WorkspaceRole>,
     registration_mode: Vec<RegistrationMode>,
     external_oauth_kind: Vec<ExternalOAuthKind>,
 }
@@ -381,27 +373,6 @@ fn all_slot_lifecycle_state() -> Vec<SlotLifecycleState> {
             SlotLifecycleState::Draining => 2,
             SlotLifecycleState::RolledBack => 3,
             SlotLifecycleState::Disabled => 4,
-        };
-        seen[idx] = true;
-    }
-    assert!(seen.into_iter().all(|b| b));
-    variants.to_vec()
-}
-
-fn all_workspace_role() -> Vec<WorkspaceRole> {
-    let variants = [
-        WorkspaceRole::Owner,
-        WorkspaceRole::Admin,
-        WorkspaceRole::Member,
-        WorkspaceRole::Viewer,
-    ];
-    let mut seen = [false; 4];
-    for v in variants {
-        let idx = match v {
-            WorkspaceRole::Owner => 0,
-            WorkspaceRole::Admin => 1,
-            WorkspaceRole::Member => 2,
-            WorkspaceRole::Viewer => 3,
         };
         seen[idx] = true;
     }
@@ -819,24 +790,6 @@ fn build_canonical_fixtures() -> WireContractFixtures {
         warnings: Vec::new(),
     };
 
-    let personal_workspace = WorkspaceView {
-        id: "ws-personal-001".to_string(),
-        slug: "owner-personal".to_string(),
-        name: "Personal".to_string(),
-        is_personal: true,
-        role: WorkspaceRole::Owner,
-        member_count: 1,
-        created_at: ts,
-    };
-    let team_workspace = WorkspaceView {
-        id: "ws-team-002".to_string(),
-        slug: "infra-ops".to_string(),
-        name: "Infra Ops".to_string(),
-        is_personal: false,
-        role: WorkspaceRole::Admin,
-        member_count: 3,
-        created_at: ts,
-    };
     let auth_session = AuthSessionState {
         authenticated: true,
         auth_required: true,
@@ -847,14 +800,12 @@ fn build_canonical_fixtures() -> WireContractFixtures {
             id: "usr-001".to_string(),
             username: "owner".to_string(),
             email: Some("owner@cardo.example".to_string()),
-            display_name: "Workspace Owner".to_string(),
+            display_name: "Cardo Operator".to_string(),
             avatar_url: None,
             is_superadmin: true,
             providers: vec!["password".to_string(), "google".to_string()],
             created_at: ts,
         }),
-        active_workspace: Some(personal_workspace.clone()),
-        workspaces: vec![personal_workspace, team_workspace],
         oauth_providers: vec![
             PublicOAuthProviderView {
                 id: "google".to_string(),
@@ -871,34 +822,9 @@ fn build_canonical_fixtures() -> WireContractFixtures {
         ],
     };
 
-    let workspace_members = vec![WorkspaceMemberView {
-        user_id: "usr-001".to_string(),
-        username: "owner".to_string(),
-        display_name: "Workspace Owner".to_string(),
-        email: Some("owner@cardo.example".to_string()),
-        role: WorkspaceRole::Owner,
-        joined_at: ts,
-    }];
-
-    let workspace_invite_created = WorkspaceInviteCreated {
-        invite: WorkspaceInviteView {
-            id: "inv-001".to_string(),
-            workspace_id: "ws-team-002".to_string(),
-            role: WorkspaceRole::Member,
-            code_preview: "cardo_inv_ex...".to_string(),
-            expires_at: expires_ts,
-            created_by: "usr-001".to_string(),
-            max_uses: 5,
-            uses: 0,
-            created_at: ts,
-        },
-        code: "cardo_inv_example_code_001".to_string(),
-    };
-
     let api_token_created = ApiTokenCreated {
         token: ApiTokenView {
             id: "tok-001".to_string(),
-            workspace_id: "ws-personal-001".to_string(),
             name: "Desktop IDE MCP".to_string(),
             prefix: "cardo_pat_ex...".to_string(),
             scopes: vec!["mcp:tools".to_string(), "mcp:nmem".to_string()],
@@ -912,103 +838,12 @@ fn build_canonical_fixtures() -> WireContractFixtures {
 
     let user_sessions = vec![UserSessionView {
         id: "sess-001".to_string(),
-        active_workspace_id: "ws-personal-001".to_string(),
         user_agent: Some("CardoWeb/0.3.0".to_string()),
         current: true,
         created_at: ts,
         last_seen_at: ts,
         expires_at: expires_ts,
     }];
-
-    let workspace_resources = WorkspaceResourcesDoc {
-        portal_groups: vec![PortalGroupConfig {
-            id: "team-services".to_string(),
-            title: "Team Services".to_string(),
-            services: vec![PortalServiceConfig {
-                id: "team-nmem".to_string(),
-                name: "Team Memory".to_string(),
-                local_url: Some("http://127.0.0.1:14242".to_string()),
-                tailnet_url: Some("http://100.64.0.10:14242".to_string()),
-                public_url: Some("https://mem.cardo.example".to_string()),
-                health_url: Some("http://127.0.0.1:14242/health".to_string()),
-                endpoint_id: Some("ws-nmem-local".to_string()),
-                labels: BTreeMap::new(),
-            }],
-        }],
-        ai_upstreams: vec![
-            AiUpstreamConfig {
-                id: "ws-nmem-local".to_string(),
-                kind: EndpointKind::McpUpstream,
-                url: "http://127.0.0.1:14242/mcp".to_string(),
-                auth_mode: UpstreamAuthMode::None,
-                auth_header: None,
-                auth_secret_ref: None,
-                disable_keepalive: true,
-                timeout_secs: 60,
-            },
-            AiUpstreamConfig {
-                id: "ws-model-local".to_string(),
-                kind: EndpointKind::ModelUpstream,
-                url: "http://127.0.0.1:8317/v1".to_string(),
-                auth_mode: UpstreamAuthMode::BearerInject,
-                auth_header: None,
-                auth_secret_ref: Some(SecretRef::new("env:CARDO_WS_MODEL_TOKEN")),
-                disable_keepalive: true,
-                timeout_secs: 120,
-            },
-        ],
-        mcp_profiles: vec![McpProfileConfig {
-            id: "ws-nmem-ro".to_string(),
-            path: "/mcp/team/nmem/ro".to_string(),
-            upstream_id: "ws-nmem-local".to_string(),
-            auth_scheme: AuthSchemeRequirement::StaticBearer,
-            read_only: true,
-            allow_tools: vec!["memory_search".to_string()],
-            deny_tools: vec!["memory_delete".to_string()],
-            write_tool_prefixes: vec!["write_".to_string(), "delete_".to_string()],
-            strip_headers: vec!["x-nmem-space-protocol".to_string()],
-            inject_headers: BTreeMap::new(),
-            max_response_bytes: Some(262_144),
-            rate_limit_rpm: Some(60),
-            resource_name: Some("Team Memory RO".to_string()),
-            scopes: vec!["mcp:tools".to_string()],
-        }],
-        model_contracts: vec![ModelAliasConfig {
-            alias: "cardo/team-fast".to_string(),
-            upstream_id: "ws-model-local".to_string(),
-            upstream_model: "example-fast-v4".to_string(),
-            context_window: 128_000,
-            max_output_tokens: Some(8_192),
-            allowed_efforts: vec!["low".to_string(), "medium".to_string()],
-            denied_efforts: vec!["high".to_string()],
-            rpm_limit: Some(60),
-            daily_budget_usd: Some(5.0),
-            enabled: true,
-            phase_note: "Workspace scoped fast model".to_string(),
-        }],
-        nodes: vec![MeshNodeConfig {
-            id: "ws-edge-01".to_string(),
-            display_name: "Workspace Edge 01".to_string(),
-            role: "relay".to_string(),
-            tailscale_ip: Some("100.64.0.41".to_string()),
-            address: None,
-            expected_services: vec!["sing-box".to_string()],
-        }],
-        ingress_routes: vec![IngressRouteConfig {
-            id: "ws-hub".to_string(),
-            host: "team.cardo.example".to_string(),
-            path_prefix: "/".to_string(),
-            exposure: ExposureKind::CloudflarePublic,
-            auth_mode: AuthSchemeRequirement::AdminSession,
-            target_url: "http://127.0.0.1:18080".to_string(),
-            endpoint_id: None,
-            track: "primary".to_string(),
-        }],
-    };
-    assert!(
-        validate_workspace_resources(&workspace_resources).is_empty(),
-        "canonical WorkspaceResourcesDoc fixture must pass validation"
-    );
 
     WireContractFixtures {
         envelopes: EnvelopesFixture {
@@ -1030,11 +865,8 @@ fn build_canonical_fixtures() -> WireContractFixtures {
             control_rollback: ok_envelope(ts, control_rollback, Vec::new()),
             api_error,
             auth_session: ok_envelope(ts, auth_session, Vec::new()),
-            workspace_members: ok_envelope(ts, workspace_members, Vec::new()),
-            workspace_invite_created: ok_envelope(ts, workspace_invite_created, Vec::new()),
             api_token_created: ok_envelope(ts, api_token_created, Vec::new()),
             user_sessions: ok_envelope(ts, user_sessions, Vec::new()),
-            workspace_resources: ok_envelope(ts, workspace_resources, Vec::new()),
         },
         enums: EnumsFixture {
             severity: all_severity(),
@@ -1048,7 +880,6 @@ fn build_canonical_fixtures() -> WireContractFixtures {
             capability: all_capability(),
             slot_health: all_slot_health(),
             slot_lifecycle_state: all_slot_lifecycle_state(),
-            workspace_role: all_workspace_role(),
             registration_mode: all_registration_mode(),
             external_oauth_kind: all_external_oauth_kind(),
         },
