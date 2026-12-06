@@ -472,6 +472,14 @@ pub fn verify_mode_0600(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Computes raw SHA-256 digest bytes (used for PKCE S256 challenges).
+pub fn sha256_digest(input: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(input);
+    hasher.finalize().into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

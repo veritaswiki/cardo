@@ -24,3 +24,6 @@ pub mod traits {
 
 /// Workspace semantic version of Cardo.
 pub const CARDO_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub mod zeroize_secret;
+pub use zeroize_secret::ZeroizingString;

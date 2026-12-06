@@ -195,6 +195,12 @@ impl VaultRefSlot for DefaultVaultRef {
         match secret_ref.parse_kind()? {
             SecretRefKind::Env(_) => secret_ref.resolve(self.config.enforce_mode_0600),
             SecretRefKind::File { path, .. } => self.resolve_file_secret(secret_ref, path),
+            SecretRefKind::Vault { path } => self.resolve_file_secret(secret_ref, path),
+            SecretRefKind::Clavis { .. }
+            | SecretRefKind::OnePassword { .. }
+            | SecretRefKind::Bitwarden { .. } => {
+                bail!("external URI secret must be resolved via async SecretProviderRouter")
+            }
         }
     }
 

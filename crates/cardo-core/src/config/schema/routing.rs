@@ -175,6 +175,9 @@ pub struct McpProfileConfig {
     pub resource_name: Option<String>,
     #[serde(default)]
     pub scopes: Vec<String>,
+    /// When true, unwraps single-frame `text/event-stream` `data: {...}` payloads into `application/json`.
+    #[serde(default)]
+    pub unwrap_sse_json: bool,
 }
 
 fn default_mcp_auth_scheme() -> AuthSchemeRequirement {

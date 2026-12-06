@@ -42,6 +42,7 @@ fn make_profile(id: &str, path: &str) -> McpProfileConfig {
         rate_limit_rpm: None,
         resource_name: Some(format!("Resource {id}")),
         scopes: vec!["mcp:tools".to_string(), format!("mcp:{id}")],
+        unwrap_sse_json: false,
     }
 }
 

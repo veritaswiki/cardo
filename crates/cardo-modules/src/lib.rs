@@ -16,6 +16,7 @@ pub mod portal;
 pub mod registry;
 pub mod sandbox;
 pub mod snippets;
+pub mod spi;
 pub mod vault_ref;
 
 pub use crate::ai_pipe::DefaultAiPipe;

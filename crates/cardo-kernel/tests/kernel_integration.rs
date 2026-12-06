@@ -346,6 +346,7 @@ async fn end_to_end_kernel_api_hmac_probe_yang_proxy_sse_and_hot_reload() {
         rate_limit_rpm: Some(120),
         resource_name: Some("Mock NMEM".to_string()),
         scopes: vec!["mcp:tools".to_string()],
+        unwrap_sse_json: false,
     });
 
     let cfg_path = tmp.path().join("cardo.yaml");
@@ -700,6 +701,7 @@ async fn end_to_end_kernel_api_hmac_probe_yang_proxy_sse_and_hot_reload() {
         rate_limit_rpm: None,
         resource_name: None,
         scopes: Vec::new(),
+        unwrap_sse_json: false,
     });
     let yaml_v2 = cfg_v2.to_yaml_string().unwrap();
 
@@ -2148,6 +2150,7 @@ async fn yang_inflight_limiter_returns_503_with_retry_after_and_dualslot_circuit
         rate_limit_rpm: None,
         resource_name: None,
         scopes: Vec::new(),
+        unwrap_sse_json: false,
     });
 
     let (addr, state, shutdown_tx) = spawn_test_server(cfg, None, None).await.unwrap();
@@ -2329,6 +2332,7 @@ async fn outbound_three_lane_proxy_routing_api_and_merged_release_manifest() {
             rate_limit_rpm: None,
             resource_name: None,
             scopes: vec![],
+            unwrap_sse_json: false,
         },
         McpProfileConfig {
             id: "local-profile".to_string(),
@@ -2345,6 +2349,7 @@ async fn outbound_three_lane_proxy_routing_api_and_merged_release_manifest() {
             rate_limit_rpm: None,
             resource_name: None,
             scopes: vec![],
+            unwrap_sse_json: false,
         },
     ];
 
@@ -2563,6 +2568,7 @@ async fn single_operator_accounts_scoped_pat_yang_proxy_and_legacy_404_fail_clos
             rate_limit_rpm: None,
             resource_name: Some("Operator RO".to_string()),
             scopes: vec!["mcp:read".to_string()],
+            unwrap_sse_json: false,
         },
         McpProfileConfig {
             id: "op-admin".to_string(),
@@ -2579,6 +2585,7 @@ async fn single_operator_accounts_scoped_pat_yang_proxy_and_legacy_404_fail_clos
             rate_limit_rpm: None,
             resource_name: Some("Operator Admin".to_string()),
             scopes: vec!["mcp:write".to_string()],
+            unwrap_sse_json: false,
         },
     ];
     cfg.ai_pipe.model_aliases = vec![ModelAliasConfig {
