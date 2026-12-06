@@ -55,6 +55,9 @@ jobs:
       - name: Run static governance & zero-leak scan
         run: node scripts/check-governance.mjs --require-dist-fresh
 
+      - name: Run Pack 2 Rust L1 security gate
+        run: bash scripts/check-rust-l1.sh
+
       - name: Build optimized release binaries
         run: cargo build --release --workspace --locked
 
