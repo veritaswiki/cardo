@@ -5,7 +5,7 @@ use cardo_core::config::{
 };
 use cardo_core::model::{
     ApiEnvelope, EndpointKind, ErrorClass, LogEntry, LogQuery, Severity, StreamKind,
-    WorkspaceResourcesDoc, matches_log_query, validate_workspace_resources,
+    matches_log_query,
 };
 use cardo_core::update::{
     IdleGateConfig, IdleGateDecision, IdleGateInput, ReleaseInfo, backup_path_for,
@@ -534,63 +534,4 @@ fn model_severity_log_query_dedup_key_and_api_envelope() {
     assert_eq!(err_json["error"]["code"], "bad_request");
     assert_eq!(err_json["error"]["err_class"], "config_invalid");
     assert_eq!(err_json["error"]["message"], "配置无效");
-}
-
-#[test]
-fn model_validate_workspace_resources_urls_ids_budgets_and_utf8() {
-    let valid_doc = WorkspaceResourcesDoc {
-        portal_groups: vec![PortalGroupConfig {
-            id: "grp-cn".to_string(),
-            title: "中文门户分组".to_string(),
-            services: vec![PortalServiceConfig {
-                id: "svc-cn".to_string(),
-                name: "控制台服务".to_string(),
-                local_url: Some("http://127.0.0.1:18080".to_string()),
-                tailnet_url: Some("http://100.64.0.1:18080".to_string()),
-                public_url: Some("https://portal.cardo.example".to_string()),
-                health_url: Some("https://portal.cardo.example/healthz".to_string()),
-                endpoint_id: None,
-                labels: BTreeMap::new(),
-            }],
-        }],
-        ai_upstreams: vec![sample_upstream("up-cn")],
-        mcp_profiles: Vec::new(),
-        model_contracts: vec![sample_model_alias("cn-chat", "up-cn", Some(12.5))],
-        nodes: Vec::new(),
-        ingress_routes: Vec::new(),
-    };
-    assert!(
-        validate_workspace_resources(&valid_doc).is_empty(),
-        "valid workspace resources doc should have zero errors"
-    );
-
-    let invalid_doc = WorkspaceResourcesDoc {
-        portal_groups: vec![PortalGroupConfig {
-            id: " ".to_string(),
-            title: "异常分组".to_string(),
-            services: vec![PortalServiceConfig {
-                id: String::new(),
-                name: String::new(),
-                local_url: Some("ftp://example.com/bad".to_string()),
-                tailnet_url: Some("https://user:pass@example.com/secret".to_string()),
-                public_url: Some("not-a-url".to_string()),
-                health_url: None,
-                endpoint_id: None,
-                labels: BTreeMap::new(),
-            }],
-        }],
-        ai_upstreams: vec![sample_upstream("up-cn")],
-        mcp_profiles: Vec::new(),
-        model_contracts: vec![sample_model_alias("cn-chat", "up-cn", Some(f64::NAN))],
-        nodes: Vec::new(),
-        ingress_routes: Vec::new(),
-    };
-    let errs = validate_workspace_resources(&invalid_doc);
-    assert!(errs.iter().any(|e| e.contains("portal_groups[0].id")));
-    assert!(errs.iter().any(|e| e.contains("services[0].id")));
-    assert!(errs.iter().any(|e| e.contains("services[0].name")));
-    assert!(errs.iter().any(|e| e.contains("unsupported URL scheme")));
-    assert!(errs.iter().any(|e| e.contains("plaintext credentials")));
-    assert!(errs.iter().any(|e| e.contains("invalid URL")));
-    assert!(errs.iter().any(|e| e.contains("daily_budget_usd")));
 }

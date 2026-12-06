@@ -32,8 +32,6 @@ struct RegisterBody {
     display_name: Option<String>,
     #[serde(default)]
     email: Option<String>,
-    #[serde(default)]
-    invite_code: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -117,20 +115,10 @@ pub(in crate::api) async fn build_auth_session_state(
     if let Some(sess) = user_session {
         let uid = sess.user.id.clone();
         let has_pw = sess.user.password_hash.is_some();
-        let (providers, workspaces) = state
-            .with_store(move |s| {
-                let provs = s.list_user_providers(&uid, has_pw)?;
-                let wss = s.list_user_workspaces(&uid)?;
-                Ok((provs, wss))
-            })
+        let providers = state
+            .with_store(move |s| s.list_user_providers(&uid, has_pw))
             .await
             .unwrap_or_default();
-
-        let active_workspace = workspaces
-            .iter()
-            .find(|w| w.id == sess.active_workspace_id)
-            .cloned()
-            .or_else(|| workspaces.first().cloned());
 
         return AuthSessionState {
             authenticated: true,
@@ -139,8 +127,6 @@ pub(in crate::api) async fn build_auth_session_state(
             registration_mode: accounts_cfg.registration_mode,
             legacy_admin_mode: false,
             user: Some(sess.user.to_view(providers)),
-            active_workspace,
-            workspaces,
             oauth_providers,
         };
     }
@@ -153,8 +139,6 @@ pub(in crate::api) async fn build_auth_session_state(
             registration_mode: accounts_cfg.registration_mode,
             legacy_admin_mode: true,
             user: None,
-            active_workspace: None,
-            workspaces: Vec::new(),
             oauth_providers,
         };
     }
@@ -166,8 +150,6 @@ pub(in crate::api) async fn build_auth_session_state(
         registration_mode: accounts_cfg.registration_mode,
         legacy_admin_mode: false,
         user: None,
-        active_workspace: None,
-        workspaces: Vec::new(),
         oauth_providers,
     }
 }
@@ -359,7 +341,6 @@ pub(in crate::api) async fn api_auth_register_handler(
     let ua = user_agent_header(&parts.headers);
     let reg_mode = rt.config.identity.accounts.registration_mode;
     let ttl_hours = rt.config.identity.accounts.session_ttl_hours.max(1);
-    let invite_code = parsed.invite_code.clone();
 
     let username_db = username.clone();
     let email_db = email.clone();
@@ -369,12 +350,11 @@ pub(in crate::api) async fn api_auth_register_handler(
 
     let reg_res = state
         .with_store(move |s| {
-            Ok(s.register_user_with_personal_workspace(RegisterUserParams {
+            Ok(s.register_operator_user(RegisterUserParams {
                 username: &username_db,
                 email: email_db.as_deref(),
                 display_name: &display_db,
                 password_hash: &password_hash,
-                invite_code: invite_code.as_deref(),
                 registration_mode: reg_mode,
                 session_token_hash: &token_hash_db,
                 user_agent: ua_db.as_deref(),
@@ -383,7 +363,7 @@ pub(in crate::api) async fn api_auth_register_handler(
         })
         .await;
 
-    let (user, personal_ws, session_id) = match reg_res {
+    let (user, session_id) = match reg_res {
         Ok(Ok(tuple)) => tuple,
         Ok(Err(err)) => return map_tenant_store_error(&rt, err),
         Err(err) => {
@@ -397,19 +377,16 @@ pub(in crate::api) async fn api_auth_register_handler(
         }
     };
 
-    let _ = state.refresh_tenant_routes().await;
-
     let now = Utc::now();
     let sess_rec = SessionAuthRecord {
         session_id,
         user,
-        active_workspace_id: personal_ws.id,
         expires_at: now + ChronoDuration::hours(ttl_hours as i64),
         last_seen_at: now,
     };
     let payload = build_auth_session_state(&state, &rt, Some(&sess_rec), false).await;
 
-    let summary = format!("registered user '{username}' with personal workspace");
+    let summary = format!("registered operator '{username}'");
     emit_gateway_pulse(
         &state,
         PulseParams {

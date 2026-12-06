@@ -21,92 +21,7 @@ use tracing::info;
 impl KernelState {
     /// Exports a fully redacted diagnostic bundle safe to share with any AI agent.
     pub async fn export_redacted_diagnostics(&self) -> Result<DiagnosticBundle> {
-        self.export_redacted_diagnostics_for_workspace(None).await
-    }
-
-    /// Exports a strictly workspace-isolated, fully redacted diagnostic bundle.
-    pub async fn export_redacted_diagnostics_for_workspace(
-        &self,
-        workspace_id: Option<&str>,
-    ) -> Result<DiagnosticBundle> {
         let rt = self.runtime.load();
-        let tenant_ws = workspace_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != DEFAULT_WORKSPACE_ID);
-
-        if let Some(ws_id) = tenant_ws {
-            let ws_owned = ws_id.to_string();
-            let ws_for_hb = ws_owned.clone();
-            let ws_for_pulses = ws_owned.clone();
-            let tenant_hbs = self
-                .with_store(move |s| s.list_heartbeats(Some(&ws_for_hb)))
-                .await
-                .unwrap_or_default();
-            let recent_errors = self
-                .query_merged_logs(&LogQuery {
-                    only_errors: true,
-                    limit: 100,
-                    workspace_id: Some(ws_owned.clone()),
-                    ..LogQuery::default()
-                })
-                .await
-                .map(|r| r.entries)
-                .unwrap_or_default();
-            let recent_pulses = self
-                .with_store(move |s| s.recent_pulses_for_workspace(100, Some(&ws_for_pulses)))
-                .await
-                .unwrap_or_default();
-
-            let table = self.tenant_routes.load();
-            let stale_secs = rt.config.mesh.probe_stale_after_secs;
-            let (nodes, alerts, config_sha256, mut overall) =
-                if let Some(tenant) = table.workspaces_by_id.get(ws_id) {
-                    let net = tenant.build_network_snapshot(&tenant_hbs, stale_secs);
-                    let update = self
-                        .update_status
-                        .read()
-                        .ok()
-                        .map(|u| u.clone())
-                        .unwrap_or_default();
-                    let hub = tenant.build_hub_snapshot(
-                        self.active_stream_count(),
-                        self.dropped_event_count(),
-                        rt.modules.status_views(),
-                        update,
-                    );
-                    (
-                        net.nodes,
-                        hub.alerts,
-                        tenant.resources_sha256.clone(),
-                        hub.overall,
-                    )
-                } else {
-                    (Vec::new(), Vec::new(), String::new(), Severity::Ok)
-                };
-
-            for err in &recent_errors {
-                overall = Severity::max_severity(overall, err.severity);
-            }
-            let bundle = DiagnosticBundle {
-                generated_at: Utc::now(),
-                cardo_version: cardo_core::CARDO_VERSION.to_string(),
-                overall,
-                active_streams: self.active_stream_count(),
-                dropped_events: self.dropped_event_count(),
-                config_sha256,
-                alerts,
-                nodes,
-                modules: rt.modules.status_views(),
-                recent_errors,
-                recent_pulses,
-            };
-            let mut val = serde_json::to_value(&bundle)?;
-            rt.modules.vault_ref().redact_json(&mut val);
-            redact_json_value(&mut val);
-            return serde_json::from_value(val)
-                .context("failed re-decoding redacted diagnostic bundle");
-        }
-
         let ctx = self
             .build_runtime_context_for_logs(Some(LogQuery {
                 only_errors: true,
@@ -295,7 +210,6 @@ impl KernelState {
         self.replay_guard
             .set_window_secs(new_rt.config.identity.probe_replay_window_secs);
         self.invalidate_snapshots();
-        let _ = self.refresh_tenant_routes().await;
 
         // Finalize plan as `applied` on the active runtime (persisted to `0600` control-plans.json).
         if let Some(pid) = plan_id {
@@ -415,7 +329,6 @@ impl KernelState {
         self.replay_guard
             .set_window_secs(new_rt.config.identity.probe_replay_window_secs);
         self.invalidate_snapshots();
-        let _ = self.refresh_tenant_routes().await;
 
         let sha_for_db = restored_sha.clone();
         let summary_db = format!("rolled back from {restored_from} via {via}");

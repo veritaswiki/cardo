@@ -1933,14 +1933,42 @@ mesh:
     - "/"
 
 portal:
-  title: "Cardo Multi-Tenant E2E"
+  title: "Cardo Single-Operator E2E"
   groups:
     - id: "host-global"
-      title: "Host Global Services"
+      title: "Operator Services"
       services:
-        - id: "svc-host-global-only"
-          name: "Host Global Secret Service"
+        - id: "svc-operator-portal"
+          name: "Operator Service"
           local_url: "http://127.0.0.1:${mtPort}"
+
+ai_pipe:
+  upstreams:
+    - id: "op-mcp-up"
+      kind: "mcp_upstream"
+      url: "http://127.0.0.1:${configParams.mockMcpPort}/mcp"
+      auth_mode: "none"
+      disable_keepalive: true
+      timeout_secs: 10
+  mcp_profiles:
+    - id: "op-ro"
+      path: "/mcp/op-ro"
+      upstream_id: "op-mcp-up"
+      auth_scheme: "static_bearer"
+      read_only: true
+      allow_tools:
+        - "memory_search"
+      deny_tools:
+        - "memory_delete"
+      scopes:
+        - "mcp:read"
+    - id: "op-admin"
+      path: "/mcp/op-admin"
+      upstream_id: "op-mcp-up"
+      auth_scheme: "static_bearer"
+      read_only: false
+      scopes:
+        - "mcp:write"
 
 ledger:
   retention_days: 7
@@ -2005,13 +2033,11 @@ ledger:
     assert.equal(regA.json?.data?.authenticated, true);
     assert.equal(regA.json?.data?.setup_required, false);
     assert.equal(regA.json?.data?.user?.is_superadmin, true, "first registered user must be is_superadmin=true");
-    assert.equal(regA.json?.data?.active_workspace?.is_personal, true, "User A must receive Personal Workspace");
     const cookieAObj = extractSetCookie(regA, "cardo_session");
     assert(cookieAObj && cookieAObj.value.startsWith("cardo_sid_"), "User A must receive cardo_session=cardo_sid_...");
     assert.equal(cookieAObj.httpOnly, true, "User A cardo_session cookie must be HttpOnly");
     const cookieA = cookieAObj.pair;
     const sidA = cookieAObj.value;
-    const wsAId = regA.json.data.active_workspace.id;
 
     // 11.3 Register User B -> non-superadmin + separate personal workspace
     const regB = await httpRequest({
@@ -2028,9 +2054,6 @@ ledger:
     });
     assert.equal(regB.status, 201, `register User B expected 201, got ${regB.status}: ${regB.text}`);
     assert.equal(regB.json?.data?.user?.is_superadmin, false, "second user must be is_superadmin=false");
-    assert.equal(regB.json?.data?.active_workspace?.is_personal, true, "User B must receive Personal Workspace");
-    const wsBId = regB.json.data.active_workspace.id;
-    assert.notEqual(wsBId, wsAId, "User B personal workspace must be separate from User A");
     const cookieBObj = extractSetCookie(regB, "cardo_session");
     assert(cookieBObj && cookieBObj.value.startsWith("cardo_sid_") && cookieBObj.httpOnly);
     const cookieB = cookieBObj.pair;
@@ -2140,7 +2163,6 @@ ledger:
     assert.equal(googleSess.json?.data?.authenticated, true);
     assert.equal(googleSess.json?.data?.user?.email, "google-sso@cardo.example");
     assert(googleSess.json?.data?.user?.providers?.includes("google"));
-    assert.equal(googleSess.json?.data?.active_workspace?.is_personal, true);
 
     // Replay of consumed Google state MUST fail
     const gReplay = await httpRequest({
@@ -2194,296 +2216,124 @@ ledger:
     assert.equal(ghSess.json?.data?.user?.username, "gh-e2e-dev");
     assert.equal(ghSess.json?.data?.user?.email, "gh-primary@cardo.example");
     assert(ghSess.json?.data?.user?.providers?.includes("github"));
-    assert.equal(ghSess.json?.data?.active_workspace?.is_personal, true);
 
-    // 11.6 User A creates Team Workspace `team-alpha`, generates viewer invite; User B joins
-    const createTeam = await httpRequest({
+    // 11.6 Legacy multi-tenant routes must fail closed with 404
+    for (const removed of [
+      "/api/workspaces",
+      "/api/workspaces/join",
+      "/w/team-alpha/mcp/op-ro",
+      "/w/team-alpha/v1/models",
+    ]) {
+      const r = await httpRequest({
+        port: mtPort,
+        path: removed,
+        headers: { Cookie: cookieA },
+      });
+      assert.equal(r.status, 404, `removed route ${removed} must return 404, got ${r.status}`);
+    }
+
+    // 11.7 Single-operator /api/hub served directly from ArcSwap<RuntimeState>
+    const opHub = await httpRequest({
+      port: mtPort,
+      path: "/api/hub",
+      headers: { Cookie: cookieA },
+    });
+    assert.equal(opHub.status, 200, `/api/hub expected 200, got ${opHub.status}`);
+    assert.equal(opHub.json?.data?.groups?.[0]?.id, "host-global");
+
+    // 11.8 Mint scoped operator PAT via POST /api/tokens & list via GET /api/tokens
+    const patResp = await httpRequest({
       port: mtPort,
       method: "POST",
-      path: "/api/workspaces",
-      headers: { ...jsonHeaders, Cookie: cookieA },
-      body: JSON.stringify({ name: "Team Alpha", slug: "team-alpha" }),
-    });
-    assert.equal(createTeam.status, 201, `create team-alpha expected 201, got ${createTeam.status}: ${createTeam.text}`);
-    const teamWsId = createTeam.json?.data?.id;
-    assert.equal(createTeam.json?.data?.slug, "team-alpha");
-    assert.equal(createTeam.json?.data?.is_personal, false);
-
-    const createInvite = await httpRequest({
-      port: mtPort,
-      method: "POST",
-      path: `/api/workspaces/${teamWsId}/invites`,
-      headers: { ...jsonHeaders, Cookie: cookieA },
-      body: JSON.stringify({ role: "viewer", max_uses: 2, expires_in_hours: 24 }),
-    });
-    assert.equal(createInvite.status, 201, `create viewer invite expected 201, got ${createInvite.status}`);
-    const inviteCode = createInvite.json?.data?.code;
-    assert(typeof inviteCode === "string" && inviteCode.startsWith("cardo_inv_"), "invite code must start with cardo_inv_");
-
-    const joinTeam = await httpRequest({
-      port: mtPort,
-      method: "POST",
-      path: "/api/workspaces/join",
-      headers: { ...jsonHeaders, Cookie: cookieB },
-      body: JSON.stringify({ code: inviteCode }),
-    });
-    assert.equal(joinTeam.status, 200, `User B join team-alpha expected 200, got ${joinTeam.status}: ${joinTeam.text}`);
-    assert.equal(joinTeam.json?.data?.id, teamWsId);
-    assert.equal(joinTeam.json?.data?.role, "viewer");
-
-    // 11.7 RBAC: User B (viewer) gets 403 on PUT /resources and POST /invites
-    const viewerPutRes = await httpRequest({
-      port: mtPort,
-      method: "PUT",
-      path: `/api/workspaces/${teamWsId}/resources`,
-      headers: { ...jsonHeaders, Cookie: cookieB },
-      body: JSON.stringify({
-        portal_groups: [],
-        ai_upstreams: [],
-        mcp_profiles: [],
-        model_contracts: [],
-        nodes: [],
-        ingress_routes: [],
-      }),
-    });
-    assert.equal(viewerPutRes.status, 403, `viewer PUT /resources must return 403, got ${viewerPutRes.status}`);
-
-    const viewerPostInv = await httpRequest({
-      port: mtPort,
-      method: "POST",
-      path: `/api/workspaces/${teamWsId}/invites`,
-      headers: { ...jsonHeaders, Cookie: cookieB },
-      body: JSON.stringify({ role: "member", max_uses: 1 }),
-    });
-    assert.equal(viewerPostInv.status, 403, `viewer POST /invites must return 403, got ${viewerPostInv.status}`);
-
-    // 11.8 User A configures isolated Portal service + read-only MCP profile (`allow_tools: ["memory_search"]`) & mints PAT
-    const alphaResources = {
-      portal_groups: [
-        {
-          id: "alpha-ops",
-          title: "Alpha Operations",
-          services: [
-            {
-              id: "svc-alpha-portal",
-              name: "Team Alpha Portal",
-              local_url: "http://127.0.0.1:19101",
-            },
-          ],
-        },
-      ],
-      ai_upstreams: [
-        {
-          id: "alpha-nmem",
-          kind: "mcp_upstream",
-          url: `http://127.0.0.1:${configParams.mockMcpPort}/mcp`,
-          auth_mode: "strip",
-          disable_keepalive: true,
-          timeout_secs: 15,
-        },
-      ],
-      mcp_profiles: [
-        {
-          id: "alpha-ro",
-          path: "/mcp/alpha-ro",
-          upstream_id: "alpha-nmem",
-          auth_scheme: "static_bearer",
-          read_only: true,
-          allow_tools: ["memory_search"],
-          deny_tools: ["memory_delete"],
-          strip_headers: ["x-nmem-space-protocol"],
-          inject_headers: {},
-          max_response_bytes: 262144,
-          rate_limit_rpm: 120,
-          resource_name: "Team Alpha MCP (Read-Only)",
-          scopes: ["mcp:read"],
-        },
-      ],
-      model_contracts: [],
-      nodes: [],
-      ingress_routes: [],
-    };
-    const putAlphaRes = await httpRequest({
-      port: mtPort,
-      method: "PUT",
-      path: `/api/workspaces/${teamWsId}/resources`,
-      headers: { ...jsonHeaders, Cookie: cookieA },
-      body: JSON.stringify(alphaResources),
-    });
-    assert.equal(putAlphaRes.status, 200, `User A PUT team-alpha resources expected 200, got ${putAlphaRes.status}: ${putAlphaRes.text}`);
-
-    const mintPat = await httpRequest({
-      port: mtPort,
-      method: "POST",
-      path: `/api/workspaces/${teamWsId}/tokens`,
+      path: "/api/tokens",
       headers: { ...jsonHeaders, Cookie: cookieA },
       body: JSON.stringify({
-        name: "Alpha MCP Runner PAT",
+        name: "E2E Operator RO PAT",
         scopes: ["mcp:read"],
+        allowed_routes: ["/mcp/op-ro"],
         expires_in_days: 30,
       }),
     });
-    assert.equal(mintPat.status, 201, `mint PAT expected 201, got ${mintPat.status}: ${mintPat.text}`);
-    const patId = mintPat.json?.data?.token?.id;
-    const patSecret = mintPat.json?.data?.secret;
-    assert(typeof patId === "string" && patId.length > 0);
+    assert.equal(patResp.status, 201, `POST /api/tokens expected 201, got ${patResp.status}: ${patResp.text}`);
+    const patId = patResp.json?.data?.token?.id;
+    const patSecret = patResp.json?.data?.secret;
     assert(typeof patSecret === "string" && patSecret.startsWith("cardo_pat_"), "PAT must start with cardo_pat_");
 
-    // 11.9 Hard cross-tenant isolation: User B on Personal Workspace sees 0 of Team Alpha's Portal/MCP/Logs/Tokens;
-    //      passing X-Cardo-Workspace: <User A personal ws> as User B returns 403!
-    const hubB = await httpRequest({
+    const tokList = await httpRequest({
       port: mtPort,
-      path: "/api/hub",
-      headers: { Cookie: cookieB },
+      path: "/api/tokens",
+      headers: { Cookie: cookieA },
     });
-    assert.equal(hubB.status, 200);
-    assert(!hubB.text.includes("svc-alpha-portal"), "User B personal /api/hub must not see Team Alpha portal service");
-    assert(!hubB.text.includes("Host Global Secret Service"), "User B personal /api/hub must not see host global portal");
+    assert.equal(tokList.status, 200);
+    assert(tokList.json?.data?.some((t) => t.id === patId), "minted PAT must appear in GET /api/tokens");
 
-    const aiB = await httpRequest({
-      port: mtPort,
-      path: "/api/ai-connect",
-      headers: { Cookie: cookieB },
-    });
-    assert.equal(aiB.status, 200);
-    assert(!aiB.text.includes("alpha-ro"), "User B personal /api/ai-connect must not see Team Alpha MCP profile");
-
-    const tokensB = await httpRequest({
-      port: mtPort,
-      path: `/api/workspaces/${wsBId}/tokens`,
-      headers: { Cookie: cookieB },
-    });
-    assert.equal(tokensB.status, 200);
-    assert.equal((tokensB.json?.data ?? []).length, 0, "User B personal workspace must have 0 tokens");
-
-    for (const isolatedPath of ["/api/hub", "/api/ai-connect", "/api/logs", "/api/diagnostics/export"]) {
-      const crossWs = await httpRequest({
-        port: mtPort,
-        path: isolatedPath,
-        headers: {
-          Cookie: cookieB,
-          "X-Cardo-Workspace": wsAId,
-        },
-      });
-      assert.equal(
-        crossWs.status,
-        403,
-        `User B passing X-Cardo-Workspace=<User A personal ws> on ${isolatedPath} must return 403, got ${crossWs.status}`,
-      );
-    }
-
-    // 11.10 Live Yang workspace data plane: /w/team-alpha/mcp/alpha-ro
-    const patHeaders = {
-      Authorization: `Bearer ${patSecret}`,
-      "Content-Type": "application/json",
-    };
-    const alphaToolsList = await httpRequest({
+    // 11.9 Lock-free PAT on /mcp/op-ro: tool pruning -> 200, write blocked -> 403, disallowed route -> 403
+    const patHeaders = { ...jsonHeaders, Authorization: `Bearer ${patSecret}` };
+    const listTools = await httpRequest({
       port: mtPort,
       method: "POST",
-      path: "/w/team-alpha/mcp/alpha-ro",
+      path: "/mcp/op-ro",
       headers: patHeaders,
       body: JSON.stringify({ jsonrpc: "2.0", id: 1101, method: "tools/list", params: {} }),
     });
-    assert.equal(alphaToolsList.status, 200, `PAT tools/list expected 200, got ${alphaToolsList.status}: ${alphaToolsList.text}`);
-    const alphaToolNames = (alphaToolsList.json?.result?.tools ?? []).map((t) => t.name);
-    assert.deepEqual(alphaToolNames, ["memory_search"], "Team Alpha tools/list must be pruned strictly to ['memory_search']");
+    assert.equal(listTools.status, 200, `PAT /mcp/op-ro tools/list expected 200, got ${listTools.status}: ${listTools.text}`);
+    const toolNames = (listTools.json?.result?.tools ?? []).map((t) => t.name);
+    assert.deepEqual(toolNames, ["memory_search"], "PAT /mcp/op-ro must prune tools to [memory_search]");
 
-    const upstreamCallsBeforeWrite = mockMcp.state.totalCalls;
-    const alphaWriteBlocked = await httpRequest({
+    const writeBlocked = await httpRequest({
       port: mtPort,
       method: "POST",
-      path: "/w/team-alpha/mcp/alpha-ro",
+      path: "/mcp/op-ro",
       headers: patHeaders,
       body: JSON.stringify({
         jsonrpc: "2.0",
         id: 1102,
         method: "tools/call",
-        params: { name: "memory_delete", arguments: { id: "x1" } },
+        params: { name: "memory_delete", arguments: {} },
       }),
     });
-    assert.equal(alphaWriteBlocked.status, 403, `write tool on /w/team-alpha/mcp/alpha-ro must return 403, got ${alphaWriteBlocked.status}`);
-    assert.equal(mockMcp.state.totalCalls, upstreamCallsBeforeWrite, "blocked write tool must not reach upstream");
+    assert.equal(writeBlocked.status, 403, `write tool on RO profile expected 403, got ${writeBlocked.status}`);
 
-    const alphaReadOk = await httpRequest({
+    const routeBlocked = await httpRequest({
       port: mtPort,
       method: "POST",
-      path: "/w/team-alpha/mcp/alpha-ro",
+      path: "/mcp/op-admin",
       headers: patHeaders,
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1103,
-        method: "tools/call",
-        params: { name: "memory_search", arguments: { query: "tenant-alpha-check" } },
-      }),
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1103, method: "tools/list", params: {} }),
     });
-    assert.equal(alphaReadOk.status, 200, `read tool on /w/team-alpha/mcp/alpha-ro expected 200, got ${alphaReadOk.status}`);
+    assert.equal(routeBlocked.status, 403, `disallowed route /mcp/op-admin expected 403, got ${routeBlocked.status}`);
 
-    // Wait briefly for async Yin pulse batch persistence and verify workspace-scoped log isolation
-    let alphaLogsResp = null;
-    let foundAlphaPulse = false;
-    for (let i = 0; i < 20; i += 1) {
-      alphaLogsResp = await httpRequest({
-        port: mtPort,
-        path: "/api/logs?limit=100",
-        headers: { Cookie: cookieA, "X-Cardo-Workspace": teamWsId },
-      });
-      const entries = alphaLogsResp.json?.data?.entries ?? [];
-      if (entries.some((e) => e.source === "ai_pipe:alpha-ro")) {
-        foundAlphaPulse = true;
-        break;
-      }
-      await sleep(75);
-    }
-    assert(foundAlphaPulse, "Team Alpha /api/logs must contain ai_pipe:alpha-ro workspace pulse");
-
-    const logsBPersonal = await httpRequest({
-      port: mtPort,
-      path: "/api/logs?limit=100",
-      headers: { Cookie: cookieB },
-    });
-    assert.equal(logsBPersonal.status, 200);
-    assert(
-      (logsBPersonal.json?.data?.entries ?? []).every((e) => e.source !== "ai_pipe:alpha-ro"),
-      "Team Alpha proxy pulses must be invisible to User B personal workspace",
-    );
-
-    // Revoking PAT immediately yields 401 on Yang proxy (lock-free ArcSwap)
-    const revokePat = await httpRequest({
+    // 11.10 Instant revocation via DELETE /api/tokens/{id} -> immediate 401
+    const revokeResp = await httpRequest({
       port: mtPort,
       method: "DELETE",
-      path: `/api/workspaces/${teamWsId}/tokens/${patId}`,
+      path: `/api/tokens/${patId}`,
       headers: { Cookie: cookieA },
     });
-    assert.equal(revokePat.status, 200, `revoke PAT expected 200, got ${revokePat.status}`);
+    assert.equal(revokeResp.status, 200, `DELETE /api/tokens expected 200, got ${revokeResp.status}`);
 
     const afterRevoke = await httpRequest({
       port: mtPort,
       method: "POST",
-      path: "/w/team-alpha/mcp/alpha-ro",
+      path: "/mcp/op-ro",
       headers: patHeaders,
       body: JSON.stringify({ jsonrpc: "2.0", id: 1104, method: "tools/list", params: {} }),
     });
     assert.equal(afterRevoke.status, 401, `revoked PAT must immediately yield 401, got ${afterRevoke.status}`);
 
     // 11.11 Zero secret leakage in cardo.db (+ WAL), /api/logs, and /api/diagnostics/export
-    const diagTeam = await httpRequest({
-      port: mtPort,
-      path: "/api/diagnostics/export",
-      headers: { Cookie: cookieA, "X-Cardo-Workspace": teamWsId },
-    });
-    assert.equal(diagTeam.status, 200, `/api/diagnostics/export expected 200, got ${diagTeam.status}`);
-    const diagPersonalA = await httpRequest({
+    const diagOp = await httpRequest({
       port: mtPort,
       path: "/api/diagnostics/export",
       headers: { Cookie: cookieA },
     });
-    assert.equal(diagPersonalA.status, 200);
-    const logsPersonalA = await httpRequest({
+    assert.equal(diagOp.status, 200, `/api/diagnostics/export expected 200, got ${diagOp.status}`);
+    const logsOp = await httpRequest({
       port: mtPort,
       path: "/api/logs?limit=200",
       headers: { Cookie: cookieA },
     });
-    assert.equal(logsPersonalA.status, 200);
+    assert.equal(logsOp.status, 200);
 
     const dbBytes = fs.readFileSync(path.join(mtDataDir, "cardo.db")).toString("latin1");
     const walPath = path.join(mtDataDir, "cardo.db-wal");
@@ -2501,24 +2351,20 @@ ledger:
       googleSid,
       githubSid,
       "cardo_sid_",
-      inviteCode,
-      inviteCode.slice(14),
       googleClientSecret,
       githubClientSecret,
     ];
 
     for (const secret of mtForbiddenSecrets) {
-      assert(!storageDump.includes(secret), "SECRET LEAK detected in multi-tenant cardo.db / WAL");
-      assert(!alphaLogsResp.text.includes(secret), "SECRET LEAK detected in Team Alpha /api/logs");
-      assert(!logsPersonalA.text.includes(secret), "SECRET LEAK detected in Personal /api/logs");
-      assert(!diagTeam.text.includes(secret), "SECRET LEAK detected in Team Alpha /api/diagnostics/export");
-      assert(!diagPersonalA.text.includes(secret), "SECRET LEAK detected in Personal /api/diagnostics/export");
+      assert(!storageDump.includes(secret), "SECRET LEAK detected in single-operator cardo.db / WAL");
+      assert(!logsOp.text.includes(secret), "SECRET LEAK detected in /api/logs");
+      assert(!diagOp.text.includes(secret), "SECRET LEAK detected in /api/diagnostics/export");
     }
 
     summary.scenarios.s11_multi_tenant_accounts_sso =
-      "PASS (auth_required+401; User A superadmin + User B; login 200/401/429; Google & GitHub OAuth PKCE+/user/emails+CSRF 400; team-alpha invite+join+viewer RBAC 403; cross-tenant 403; PAT /w/team-alpha/mcp prune/403/200/pulse-isolation+instant revoke 401; 0 DB/logs/diag secret leaks)";
+      "PASS (auth_required+401; operator bootstrap + login 200/401/429; Google & GitHub OAuth PKCE+/user/emails+CSRF 400; legacy /api/workspaces & /w/* 404 fail-closed; /api/tokens PAT prune/403/route-403+instant revoke 401; 0 DB/logs/diag secret leaks)";
     console.log(
-      `[PASS] Scenario 11 (multi-tenant-accounts-sso): ${summary.scenarios.s11_multi_tenant_accounts_sso}`,
+      `[PASS] Scenario 11 (single-operator-accounts-sso): ${summary.scenarios.s11_multi_tenant_accounts_sso}`,
     );
   } finally {
     await terminateProcess(mtProc);

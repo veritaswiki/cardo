@@ -12,7 +12,7 @@ use crate::proxy::{
     starts_with_ascii_ci, stream_sse_response,
 };
 use crate::state::{KernelState, RuntimeState};
-use crate::tenant::{TenantRuntime, TenantTokenEntry};
+use crate::tenant::OperatorTokenEntry;
 use axum::Json;
 use axum::body::Body;
 use axum::extract::Request;
@@ -22,7 +22,7 @@ use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use cardo_core::config::McpProfileConfig;
 use cardo_core::model::{ErrorClass, Severity, StreamKind};
-use cardo_core::module::{AiPipeSlot, AuthRequest, McpInspectDecision};
+use cardo_core::module::{AuthRequest, McpInspectDecision};
 use cardo_core::redact::redact_json_value;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,8 +30,7 @@ use std::time::{Duration, Instant};
 pub(super) async fn handle_mcp_proxy_inner(
     state: Arc<KernelState>,
     rt: Arc<RuntimeState>,
-    tenant: Option<Arc<TenantRuntime>>,
-    token: Option<TenantTokenEntry>,
+    token: Option<OperatorTokenEntry>,
     profile: McpProfileConfig,
     norm_path: String,
     req: Request,
@@ -40,7 +39,7 @@ pub(super) async fn handle_mcp_proxy_inner(
     let req_id = uuid::Uuid::new_v4().simple().to_string();
     let method = req.method().clone();
     let pulse_source = format!("ai_pipe:{}", profile.id);
-    let workspace_id = tenant.as_ref().map(|t| t.workspace_id.clone());
+    let workspace_id: Option<String> = None;
     let used_token_id = token.as_ref().map(|t| t.token_id.clone());
 
     if !matches!(method, Method::POST | Method::GET | Method::DELETE) {
@@ -59,7 +58,7 @@ pub(super) async fn handle_mcp_proxy_inner(
     let req_headers_map = headers_to_btreemap(req.headers());
 
     // 1. Global IdentitySlot authentication (only for global non-tenant profiles).
-    if tenant.is_none() && !profile.auth_scheme.is_anonymous() {
+    if token.is_none() && !profile.auth_scheme.is_anonymous() {
         let auth_req = AuthRequest {
             method: method.as_str().to_string(),
             path: norm_path.clone(),
@@ -151,17 +150,11 @@ pub(super) async fn handle_mcp_proxy_inner(
     };
 
     // 4. Inspect request via tenant's or global AiPipeSlot (strip bad headers, inject headers, block disallowed tools).
-    let decision = match &tenant {
-        Some(t) => {
-            t.ai_pipe
-                .inspect_mcp_request(&profile.id, &req_headers_map, parsed_json.as_ref())
-        }
-        None => rt.modules.ai_pipe().inspect_mcp_request(
-            &profile.id,
-            &req_headers_map,
-            parsed_json.as_ref(),
-        ),
-    };
+    let decision = rt.modules.ai_pipe().inspect_mcp_request(
+        &profile.id,
+        &req_headers_map,
+        parsed_json.as_ref(),
+    );
 
     let (outbound_body, stripped_headers, injected_headers, tool_name) = match decision {
         McpInspectDecision::Block {
@@ -213,16 +206,13 @@ pub(super) async fn handle_mcp_proxy_inner(
     };
 
     // 5. Resolve configured upstream (tenant-isolated or global) & build HTTP request.
-    let upstream_opt = match &tenant {
-        Some(t) => t.upstreams_by_id.get(&profile.upstream_id).cloned(),
-        None => rt
-            .config
-            .ai_pipe
-            .upstreams
-            .iter()
-            .find(|u| u.id == profile.upstream_id)
-            .cloned(),
-    };
+    let upstream_opt = rt
+        .config
+        .ai_pipe
+        .upstreams
+        .iter()
+        .find(|u| u.id == profile.upstream_id)
+        .cloned();
     let Some(upstream) = upstream_opt else {
         let summary = format!("unknown upstream_id '{}'", profile.upstream_id);
         emit_workspace_pulse(
@@ -400,7 +390,6 @@ pub(super) async fn handle_mcp_proxy_inner(
             ttft_ms,
             mode: SseMode::McpRewrite {
                 rt,
-                tenant,
                 profile_id: profile.id,
             },
             force_sse_headers: true,
@@ -478,20 +467,14 @@ pub(super) async fn handle_mcp_proxy_inner(
 
     let (final_bytes, truncated) =
         if is_json && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw_resp_bytes) {
-            let rewrite = match &tenant {
-                Some(t) => t.ai_pipe.rewrite_mcp_response(&profile.id, val),
-                None => rt.modules.ai_pipe().rewrite_mcp_response(&profile.id, val),
-            };
+            let rewrite = rt.modules.ai_pipe().rewrite_mcp_response(&profile.id, val);
             let encoded = serde_json::to_vec(&rewrite.body).unwrap_or(raw_resp_bytes);
             (encoded, rewrite.truncated)
         } else if is_text && let Ok(text) = std::str::from_utf8(&raw_resp_bytes) {
-            let (clean, trunc) = match &tenant {
-                Some(t) => t.ai_pipe.truncate_text_response(&profile.id, text),
-                None => rt
-                    .modules
-                    .ai_pipe()
-                    .truncate_text_response(&profile.id, text),
-            };
+            let (clean, trunc) = rt
+                .modules
+                .ai_pipe()
+                .truncate_text_response(&profile.id, text);
             (clean.into_bytes(), trunc)
         } else {
             (raw_resp_bytes, false)

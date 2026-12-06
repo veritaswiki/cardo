@@ -1,29 +1,28 @@
 /**
- * Shared form/row/secret-callout primitives for AccountDrawer.
+ * Shared form/row/secret-callout primitives for single-operator AccountDrawer.
  */
 
 import type { ComponentChildren, JSX } from "preact";
-import type { WorkspaceRole } from "../types/auth.ts";
 import { CheckIcon, CopyIcon } from "./Icons.tsx";
-import type { AccountDrawerSection } from "./WorkspaceSwitcher.tsx";
+import type { AccountDrawerSection } from "./OperatorAccountButton.tsx";
 
 export const TABS: ReadonlyArray<[AccountDrawerSection, string]> = [
-  ["workspaces", "Workspaces"],
-  ["members", "Members"],
   ["tokens", "API Tokens"],
-  ["resources", "Resources"],
+  ["sessions", "Sessions"],
 ];
-export const ROLES: ReadonlyArray<Exclude<WorkspaceRole, "owner">> = ["admin", "member", "viewer"];
 export const SCOPES = ["mcp:read", "mcp:write", "models:invoke", "logs:read", "control:plan", "control:apply"] as const;
-export const EXPIRIES: ReadonlyArray<[string, string]> = [["", "No expiry"], ["7", "7 days"], ["30", "30 days"], ["90", "90 days"], ["365", "365 days"]];
+export const EXPIRIES: ReadonlyArray<[string, string]> = [
+  ["", "No expiry"],
+  ["7", "7 days"],
+  ["30", "30 days"],
+  ["90", "90 days"],
+  ["365", "365 days"],
+];
 
 export const onVal =
   (set: (v: string) => void) =>
   (e: JSX.TargetedEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement, Event>) =>
     set(e.currentTarget.value);
-
-export const slugify = (raw: string, fallback: string) =>
-  raw.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48) || fallback;
 
 export function Field({ id, label, children }: { id?: string; label: string; children: ComponentChildren }) {
   return (
@@ -86,4 +85,3 @@ export function SecretCallout({
     </div>
   );
 }
-

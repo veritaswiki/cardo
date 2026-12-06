@@ -2,6 +2,7 @@
 name: Cardo Design System
 description: Three-theme visual and micro-interaction contract for cardo.wiki fusing VeritasWiki Design System v2.0 (Crisp White Desk, Warm Paper, Carbon Noir) with Cardo's Heptabase Research Blue single-accent operational workbench across Hub, Network, AI Connect, and Logs.
 colors:
+  primary: "#1967D2"
   white-shell: "#FAFAF8"
   white-canvas: "#F7F7F7"
   white-board: "#EEEDED"
@@ -235,9 +236,9 @@ components:
 ## Components
 
 - **Core Operational Surfaces**: Buttons (`{components.button-ink-white}`, `{components.button-accent-white}`, `{components.button-accent-dark}`, `{components.button-secondary-white}`, `{components.button-secondary-dark}`), inputs (`{components.input-white}`, `{components.input-dark}`), cards (`{components.card-white}`, `{components.card-paper}`, `{components.card-dark}`), geometric `ViewSkeleton` loaders, and actionable empty states.
-- **Auth Gate (`data-cardo-entity="auth-gate"`)**: Centered `max-width: 400px` surface on `100dvh` canvas with the Cardo compass mark, Sentence Case headings (`Set up your Cardo workspace` / `Sign in to Cardo` / `Create your account`), and segmented mode tabs obeying `setup_required` and `registration_mode`. Configured Google, GitHub, and OIDC SSO links render crisp inline `currentColor` SVG marks (zero external assets, zero hardcoded colors, zero unconfigured dead buttons, zero email literals in placeholders or source).
-- **Workspace Switcher (`data-cardo-entity="workspace-switcher"`)**: Ultra-compact header trigger (`30px` desktop / `44px` mobile, `min-width: 0` truncation) plus a `no-referrer` avatar/initials button opening `AccountDrawer`. The `--z-popover` menu lists workspaces with Zero-Pill `personal/team · role` metadata alongside `+ New workspace` and `Account & settings`.
-- **Account Drawer (`data-cardo-entity="account-drawer"`)**: Built on `drawer-panel drawer-panel-wide` (Esc, scrim guard, Tab focus trap, full-width mobile) with 4 segmented sections (`Workspaces`, `Members`, `API Tokens`, `Resources`). Enforces RBAC visibility, 2-step inline confirmations on destructive member/token revocations, one-time copyable `.secret-callout` reveals for invite codes and `cardo_pat_*` tokens, instant client-side JSON validation for `WorkspaceResourcesDoc`, and active-session revocation.
+- **Auth Gate (`data-cardo-entity="auth-gate"`)**: Centered `max-width: 400px` surface on `100dvh` canvas with the Cardo compass mark, Sentence Case headings (`Set up your Cardo operator account` / `Sign in to Cardo` / `Create your account`), and segmented mode tabs obeying `setup_required` and `registration_mode`. Configured Google, GitHub, and OIDC SSO links render crisp inline `currentColor` SVG marks (zero external assets, zero hardcoded colors, zero unconfigured dead buttons, zero email literals in placeholders or source).
+- **Operator Account Trigger (`data-cardo-entity="operator-account"`)**: Ultra-compact `no-referrer` avatar/initials button in the 48px header (`30px` desktop / `44px` mobile) opening the single-operator `AccountDrawer` without adding a fifth navigation tab.
+- **Account Drawer (`data-cardo-entity="account-drawer"`)**: Built on `drawer-panel drawer-panel-wide` (Esc, scrim guard, Tab focus trap, full-width mobile) with 2 segmented single-operator sections (`API Tokens`, `Sessions`), 2-step inline confirmation on `cardo_pat_*` token revocations, one-time copyable `.secret-callout` reveals, and active-session revocation.
 - **Code-Split Bundle Budget**: Runtime dependencies remain strictly locked to `preact`. Lazy-load `AuthGate`, `AccountDrawer`, and `AiConnectView` via dynamic `import()` (with hover/focus chunk+data prefetch) so initial cold-wire load preserves Cardo's tight budget (`< 80 kB` raw / `< 28 kB` gzip-9 entry `index-*.js`; `< 130 kB` raw / `< 38 kB` gzip-9 initial cold load `index.html + index-*.css + index-*.js`; `< 165 kB` raw / `< 50 kB` gzip-9 total `web/dist` across all lazy chunks + CSS) with compile-time gzip-9, `ETag`/`304`, and immutable `/assets/*` caching.
 
 ## Do's and Don'ts

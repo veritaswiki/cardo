@@ -5,10 +5,9 @@ mod execute;
 use execute::execute_v1_model_proxy;
 
 use crate::http_util::{
-    PulseParams, api_err, auth_error_response, build_resource_uri, emit_workspace_pulse,
-    headers_to_btreemap,
+    PulseParams, auth_error_response, build_resource_uri, emit_workspace_pulse, headers_to_btreemap,
 };
-use crate::proxy::{PatScopeKind, authenticate_tenant_pat};
+use crate::proxy::{PatScopeKind, authenticate_operator_pat};
 use crate::state::{KernelState, RuntimeState};
 use axum::Json;
 use axum::extract::Request;
@@ -45,22 +44,20 @@ fn render_models_list(aliases: &[ModelAliasConfig]) -> Response {
         .into_response()
 }
 
-/// Handles `GET /v1/models` returning enabled logical model contracts (or tenant models when `cardo_pat_` is presented).
+/// Handles `GET /v1/models` on the single-operator runtime (accepts `cardo_pat_` or IdentitySlot auth).
 pub async fn handle_v1_models(state: Arc<KernelState>, req: Request) -> Response {
     let rt = state.runtime.load_full();
     let (parts, _body) = req.into_parts();
     let norm_path = normalize_route_path(parts.uri.path());
 
-    match authenticate_tenant_pat(
+    match authenticate_operator_pat(
         &state,
         &rt,
         &parts.headers,
-        None,
-        &norm_path,
         &norm_path,
         PatScopeKind::Models,
     ) {
-        Ok(Some((tenant, _tok))) => return render_models_list(&tenant.resources.model_contracts),
+        Ok(Some(_tok)) => return render_models_list(&rt.config.ai_pipe.model_aliases),
         Ok(None) => {}
         Err(resp) => return resp,
     }
@@ -72,52 +69,7 @@ pub async fn handle_v1_models(state: Arc<KernelState>, req: Request) -> Response
     render_models_list(&rt.config.ai_pipe.model_aliases)
 }
 
-/// Handles `GET /w/{workspace_slug}/v1/models` strictly scoped to the requested workspace.
-pub async fn handle_tenant_v1_models(
-    state: Arc<KernelState>,
-    workspace_slug: String,
-    req: Request,
-) -> Response {
-    let rt = state.runtime.load_full();
-    let (parts, _body) = req.into_parts();
-    let full_path = normalize_route_path(parts.uri.path());
-
-    let tenant = {
-        let table = state.tenant_routes.load();
-        table.workspaces_by_slug.get(workspace_slug.trim()).cloned()
-    };
-    let Some(tenant) = tenant else {
-        return api_err(
-            &rt,
-            StatusCode::NOT_FOUND,
-            "workspace_not_found",
-            ErrorClass::None,
-            "workspace not found",
-        );
-    };
-
-    match authenticate_tenant_pat(
-        &state,
-        &rt,
-        &parts.headers,
-        Some(&tenant.workspace_id),
-        "/v1/models",
-        &full_path,
-        PatScopeKind::Models,
-    ) {
-        Ok(Some((resolved, _tok))) => render_models_list(&resolved.resources.model_contracts),
-        Ok(None) => api_err(
-            &rt,
-            StatusCode::UNAUTHORIZED,
-            "auth_denied",
-            ErrorClass::AuthDenied,
-            "workspace API token (cardo_pat_) required",
-        ),
-        Err(resp) => resp,
-    }
-}
-
-/// Handles `POST /v1/chat/completions` and `POST /v1/responses` (global or auto-resolved `cardo_pat_` workspace).
+/// Handles `POST /v1/chat/completions` and `POST /v1/responses` on the single-operator runtime.
 pub async fn handle_v1_model_proxy(
     state: Arc<KernelState>,
     subpath: &'static str,
@@ -127,34 +79,23 @@ pub async fn handle_v1_model_proxy(
     let (parts, body) = req.into_parts();
     let norm_path = normalize_route_path(parts.uri.path());
 
-    match authenticate_tenant_pat(
+    match authenticate_operator_pat(
         &state,
         &rt,
         &parts.headers,
-        None,
-        &norm_path,
         &norm_path,
         PatScopeKind::Models,
     ) {
-        Ok(Some((tenant, token))) => {
+        Ok(Some(token)) => {
             let principal = AuthPrincipal {
                 subject: format!("pat:{}", token.token_id),
                 scheme: AuthScheme::StaticBearer,
                 scopes: token.scopes.clone(),
-                audience: Some(tenant.workspace_id.clone()),
+                audience: None,
                 client_id: Some(token.token_id.clone()),
             };
-            return execute_v1_model_proxy(
-                state,
-                rt,
-                Some(tenant),
-                Some(token),
-                principal,
-                subpath,
-                parts,
-                body,
-            )
-            .await;
+            return execute_v1_model_proxy(state, rt, Some(token), principal, subpath, parts, body)
+                .await;
         }
         Ok(None) => {}
         Err(resp) => return resp,
@@ -165,75 +106,7 @@ pub async fn handle_v1_model_proxy(
         Err(resp) => return resp,
     };
 
-    execute_v1_model_proxy(state, rt, None, None, principal, subpath, parts, body).await
-}
-
-/// Handles `POST /w/{workspace_slug}/v1/{chat/completions,responses}` strictly scoped to the workspace.
-pub async fn handle_tenant_v1_model_proxy(
-    state: Arc<KernelState>,
-    workspace_slug: String,
-    subpath: &'static str,
-    req: Request,
-) -> Response {
-    let rt = state.runtime.load_full();
-    let (parts, body) = req.into_parts();
-    let full_path = normalize_route_path(parts.uri.path());
-    let inner_path = format!("/v1/{subpath}");
-
-    let tenant = {
-        let table = state.tenant_routes.load();
-        table.workspaces_by_slug.get(workspace_slug.trim()).cloned()
-    };
-    let Some(tenant) = tenant else {
-        return api_err(
-            &rt,
-            StatusCode::NOT_FOUND,
-            "workspace_not_found",
-            ErrorClass::None,
-            "workspace not found",
-        );
-    };
-
-    let token = match authenticate_tenant_pat(
-        &state,
-        &rt,
-        &parts.headers,
-        Some(&tenant.workspace_id),
-        &inner_path,
-        &full_path,
-        PatScopeKind::Models,
-    ) {
-        Ok(Some((_resolved, tok))) => tok,
-        Ok(None) => {
-            return api_err(
-                &rt,
-                StatusCode::UNAUTHORIZED,
-                "auth_denied",
-                ErrorClass::AuthDenied,
-                "workspace API token (cardo_pat_) required",
-            );
-        }
-        Err(resp) => return resp,
-    };
-
-    let principal = AuthPrincipal {
-        subject: format!("pat:{}", token.token_id),
-        scheme: AuthScheme::StaticBearer,
-        scopes: token.scopes.clone(),
-        audience: Some(tenant.workspace_id.clone()),
-        client_id: Some(token.token_id.clone()),
-    };
-    execute_v1_model_proxy(
-        state,
-        rt,
-        Some(tenant),
-        Some(token),
-        principal,
-        subpath,
-        parts,
-        body,
-    )
-    .await
+    execute_v1_model_proxy(state, rt, None, principal, subpath, parts, body).await
 }
 
 async fn authenticate_model_request(

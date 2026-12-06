@@ -7,9 +7,11 @@ use std::path::Path;
 
 /// A reference to a credential stored outside configuration files.
 ///
-/// MUST start with `env:<VAR_NAME>` or `file:<PATH>` (optionally suffixed with
-/// `#json:<key>` or `#env:<KEY>` for structured credential files). Raw secrets
-/// are rejected at validation time.
+/// Currently accepts `env:<VAR_NAME>` and `file:<PATH>` (`0600` enforced, optionally
+/// suffixed with `#json:<key>` or `#env:<KEY>`). Legacy `ws_secret:` vault references
+/// and raw plaintext secrets are strictly rejected fail-closed.
+/// Extension seam reserved for Wave 5C `PR-5.6` external SecretProvider URIs
+/// (`clavis://`, `op://`, `bw://`).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct SecretRef(String);
@@ -183,5 +185,28 @@ fn strip_matching_quotes(val: &str) -> &str {
         inner
     } else {
         val
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_legacy_ws_secret_reference_and_plaintext() {
+        assert!(
+            SecretRef::new("ws_secret:team-alpha/api_key")
+                .parse_kind()
+                .is_err()
+        );
+        assert!(
+            SecretRef::new("plaintext_token_not_allowed")
+                .parse_kind()
+                .is_err()
+        );
+        assert!(matches!(
+            SecretRef::new("env:CARDO_TEST_TOKEN").parse_kind(),
+            Ok(SecretRefKind::Env("CARDO_TEST_TOKEN"))
+        ));
     }
 }

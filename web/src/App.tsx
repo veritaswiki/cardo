@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
-import { fetchAuthSession, postSwitchWorkspace } from "./api/auth.ts";
+import { fetchAuthSession } from "./api/auth.ts";
 import {
   CACHE_KEYS,
   fetchHub,
   invalidateResourceCache,
-  setActiveWorkspaceHeader,
 } from "./api/client.ts";
 import type { AccountDrawerProps } from "./components/AccountDrawer.tsx";
 import type { AuthGateProps } from "./components/AuthGate.tsx";
@@ -22,8 +21,8 @@ import {
 import { Kbd, StatusDot, ViewSkeleton } from "./components/Primitives.tsx";
 import {
   type AccountDrawerSection,
-  WorkspaceSwitcher,
-} from "./components/WorkspaceSwitcher.tsx";
+  OperatorAccountButton,
+} from "./components/OperatorAccountButton.tsx";
 import { buildPaletteItems } from "./lib/appPalette.ts";
 import {
   PAGES,
@@ -56,14 +55,9 @@ interface ConsoleShellProps {
   theme: ThemeMode;
   toggleTheme: () => void;
   authState: AuthSessionState | null;
-  wsSwitching: boolean;
   refreshSeq: number;
   onManualRefresh: () => void;
-  onSwitchWorkspace: (workspaceId: string) => void | Promise<void>;
-  onOpenAccount: (
-    section?: AccountDrawerSection,
-    focusCreate?: boolean,
-  ) => void;
+  onOpenAccount: (section?: AccountDrawerSection) => void;
   onOpenSignIn: () => void;
 }
 
@@ -71,10 +65,8 @@ function ConsoleShell({
   theme,
   toggleTheme,
   authState,
-  wsSwitching,
   refreshSeq,
   onManualRefresh,
-  onSwitchWorkspace,
   onOpenAccount,
   onOpenSignIn,
 }: ConsoleShellProps) {
@@ -314,10 +306,8 @@ function ConsoleShell({
             </button>
 
             {authState?.authenticated && authState.user ? (
-              <WorkspaceSwitcher
+              <OperatorAccountButton
                 session={authState}
-                switching={wsSwitching}
-                onSwitchWorkspace={onSwitchWorkspace}
                 onOpenAccount={onOpenAccount}
               />
             ) : null}
@@ -379,11 +369,9 @@ export function App() {
     consumeAuthErrorParam,
   );
   const [manualAuthOpen, setManualAuthOpen] = useState<boolean>(false);
-  const [wsSwitching, setWsSwitching] = useState<boolean>(false);
   const [accountOpen, setAccountOpen] = useState<boolean>(false);
   const [accountSection, setAccountSection] =
-    useState<AccountDrawerSection>("workspaces");
-  const [accountFocusCreate, setAccountFocusCreate] = useState<boolean>(false);
+    useState<AccountDrawerSection>("tokens");
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -400,12 +388,10 @@ export function App() {
       .then((res) => {
         if (ctrl.signal.aborted) return;
         setAuthState(res.data);
-        setActiveWorkspaceHeader(res.data.active_workspace?.id ?? null);
       })
       .catch(() => {
         if (ctrl.signal.aborted) return;
         setAuthState(null);
-        setActiveWorkspaceHeader(null);
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setAuthChecked(true);
@@ -423,17 +409,14 @@ export function App() {
 
   const applySession = useCallback(
     (next: AuthSessionState, forceReload = false) => {
-      const prevWsId = authState?.active_workspace?.id ?? null;
-      const nextWsId = next.active_workspace?.id ?? null;
       const authChanged =
         (authState?.authenticated ?? false) !== next.authenticated;
       setAuthState(next);
-      setActiveWorkspaceHeader(nextWsId);
       if (next.authenticated) {
         setManualAuthOpen(false);
         setAuthInitialError(null);
       }
-      if (forceReload || authChanged || prevWsId !== nextWsId) {
+      if (forceReload || authChanged) {
         invalidateResourceCache();
         setRefreshSeq((n) => n + 1);
       }
@@ -441,32 +424,13 @@ export function App() {
     [authState],
   );
 
-  const handleSwitchWorkspace = useCallback(
-    async (workspaceId: string) => {
-      setWsSwitching(true);
-      try {
-        const res = await postSwitchWorkspace(workspaceId);
-        applySession(res.data, true);
-      } finally {
-        setWsSwitching(false);
-      }
-    },
-    [applySession],
-  );
-
   const handleOpenAccount = useCallback(
-    (section: AccountDrawerSection = "workspaces", focusCreate = false) => {
+    (section: AccountDrawerSection = "tokens") => {
       setAccountSection(section);
-      setAccountFocusCreate(focusCreate);
       setAccountOpen(true);
     },
     [],
   );
-
-  const handleResourcesUpdated = useCallback(() => {
-    invalidateResourceCache();
-    setRefreshSeq((n) => n + 1);
-  }, []);
 
   const showAuthGate = Boolean(
     authState &&
@@ -527,10 +491,8 @@ export function App() {
         theme={theme}
         toggleTheme={toggleTheme}
         authState={authState}
-        wsSwitching={wsSwitching}
         refreshSeq={refreshSeq}
         onManualRefresh={handleManualRefresh}
-        onSwitchWorkspace={handleSwitchWorkspace}
         onOpenAccount={handleOpenAccount}
         onOpenSignIn={() => setManualAuthOpen(true)}
       />
@@ -540,10 +502,8 @@ export function App() {
           open={accountOpen}
           session={authState}
           initialSection={accountSection}
-          focusCreateWorkspace={accountFocusCreate}
           onClose={() => setAccountOpen(false)}
           onSessionChange={(next) => applySession(next, false)}
-          onResourcesUpdated={handleResourcesUpdated}
         />
       ) : null}
     </>

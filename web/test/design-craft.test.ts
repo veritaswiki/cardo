@@ -181,13 +181,13 @@ describe("Cardo Design Craft Constitution (DESIGN.md)", () => {
     expect(fs.existsSync(designDocPath)).toBe(true);
     const designDoc = fs.readFileSync(designDocPath, "utf8");
     expect(designDoc).toContain("Auth Gate");
-    expect(designDoc).toContain("Workspace Switcher");
+    expect(designDoc).toContain("Operator Account Trigger");
     expect(designDoc).toContain("Account Drawer");
 
     // Multi-tenant surfaces maintain Zero-Pill discipline and deterministic entity hooks.
     const authComponents = [
       ["AuthGate.tsx", 'data-cardo-entity="auth-gate"'],
-      ["WorkspaceSwitcher.tsx", 'data-cardo-entity="workspace-switcher"'],
+      ["OperatorAccountButton.tsx", 'data-cardo-entity="operator-account"'],
       ["AccountDrawer.tsx", 'entity="account-drawer"'],
     ] as const;
     let authBadgeCount = 0;

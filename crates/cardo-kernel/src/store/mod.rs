@@ -12,8 +12,8 @@ mod tenants;
 mod tests;
 
 pub use tenants::{
-    ActiveApiTokenRow, OAuthLoginStateRow, OAuthUpsertParams, RegisterUserParams,
-    SessionAuthRecord, TenantStoreError, UserRow, WorkspaceRow,
+    ActiveOperatorTokenRow, OAuthLoginStateRow, OAuthUpsertParams, RegisterUserParams,
+    SessionAuthRecord, TenantStoreError, UserRow,
 };
 
 pub const DEFAULT_WORKSPACE_ID: &str = "default";
@@ -269,47 +269,10 @@ impl KernelStore {
              );
              CREATE INDEX IF NOT EXISTS idx_oauth_identities_user ON oauth_identities(user_id);
 
-             CREATE TABLE IF NOT EXISTS workspaces (
-                 id TEXT PRIMARY KEY,
-                 slug TEXT NOT NULL UNIQUE,
-                 name TEXT NOT NULL,
-                 is_personal INTEGER NOT NULL DEFAULT 0,
-                 owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                 resources_json TEXT NOT NULL DEFAULT '{}',
-                 created_at TEXT NOT NULL,
-                 updated_at TEXT NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_workspaces_owner ON workspaces(owner_user_id);
-
-             CREATE TABLE IF NOT EXISTS workspace_members (
-                 workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-                 user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                 role TEXT NOT NULL,
-                 joined_at TEXT NOT NULL,
-                 PRIMARY KEY (workspace_id, user_id)
-             );
-             CREATE INDEX IF NOT EXISTS idx_workspace_members_user ON workspace_members(user_id);
-
-             CREATE TABLE IF NOT EXISTS workspace_invites (
-                 id TEXT PRIMARY KEY,
-                 workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
-                 code_hash TEXT NOT NULL UNIQUE,
-                 code_preview TEXT NOT NULL,
-                 role TEXT NOT NULL,
-                 created_by TEXT NOT NULL,
-                 max_uses INTEGER NOT NULL DEFAULT 1,
-                 uses INTEGER NOT NULL DEFAULT 0,
-                 expires_at TEXT NOT NULL,
-                 created_at TEXT NOT NULL
-             );
-             CREATE INDEX IF NOT EXISTS idx_workspace_invites_ws
-                 ON workspace_invites(workspace_id, created_at DESC);
-
              CREATE TABLE IF NOT EXISTS user_sessions (
                  id TEXT PRIMARY KEY,
                  token_hash TEXT NOT NULL UNIQUE,
                  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                 active_workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
                  user_agent TEXT,
                  expires_at TEXT NOT NULL,
                  created_at TEXT NOT NULL,
@@ -318,9 +281,8 @@ impl KernelStore {
              CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions(user_id);
              CREATE INDEX IF NOT EXISTS idx_user_sessions_expires ON user_sessions(expires_at);
 
-             CREATE TABLE IF NOT EXISTS workspace_api_tokens (
+             CREATE TABLE IF NOT EXISTS operator_tokens (
                  id TEXT PRIMARY KEY,
-                 workspace_id TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
                  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                  name TEXT NOT NULL,
                  token_hash TEXT NOT NULL UNIQUE,
@@ -332,8 +294,8 @@ impl KernelStore {
                  revoked_at TEXT,
                  created_at TEXT NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS idx_workspace_api_tokens_ws
-                 ON workspace_api_tokens(workspace_id)
+             CREATE INDEX IF NOT EXISTS idx_operator_tokens_active
+                 ON operator_tokens(user_id)
                  WHERE revoked_at IS NULL;
 
              CREATE TABLE IF NOT EXISTS oauth_login_states (

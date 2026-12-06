@@ -1535,16 +1535,8 @@ fn outbound_three_lane_classification_and_loopback_proxy_validation() {
 #[test]
 fn accounts_oauth_config_validation_rbac_and_workspace_resources_guardrails() {
     use cardo_core::config::{
-        AccountsConfig, AiUpstreamConfig, AuthSchemeRequirement, ExternalOAuthKind,
-        ExternalOAuthProviderConfig, IngressRouteConfig, McpProfileConfig, MeshNodeConfig,
-        ModelAliasConfig, PortalGroupConfig, PortalServiceConfig, RegistrationMode,
-        UpstreamAuthMode,
+        AccountsConfig, ExternalOAuthKind, ExternalOAuthProviderConfig, RegistrationMode,
     };
-    use cardo_core::model::{
-        EndpointKind, ExposureKind, WorkspaceResourcesDoc, WorkspaceRole,
-        validate_workspace_resources,
-    };
-    use std::collections::BTreeMap;
 
     // 1. AccountsConfig defaults remain backward-compatible
     let defaults = AccountsConfig::default();
@@ -1670,114 +1662,4 @@ fn accounts_oauth_config_validation_rbac_and_workspace_resources_guardrails() {
     let mut zero_ttl = valid_cfg.clone();
     zero_ttl.identity.accounts.session_ttl_hours = 0;
     assert!(zero_ttl.validate().is_err());
-
-    // 4. WorkspaceRole RBAC rank & capabilities
-    assert!(WorkspaceRole::Viewer < WorkspaceRole::Member);
-    assert!(WorkspaceRole::Member < WorkspaceRole::Admin);
-    assert!(WorkspaceRole::Admin < WorkspaceRole::Owner);
-    assert!(WorkspaceRole::Owner.can_manage_workspace());
-    assert!(WorkspaceRole::Admin.can_manage_workspace());
-    assert!(!WorkspaceRole::Member.can_manage_workspace());
-    assert!(!WorkspaceRole::Viewer.can_manage_workspace());
-    assert!(WorkspaceRole::Member.can_edit_resources());
-    assert!(!WorkspaceRole::Viewer.can_edit_resources());
-    assert!(WorkspaceRole::Member.can_manage_tokens());
-    assert!(!WorkspaceRole::Viewer.can_manage_tokens());
-    for role in [
-        WorkspaceRole::Owner,
-        WorkspaceRole::Admin,
-        WorkspaceRole::Member,
-        WorkspaceRole::Viewer,
-    ] {
-        assert_eq!(role.as_str().parse::<WorkspaceRole>().unwrap(), role);
-    }
-
-    // 5. WorkspaceResourcesDoc validation
-    let valid_doc = WorkspaceResourcesDoc {
-        portal_groups: vec![PortalGroupConfig {
-            id: "g1".to_string(),
-            title: "Group 1".to_string(),
-            services: vec![PortalServiceConfig {
-                id: "svc1".to_string(),
-                name: "Service 1".to_string(),
-                local_url: Some("http://127.0.0.1:8080".to_string()),
-                tailnet_url: None,
-                public_url: Some("https://app.cardo.example".to_string()),
-                health_url: None,
-                endpoint_id: None,
-                labels: BTreeMap::new(),
-            }],
-        }],
-        ai_upstreams: vec![AiUpstreamConfig {
-            id: "up1".to_string(),
-            kind: EndpointKind::McpUpstream,
-            url: "http://127.0.0.1:14242/mcp".to_string(),
-            auth_mode: UpstreamAuthMode::BearerInject,
-            auth_header: None,
-            auth_secret_ref: Some(SecretRef::new("env:CARDO_WS_UP1")),
-            disable_keepalive: true,
-            timeout_secs: 30,
-        }],
-        mcp_profiles: vec![McpProfileConfig {
-            id: "prof1".to_string(),
-            path: "/mcp/ws/one".to_string(),
-            upstream_id: "up1".to_string(),
-            auth_scheme: AuthSchemeRequirement::StaticBearer,
-            read_only: true,
-            allow_tools: vec!["memory_search".to_string()],
-            deny_tools: Vec::new(),
-            write_tool_prefixes: vec!["write_".to_string()],
-            strip_headers: Vec::new(),
-            inject_headers: BTreeMap::new(),
-            max_response_bytes: Some(65536),
-            rate_limit_rpm: None,
-            resource_name: None,
-            scopes: Vec::new(),
-        }],
-        model_contracts: vec![ModelAliasConfig {
-            alias: "cardo/ws-model".to_string(),
-            upstream_id: "up1".to_string(),
-            upstream_model: "example-v4".to_string(),
-            context_window: 128_000,
-            max_output_tokens: None,
-            allowed_efforts: vec!["low".to_string()],
-            denied_efforts: Vec::new(),
-            rpm_limit: None,
-            daily_budget_usd: None,
-            enabled: true,
-            phase_note: String::new(),
-        }],
-        nodes: vec![MeshNodeConfig {
-            id: "node1".to_string(),
-            display_name: "Node 1".to_string(),
-            role: "edge".to_string(),
-            tailscale_ip: Some("100.64.0.50".to_string()),
-            address: None,
-            expected_services: Vec::new(),
-        }],
-        ingress_routes: vec![IngressRouteConfig {
-            id: "route1".to_string(),
-            host: "ws.cardo.example".to_string(),
-            path_prefix: "/".to_string(),
-            exposure: ExposureKind::CloudflarePublic,
-            auth_mode: AuthSchemeRequirement::AdminSession,
-            target_url: "http://127.0.0.1:18080".to_string(),
-            endpoint_id: None,
-            track: "primary".to_string(),
-        }],
-    };
-    assert!(validate_workspace_resources(&valid_doc).is_empty());
-
-    let mut bad_doc = valid_doc.clone();
-    bad_doc.portal_groups[0].services[0].public_url = Some("javascript:alert(1)".to_string());
-    bad_doc.ai_upstreams[0].auth_secret_ref = Some(SecretRef::new("raw-secret-not-allowed"));
-    bad_doc.mcp_profiles[0].upstream_id = "missing-up".to_string();
-    bad_doc.model_contracts[0].context_window = 0;
-    bad_doc.ingress_routes[0].target_url = "https://user:pass@cardo.example/api".to_string();
-    let errs = validate_workspace_resources(&bad_doc);
-    assert!(errs.iter().any(|e| e.contains("javascript")));
-    assert!(errs.iter().any(|e| e.contains("auth_secret_ref")));
-    assert!(errs.iter().any(|e| e.contains("unknown upstream_id")));
-    assert!(errs.iter().any(|e| e.contains("context_window")));
-    assert!(errs.iter().any(|e| e.contains("plaintext credentials")));
 }

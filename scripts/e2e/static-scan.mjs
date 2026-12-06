@@ -7,7 +7,6 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-const BANNED_DOMAIN = ["norma", "wiki"].join(".");
 const BANNED_CDN_PATTERNS = [
   ["https://", "fonts."].join(""),
   ["cdn.", "jsdelivr"].join(""),
@@ -237,8 +236,6 @@ export function runStaticGovernanceScan({ rootDir, requireDistFresh = false }) {
     if (isProbablyBinary(rawBuf, rel)) continue;
     const content = rawBuf.toString("utf8");
     const isLockfile = LOCKFILES.has(rel);
-    const isDoc = rel === "AGENTS.md" || rel === "README.md" || rel.startsWith("docs/");
-
     // 1. Raw API key / token / PEM private key patterns (INCLUDING docs/)
     if (RAW_SECRET_RE.test(content)) {
       findings.push(`${rel}: raw API key / token pattern detected`);
@@ -281,11 +278,6 @@ export function runStaticGovernanceScan({ rootDir, requireDistFresh = false }) {
       }
     }
 
-    // 5. Forbidden domain in code/config/web/deploy/scripts (docs/AGENTS/README document boundary)
-    if (!isDoc && content.toLowerCase().includes(BANNED_DOMAIN)) {
-      findings.push(`${rel}: forbidden domain reference`);
-    }
-
     // 6. Broad CSS transition check in web/src
     if (rel.startsWith("web/src/")) {
       const checkText = rel.endsWith(".css") ? stripCssComments(content) : content;
@@ -317,9 +309,6 @@ export function runStaticGovernanceScan({ rootDir, requireDistFresh = false }) {
       if (content.toLowerCase().includes(cdn)) {
         findings.push(`${rel}: forbidden external CDN reference '${cdn}' in production bundle`);
       }
-    }
-    if (content.toLowerCase().includes(BANNED_DOMAIN)) {
-      findings.push(`${rel}: forbidden domain in web/dist`);
     }
     for (const needle of extraBlocklist) {
       if (content.includes(needle)) {

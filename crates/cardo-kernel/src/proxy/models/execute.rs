@@ -11,13 +11,13 @@ use crate::proxy::{
     stream_sse_response,
 };
 use crate::state::{KernelState, RuntimeState};
-use crate::tenant::{TenantRuntime, TenantTokenEntry};
+use crate::tenant::OperatorTokenEntry;
 use axum::body::Body;
 use axum::http::header::{HeaderName, HeaderValue};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use cardo_core::model::{ErrorClass, Severity, StreamKind};
-use cardo_core::module::{AiPipeSlot, AuthPrincipal, ModelRouteDecision, ModelRouteRequest};
+use cardo_core::module::{AuthPrincipal, ModelRouteDecision, ModelRouteRequest};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -25,8 +25,7 @@ use std::time::{Duration, Instant};
 pub(super) async fn execute_v1_model_proxy(
     state: Arc<KernelState>,
     rt: Arc<RuntimeState>,
-    tenant: Option<Arc<TenantRuntime>>,
-    token: Option<TenantTokenEntry>,
+    token: Option<OperatorTokenEntry>,
     principal: AuthPrincipal,
     subpath: &'static str,
     parts: http::request::Parts,
@@ -34,7 +33,7 @@ pub(super) async fn execute_v1_model_proxy(
 ) -> Response {
     let started = Instant::now();
     let req_id = uuid::Uuid::new_v4().simple().to_string();
-    let workspace_id = tenant.as_ref().map(|t| t.workspace_id.clone());
+    let workspace_id: Option<String> = None;
     let used_token_id = token.as_ref().map(|t| t.token_id.clone());
 
     let Some(stream_guard) = state.try_acquire_stream_guard(&rt) else {
@@ -111,10 +110,7 @@ pub(super) async fn execute_v1_model_proxy(
         estimated_cost_usd: None,
     };
 
-    let decision = match &tenant {
-        Some(t) => t.ai_pipe.route_model(&route_req),
-        None => rt.modules.ai_pipe().route_model(&route_req),
-    };
+    let decision = rt.modules.ai_pipe().route_model(&route_req);
 
     match decision {
         ModelRouteDecision::Deny {
@@ -175,15 +171,12 @@ pub(super) async fn execute_v1_model_proxy(
                 headers.insert(hn, hv);
             }
 
-            let upstream_cfg = match &tenant {
-                Some(t) => t.upstreams_by_id.get(&upstream_id),
-                None => rt
-                    .config
-                    .ai_pipe
-                    .upstreams
-                    .iter()
-                    .find(|u| u.id == upstream_id),
-            };
+            let upstream_cfg = rt
+                .config
+                .ai_pipe
+                .upstreams
+                .iter()
+                .find(|u| u.id == upstream_id);
             let disable_keepalive = upstream_cfg.is_none_or(|u| u.disable_keepalive);
             let upstream_timeout =
                 Duration::from_secs(upstream_cfg.map(|u| u.timeout_secs.max(1)).unwrap_or(120));

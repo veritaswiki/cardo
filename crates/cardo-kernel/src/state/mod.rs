@@ -3,7 +3,7 @@
 //! atomic self-checked config hot-swap with auto-rollback).
 
 use crate::store::{DEFAULT_WORKSPACE_ID, KernelStore};
-use crate::tenant::{LoginRateLimiter, TenantRouteTable};
+use crate::tenant::{LoginRateLimiter, OperatorTokenTable};
 use crate::updater::build_update_status_view;
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
@@ -11,7 +11,7 @@ use cardo_core::config::{CardoConfig, OutboundConfig, OutboundLane};
 use cardo_core::crypto::{ReplayGuard, ensure_dir_0700};
 use cardo_core::model::{HubSnapshot, NetworkSnapshot, StreamEvent, UpdateStatusView};
 use cardo_core::redact::{redact_text, redact_text_cow};
-use cardo_modules::{CardoModules, VaultRefHandle, build_default_modules};
+use cardo_modules::{CardoModules, build_default_modules};
 use chrono::Utc;
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -236,7 +236,7 @@ pub struct PulseEnvelope {
 
 pub struct KernelState {
     pub runtime: Arc<ArcSwap<RuntimeState>>,
-    pub tenant_routes: Arc<ArcSwap<TenantRouteTable>>,
+    pub operator_tokens: Arc<ArcSwap<OperatorTokenTable>>,
     pub login_limiter: Arc<LoginRateLimiter>,
     pub active_streams: Arc<AtomicUsize>,
     boot_instant: Instant,
@@ -290,17 +290,8 @@ impl KernelState {
         }
 
         let initial_rt = Arc::new(RuntimeState::new(config.clone(), modules)?);
-        let initial_workspaces = store.load_all_workspaces().unwrap_or_default();
-        let initial_tokens = store.load_active_api_tokens().unwrap_or_default();
-        let vault_handle: Arc<dyn cardo_core::module::VaultRefSlot> = Arc::new(
-            VaultRefHandle::new(Arc::clone(&initial_rt.modules.registry().vault_ref)),
-        );
-        let initial_tenant_routes = Arc::new(TenantRouteTable::build(
-            &initial_workspaces,
-            &initial_tokens,
-            &initial_rt.config,
-            vault_handle,
-        ));
+        let initial_tokens = store.load_active_operator_tokens().unwrap_or_default();
+        let initial_operator_tokens = Arc::new(OperatorTokenTable::build(&initial_tokens));
 
         if let Ok(yaml) = config.to_yaml_string() {
             let _ = store.record_config_snapshot(
@@ -321,7 +312,7 @@ impl KernelState {
 
         let state = Arc::new(Self {
             runtime: Arc::new(ArcSwap::from(initial_rt)),
-            tenant_routes: Arc::new(ArcSwap::from(initial_tenant_routes)),
+            operator_tokens: Arc::new(ArcSwap::from(initial_operator_tokens)),
             login_limiter: Arc::new(LoginRateLimiter::default()),
             active_streams: Arc::new(AtomicUsize::new(0)),
             boot_instant: Instant::now(),
@@ -345,22 +336,12 @@ impl KernelState {
         Ok((state, pulse_rx))
     }
 
-    /// Reloads all workspaces and active PATs from SQLite and atomically swaps
-    /// `ArcSwap<TenantRouteTable>` so Yang proxy traffic reflects changes lock-free.
-    pub async fn refresh_tenant_routes(&self) -> Result<()> {
-        let rt = self.runtime.load_full();
-        let (workspaces, tokens) = self
-            .with_store(|s| {
-                let ws = s.load_all_workspaces()?;
-                let toks = s.load_active_api_tokens()?;
-                Ok((ws, toks))
-            })
-            .await?;
-        let vault_handle: Arc<dyn cardo_core::module::VaultRefSlot> = Arc::new(
-            VaultRefHandle::new(Arc::clone(&rt.modules.registry().vault_ref)),
-        );
-        let table = TenantRouteTable::build(&workspaces, &tokens, &rt.config, vault_handle);
-        self.tenant_routes.store(Arc::new(table));
+    /// Reloads all active operator PATs from SQLite and atomically swaps
+    /// `ArcSwap<OperatorTokenTable>` so Yang proxy traffic reflects changes lock-free.
+    pub async fn refresh_operator_tokens(&self) -> Result<()> {
+        let tokens = self.with_store(|s| s.load_active_operator_tokens()).await?;
+        self.operator_tokens
+            .store(Arc::new(OperatorTokenTable::build(&tokens)));
         Ok(())
     }
 

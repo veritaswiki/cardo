@@ -4,7 +4,7 @@
 
 import { CACHE_KEYS } from "../api/client.ts";
 import type { PaletteItem } from "../components/CommandPalette.tsx";
-import type { AccountDrawerSection } from "../components/WorkspaceSwitcher.tsx";
+import type { AccountDrawerSection } from "../components/OperatorAccountButton.tsx";
 import type { AuthSessionState } from "../types/auth.ts";
 import type {
   AiConnectSnapshot,
@@ -23,7 +23,7 @@ export interface BuildPaletteItemsArgs {
   selectPage: (next: PageId) => void;
   onManualRefresh: () => void;
   toggleTheme: () => void;
-  onOpenAccount: (section?: AccountDrawerSection, focusCreate?: boolean) => void;
+  onOpenAccount: (section?: AccountDrawerSection) => void;
   onOpenSignIn: () => void;
   setAutoExportDiagnostics: (v: boolean) => void;
   setFocusNodeId: (id: string | null) => void;
@@ -92,20 +92,20 @@ export function buildPaletteItems({
       items.push({
         id: "action:account",
         group: "Actions",
-        label: "Account & Workspace Settings",
-        subtitle: authState.active_workspace?.name ?? authState.user.username,
-        keywords: "account workspace members tokens resources sessions sign out",
-        onSelect: () => onOpenAccount("workspaces", false),
+        label: "Operator Account & API Tokens",
+        subtitle: `@${authState.user.username}`,
+        keywords: "account operator tokens sessions sign out",
+        onSelect: () => onOpenAccount("tokens"),
       });
     } else if (authState && !authState.authenticated) {
       items.push({
         id: "action:signin",
         group: "Actions",
         label: authState.setup_required
-          ? "Set up Cardo Owner Account"
+          ? "Set up Cardo Operator Account"
           : "Sign in / Create Account",
-        subtitle: "Multi-tenant workspaces & SSO",
-        keywords: "login register account workspace sso oauth",
+        subtitle: "Single-operator account & SSO",
+        keywords: "login register account operator sso oauth",
         onSelect: onOpenSignIn,
       });
     }

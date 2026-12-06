@@ -66,13 +66,12 @@ function oauthLabel(p: PublicOAuthProviderView): string {
 }
 
 export function AuthGate({ session, initialError = null, onAuthenticated }: AuthGateProps) {
-  const canReg = session.setup_required || session.registration_mode !== "disabled";
+  const canReg = session.setup_required || session.registration_mode === "open";
   const [mode, setMode] = useState<AuthMode>(session.setup_required ? "register" : "login");
   const [username, setUsername] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
-  const [inviteCode, setInviteCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(initialError);
   const bid = useId();
@@ -88,7 +87,6 @@ export function AuthGate({ session, initialError = null, onAuthenticated }: Auth
 
   const eff: AuthMode = session.setup_required ? "register" : canReg ? mode : "login";
   const isReg = eff === "register";
-  const invReq = !session.setup_required && session.registration_mode === "invite_only";
   const providers = session.oauth_providers.filter((p) => p.start_url.startsWith("/") && !p.start_url.startsWith("//"));
 
   async function onSubmit(e: JSX.TargetedEvent<HTMLFormElement, Event>) {
@@ -97,7 +95,6 @@ export function AuthGate({ session, initialError = null, onAuthenticated }: Auth
     if (!u) return setError("Enter a username or handle.");
     if (!password) return setError("Enter your password.");
     if (isReg && password.length < 8) return setError("Password must be at least 8 characters.");
-    if (invReq && !inviteCode.trim()) return setError("An invite code is required to register.");
     setBusy(true);
     setError(null);
     try {
@@ -107,7 +104,6 @@ export function AuthGate({ session, initialError = null, onAuthenticated }: Auth
             password,
             display_name: displayName.trim() || undefined,
             email: email.trim() || undefined,
-            invite_code: inviteCode.trim() || undefined,
           })
         : await postLogin({ username: u, password });
       onAuthenticated(r.data);
@@ -124,16 +120,14 @@ export function AuthGate({ session, initialError = null, onAuthenticated }: Auth
         <header class="auth-head">
           <span class="auth-mark" aria-hidden="true"><CardoMark size={20} /></span>
           <h1 id={`${bid}-h`} class="auth-title">
-            {session.setup_required ? "Set up your Cardo workspace" : isReg ? "Create your account" : "Sign in to Cardo"}
+            {session.setup_required ? "Set up your Cardo operator account" : isReg ? "Create your account" : "Sign in to Cardo"}
           </h1>
           <p class="auth-subtitle">
             {session.setup_required
-              ? "Create the first owner account to initialize your personal workspace."
+              ? "Create the first operator account to secure this Cardo host."
               : isReg
-                ? invReq
-                  ? "Enter your invite code and credentials to join Cardo."
-                  : "Create an account with an isolated personal workspace."
-                : "Access your workspaces, services, and AI connect gateways."}
+                ? "Create an operator account for this Cardo instance."
+                : "Access your services, network topology, and AI connect gateways."}
           </p>
         </header>
 
@@ -193,15 +187,9 @@ export function AuthGate({ session, initialError = null, onAuthenticated }: Auth
             <input id={`${bid}-pw`} type="password" class="control-input" placeholder={isReg ? "At least 8 characters" : "Enter your password"} value={password} onInput={onVal(setPassword)} autoComplete={isReg ? "new-password" : "current-password"} minLength={isReg ? 8 : undefined} required />
           </Field>
 
-          {isReg && !session.setup_required && session.registration_mode !== "disabled" ? (
-            <Field id={`${bid}-inv`} label={invReq ? "Invite code" : "Invite code (optional)"}>
-              <input id={`${bid}-inv`} type="text" class="control-input mono" placeholder={invReq ? "Required workspace invite code" : "Join an existing workspace"} value={inviteCode} onInput={onVal(setInviteCode)} autoComplete="off" spellcheck={false} required={invReq} />
-            </Field>
-          ) : null}
-
           <button type="submit" class="btn btn-primary auth-submit" disabled={busy}>
             {session.setup_required
-              ? busy ? "Creating workspace..." : "Create owner account"
+              ? busy ? "Creating operator..." : "Create operator account"
               : isReg ? (busy ? "Creating account..." : "Create account") : busy ? "Signing in..." : "Sign in"}
           </button>
         </form>
@@ -209,7 +197,7 @@ export function AuthGate({ session, initialError = null, onAuthenticated }: Auth
         <footer class="auth-foot">
           <MetaText tone="muted">
             {session.setup_required
-              ? "First account becomes superadmin with a personal workspace."
+              ? "First account becomes host operator (superadmin)."
               : session.registration_mode === "disabled"
                 ? "Self-registration is disabled on this host."
                 : "Sessions stay strictly same-origin and HttpOnly."}
