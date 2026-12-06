@@ -329,3 +329,116 @@ update:
   idle_window_end: "05:00"
   min_idle_secs: 120
   github_token_ref: "env:CARDO_GITHUB_TOKEN"
+
+# === 9+5 memory-mcp-gateway Cutover Reference Template ===
+# Uncomment and merge into `identity` + `ai_pipe` when migrating :18080 -> :18088:
+# CUTOVER_TEMPLATE_START
+#   upstreams_extra:
+#     - id: "norma-local"
+#       kind: "mcp_upstream"
+#       url: "http://127.0.0.1:19420/mcp"
+#       auth_mode: "strip"
+#       disable_keepalive: true
+#       timeout_secs: 60
+#     - id: "patch-verify-local"
+#       kind: "mcp_upstream"
+#       url: "http://127.0.0.1:19430/mcp"
+#       auth_mode: "bearer_inject"
+#       auth_secret_ref: "file:/run/secrets/internal-backends.env#env:PATCH_VERIFY_INTERNAL_TOKEN"
+#       disable_keepalive: true
+#       timeout_secs: 120
+#     - id: "animus-local"
+#       kind: "mcp_upstream"
+#       url: "http://127.0.0.1:18085/mcp"
+#       auth_mode: "strip"
+#       disable_keepalive: true
+#       timeout_secs: 60
+#     - id: "orchestrator-local"
+#       kind: "mcp_upstream"
+#       url: "http://127.0.0.1:19430/mcp"
+#       auth_mode: "strip"
+#       disable_keepalive: true
+#       timeout_secs: 60
+#   mcp_profiles_cutover:
+#     - id: "mcp-default"
+#       path: "/mcp"
+#       upstream_id: "nmem-local"
+#       auth_scheme: "oauth21"
+#       read_only: false
+#       scopes: ["mcp:tools", "mcp:nmem"]
+#     - id: "mcp-nmem"
+#       path: "/mcp/nmem"
+#       upstream_id: "nmem-local"
+#       auth_scheme: "oauth21"
+#       read_only: false
+#       scopes: ["mcp:tools", "mcp:nmem"]
+#     - id: "mcp-ov-compat"
+#       path: "/mcp/ov"
+#       upstream_id: "ov-local"
+#       auth_scheme: "oauth21"
+#       read_only: false
+#       scopes: ["mcp:tools", "mcp:ov"]
+#     - id: "mcp-norma"
+#       path: "/mcp/norma"
+#       upstream_id: "norma-local"
+#       auth_scheme: "oauth21"
+#       read_only: false
+#       scopes: ["mcp:tools", "mcp:norma"]
+#     - id: "gemini-nmem"
+#       path: "/gemini/nmem/mcp"
+#       upstream_id: "nmem-local"
+#       auth_scheme: "static_bearer"
+#       read_only: false
+#       unwrap_sse_json: true
+#       scopes: ["mcp:nmem"]
+#     - id: "agy-nmem"
+#       path: "/agy/nmem/mcp"
+#       upstream_id: "nmem-local"
+#       auth_scheme: "static_bearer"
+#       read_only: false
+#       unwrap_sse_json: true
+#       scopes: ["mcp:nmem"]
+#     - id: "gemini-patch-verify"
+#       path: "/gemini/patch-verify/mcp"
+#       upstream_id: "patch-verify-local"
+#       auth_scheme: "static_bearer"
+#       read_only: false
+#       scopes: ["patch:verify"]
+#     - id: "gemini-norma"
+#       path: "/gemini/norma/mcp"
+#       upstream_id: "norma-local"
+#       auth_scheme: "static_bearer"
+#       read_only: false
+#       unwrap_sse_json: false
+#       scopes: ["mcp:norma"]
+#     - id: "gemini-animus"
+#       path: "/gemini/animus/mcp"
+#       upstream_id: "animus-local"
+#       auth_scheme: "static_bearer"
+#       read_only: false
+#       scopes: ["mcp:animus"]
+#     - id: "compat-search-mcp"
+#       path: "/search/mcp"
+#       upstream_id: "search-local"
+#       auth_scheme: "amp_jwt"
+#       read_only: true
+#       scopes: ["mcp:tools"]
+#     - id: "compat-gemini-orchestrator"
+#       path: "/gemini-orchestrator/mcp"
+#       upstream_id: "orchestrator-local"
+#       auth_scheme: "static_bearer"
+#       read_only: false
+#       scopes: ["patch:verify"]
+#     - id: "compat-nmem-mcp"
+#       path: "/nmem/mcp"
+#       upstream_id: "nmem-local"
+#       auth_scheme: "amp_jwt"
+#       read_only: false
+#       scopes: ["mcp:tools", "mcp:nmem"]
+#     - id: "compat-norma-mcp"
+#       path: "/norma/mcp"
+#       upstream_id: "norma-local"
+#       auth_scheme: "amp_jwt"
+#       read_only: false
+#       scopes: ["mcp:tools", "mcp:norma"]
+# CUTOVER_TEMPLATE_END
