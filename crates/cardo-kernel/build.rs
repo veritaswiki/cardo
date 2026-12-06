@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const FALLBACK_INDEX_HTML: &str = r#"<!doctype html>
 <html lang="en">
@@ -113,6 +114,85 @@ fn gzip_level_9(raw: &[u8]) -> io::Result<Vec<u8>> {
     encoder.finish()
 }
 
+fn newest_mtime_recursive(dir: &Path) -> io::Result<Option<(SystemTime, PathBuf)>> {
+    let mut newest: Option<(SystemTime, PathBuf)> = None;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_type = entry.file_type()?;
+        println!("cargo:rerun-if-changed={}", path.display());
+        let candidate = if file_type.is_dir() {
+            newest_mtime_recursive(&path)?
+        } else if file_type.is_file() {
+            let mtime = entry.metadata()?.modified()?;
+            Some((mtime, path))
+        } else {
+            None
+        };
+        if let Some((mtime, p)) = candidate {
+            let replace = newest.as_ref().is_none_or(|(cur, _)| mtime > *cur);
+            if replace {
+                newest = Some((mtime, p));
+            }
+        }
+    }
+    Ok(newest)
+}
+
+fn check_web_dist_freshness(manifest_dir: &Path, web_dist: &Path) {
+    println!("cargo:rerun-if-env-changed=CARDO_ALLOW_STALE_WEB_DIST");
+    let allow_stale = std::env::var("CARDO_ALLOW_STALE_WEB_DIST").ok().as_deref() == Some("1");
+    let is_release = std::env::var("PROFILE").ok().as_deref() == Some("release");
+    let web_dir = manifest_dir.join("../../web");
+    let web_src = web_dir.join("src");
+    let dist_index = web_dist.join("index.html");
+
+    let mut newest_src: Option<(SystemTime, PathBuf)> = None;
+    if web_src.is_dir() {
+        println!("cargo:rerun-if-changed={}", web_src.display());
+        if let Ok(found) = newest_mtime_recursive(&web_src) {
+            newest_src = found;
+        }
+    }
+    for extra in ["index.html", "package.json", "vite.config.ts"] {
+        let p = web_dir.join(extra);
+        if p.is_file() {
+            println!("cargo:rerun-if-changed={}", p.display());
+            if let Ok(Ok(mtime)) = fs::metadata(&p).map(|m| m.modified())
+                && newest_src.as_ref().is_none_or(|(cur, _)| mtime > *cur)
+            {
+                newest_src = Some((mtime, p));
+            }
+        }
+    }
+
+    if !dist_index.is_file() {
+        if is_release && !allow_stale {
+            panic!(
+                "Embedded web/dist/index.html is missing for release build.                  Run `npm --prefix web run build` first (or set CARDO_ALLOW_STALE_WEB_DIST=1 to bypass)."
+            );
+        }
+        return;
+    }
+
+    if let (Ok(Ok(dist_mtime)), Some((src_mtime, src_path))) =
+        (fs::metadata(&dist_index).map(|m| m.modified()), newest_src)
+        && src_mtime > dist_mtime
+    {
+        if allow_stale {
+            println!(
+                "cargo:warning=web/dist/index.html is older than {} (bypassed via CARDO_ALLOW_STALE_WEB_DIST=1)",
+                src_path.display()
+            );
+        } else {
+            panic!(
+                "Embedded web/dist/index.html is stale (older than {}).                  Run `npm --prefix web run build` first (or set CARDO_ALLOW_STALE_WEB_DIST=1 to bypass).",
+                src_path.display()
+            );
+        }
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
@@ -129,6 +209,7 @@ fn main() {
 
     let web_dist = manifest_dir.join("../../web/dist");
     println!("cargo:rerun-if-changed={}", web_dist.display());
+    check_web_dist_freshness(&manifest_dir, &web_dist);
 
     let mut raw_entries: Vec<(String, Vec<u8>)> = Vec::new();
     if web_dist.is_dir() && web_dist.join("index.html").is_file() {
