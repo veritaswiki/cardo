@@ -1,12 +1,8 @@
-import type { ComponentType } from "preact";
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
 import { fetchAuthSession, postSwitchWorkspace } from "./api/auth.ts";
 import {
   CACHE_KEYS,
-  fetchAiConnect,
   fetchHub,
-  fetchLogs,
-  fetchNetwork,
   invalidateResourceCache,
   setActiveWorkspaceHeader,
 } from "./api/client.ts";
@@ -15,7 +11,6 @@ import type { AuthGateProps } from "./components/AuthGate.tsx";
 import {
   CommandPalette,
   isEditableTarget,
-  type PaletteItem,
 } from "./components/CommandPalette.tsx";
 import {
   CardoMark,
@@ -29,154 +24,33 @@ import {
   type AccountDrawerSection,
   WorkspaceSwitcher,
 } from "./components/WorkspaceSwitcher.tsx";
-import { accessBadgeLabel, healthTone, severityTone } from "./lib/format.ts";
+import { buildPaletteItems } from "./lib/appPalette.ts";
 import {
-  getCachedResource,
-  prefetchResource,
-  useResource,
-} from "./lib/useResource.ts";
+  PAGES,
+  THEME_STORAGE_KEY,
+  consumeAuthErrorParam,
+  loadAccountDrawer,
+  loadAiConnectView,
+  loadAuthGate,
+  pageToPath,
+  prefetchPageData,
+  readInitialTheme,
+  resolvePageRoute,
+  useLazyComponent,
+  type PageId,
+  type ResolvedRoute,
+  type ThemeMode,
+} from "./lib/appRouting.ts";
+import { severityTone } from "./lib/format.ts";
+import { getCachedResource, useResource } from "./lib/useResource.ts";
 import type { AuthSessionState } from "./types/auth.ts";
-import type {
-  AiConnectSnapshot,
-  HubSnapshot,
-  NetworkSnapshot,
-} from "./types/cardo.ts";
+import type { AiConnectSnapshot, HubSnapshot, NetworkSnapshot } from "./types/cardo.ts";
 import type { AiConnectViewProps } from "./views/AiConnectView.tsx";
 import { HubView } from "./views/HubView.tsx";
 import { LogsView } from "./views/LogsView.tsx";
 import { NetworkView } from "./views/NetworkView.tsx";
 
-export type PageId = "hub" | "network" | "ai-connect" | "logs";
-type ThemeMode = "dark" | "light";
-
-export interface ResolvedRoute {
-  page: PageId;
-  canonicalPath: string;
-  needsNormalization: boolean;
-}
-
-const PAGES: ReadonlyArray<{ id: PageId; label: string; keyHint: string }> = [
-  { id: "hub", label: "Hub", keyHint: "1" },
-  { id: "network", label: "Network", keyHint: "2" },
-  { id: "ai-connect", label: "AI Connect", keyHint: "3" },
-  { id: "logs", label: "Logs", keyHint: "4" },
-];
-
-const THEME_STORAGE_KEY = "cardo-theme";
-
-const loadAuthGate = () =>
-  import("./components/AuthGate.tsx").then((m) => m.AuthGate);
-const loadAccountDrawer = () =>
-  import("./components/AccountDrawer.tsx").then((m) => m.AccountDrawer);
-const loadAiConnectView = () =>
-  import("./views/AiConnectView.tsx").then((m) => m.AiConnectView);
-
-function useLazyComponent<P>(
-  shouldLoad: boolean,
-  loader: () => Promise<ComponentType<P>>,
-): ComponentType<P> | null {
-  const [comp, setComp] = useState<ComponentType<P> | null>(null);
-  useEffect(() => {
-    if (!shouldLoad || comp) return undefined;
-    let active = true;
-    void loader().then((loaded) => {
-      if (active) setComp(() => loaded);
-    });
-    return () => {
-      active = false;
-    };
-  }, [shouldLoad, comp, loader]);
-  return comp;
-}
-
-function isPageId(value: string): value is PageId {
-  return (
-    value === "hub" ||
-    value === "network" ||
-    value === "ai-connect" ||
-    value === "logs"
-  );
-}
-
-export function pageToPath(page: PageId): string {
-  return page === "hub" ? "/" : `/${page}`;
-}
-
-/**
- * Resolves pathname SPA routes (`/`, `/network`, `/ai-connect`, `/logs`) while
- * retaining backward compatibility for legacy `#network` / `#/logs` hash URLs.
- */
-export function resolvePageRoute(
-  pathname: string,
-  hash: string,
-): ResolvedRoute {
-  const hashSlug = hash.replace(/^#\/?/, "").replace(/\/+$/, "").toLowerCase();
-  if (isPageId(hashSlug)) {
-    return {
-      page: hashSlug,
-      canonicalPath: pageToPath(hashSlug),
-      needsNormalization: true,
-    };
-  }
-
-  const pathSlug = pathname.replace(/^\/+|\/+$/g, "").toLowerCase();
-  if (isPageId(pathSlug)) {
-    const canonicalPath = pageToPath(pathSlug);
-    return {
-      page: pathSlug,
-      canonicalPath,
-      needsNormalization: pathname !== canonicalPath,
-    };
-  }
-
-  return { page: "hub", canonicalPath: "/", needsNormalization: false };
-}
-
-function readInitialTheme(): ThemeMode {
-  try {
-    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === "light" || saved === "dark") return saved;
-  } catch {
-    // Ignore restricted storage contexts.
-  }
-  return "dark";
-}
-
-function consumeAuthErrorParam(): string | null {
-  try {
-    const sp = new URLSearchParams(window.location.search);
-    const err = sp.get("auth_error")?.trim() || null;
-    if (err) {
-      sp.delete("auth_error");
-      const nextSearch = sp.toString();
-      const nextUrl = `${window.location.pathname}${nextSearch ? `?${nextSearch}` : ""}${window.location.hash}`;
-      window.history.replaceState(null, "", nextUrl);
-    }
-    return err;
-  } catch {
-    return null;
-  }
-}
-
-function prefetchPageData(target: PageId): Promise<unknown> {
-  if (target === "hub") {
-    return prefetchResource(CACHE_KEYS.hub, (s) => fetchHub(s).then((r) => r.data));
-  }
-  if (target === "network") {
-    return prefetchResource(CACHE_KEYS.network, (s) =>
-      fetchNetwork(s).then((r) => r.data),
-    );
-  }
-  if (target === "ai-connect") {
-    void loadAiConnectView();
-    return prefetchResource(CACHE_KEYS.aiConnect, (s) =>
-      fetchAiConnect(s).then((r) => r.data),
-    );
-  }
-  return prefetchResource(CACHE_KEYS.logsDefault, (s) =>
-    fetchLogs({ only_errors: false, limit: 200 }, s).then((r) => r.data),
-  );
-}
+export { pageToPath, resolvePageRoute, type PageId, type ResolvedRoute };
 
 interface ConsoleShellProps {
   theme: ThemeMode;
@@ -325,181 +199,33 @@ function ConsoleShell({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [paletteOpen, selectPage, onManualRefresh, toggleTheme]);
 
-  const paletteItems = useMemo<PaletteItem[]>(() => {
-    void paletteVersion;
-    const items: PaletteItem[] = PAGES.map((p) => ({
-      id: `nav:${p.id}`,
-      group: "Navigate",
-      label: p.label,
-      subtitle: pageToPath(p.id),
-      shortcut: p.keyHint,
-      keywords: `view page tab ${p.id}`,
-      onSelect: () => selectPage(p.id),
-    }));
-
-    items.push(
-      {
-        id: "action:refresh",
-        group: "Actions",
-        label: "Refresh Telemetry",
-        subtitle: "Reload active snapshot",
-        shortcut: "r",
-        keywords: "reload sync fetch",
-        onSelect: onManualRefresh,
-      },
-      {
-        id: "action:theme",
-        group: "Actions",
-        label:
-          theme === "dark"
-            ? "Switch to Swiss Ceramic (Light)"
-            : "Switch to Obsidian Precision (Dark)",
-        subtitle: `Current: ${theme}`,
-        shortcut: "t",
-        keywords: "theme dark light appearance color",
-        onSelect: toggleTheme,
-      },
-      {
-        id: "action:diagnostics",
-        group: "Actions",
-        label: "Export Redacted Diagnostic Snapshot",
-        subtitle: "GET /api/diagnostics → JSON pack",
-        keywords: "export diagnostics bundle logs json agent",
-        onSelect: () => {
-          setAutoExportDiagnostics(true);
-          selectPage("logs");
-        },
-      },
-    );
-
-    if (authState?.authenticated && authState.user) {
-      items.push({
-        id: "action:account",
-        group: "Actions",
-        label: "Account & Workspace Settings",
-        subtitle: authState.active_workspace?.name ?? authState.user.username,
-        keywords: "account workspace members tokens resources sessions sign out",
-        onSelect: () => onOpenAccount("workspaces", false),
-      });
-    } else if (authState && !authState.authenticated) {
-      items.push({
-        id: "action:signin",
-        group: "Actions",
-        label: authState.setup_required
-          ? "Set up Cardo Owner Account"
-          : "Sign in / Create Account",
-        subtitle: "Multi-tenant workspaces & SSO",
-        keywords: "login register account workspace sso oauth",
-        onSelect: onOpenSignIn,
-      });
-    }
-
-    if (hubSnapshot) {
-      for (const group of hubSnapshot.groups) {
-        for (const svc of group.services) {
-          const isOffline = svc.access_badge === "offline" || !svc.url;
-          items.push({
-            id: `svc:${svc.id}`,
-            group: "Services",
-            label: svc.name,
-            subtitle: svc.url || "offline",
-            keywords: `${group.title} ${svc.id} ${svc.access_badge}`,
-            badge: accessBadgeLabel(svc.access_badge),
-            badgeTone:
-              svc.access_badge === "tailnet_direct"
-                ? "ok"
-                : svc.access_badge === "local_loopback"
-                  ? "accent"
-                  : svc.access_badge === "offline"
-                    ? "crit"
-                    : "muted",
-            dotTone: healthTone(svc.health),
-            external: !isOffline,
-            disabled: isOffline,
-            entity: "service",
-            entityId: svc.id,
-            onSelect: () => {
-              if (!isOffline)
-                window.open(svc.url, "_blank", "noopener,noreferrer");
-            },
-          });
-        }
-      }
-    }
-
-    const netSnap = getCachedResource<NetworkSnapshot>(CACHE_KEYS.network)?.data;
-    if (netSnap) {
-      for (const node of netSnap.nodes) {
-        items.push({
-          id: `node:${node.id}`,
-          group: "Nodes",
-          label: node.display_name,
-          subtitle: node.tailscale_ip ?? node.id,
-          keywords: `${node.role} ${node.source} ${node.tailscale_relay ?? "direct"}`,
-          badge: node.role,
-          dotTone:
-            !node.reachable || node.error
-              ? "crit"
-              : node.tailscale_relay
-                ? "warn"
-                : "ok",
-          entity: "node",
-          entityId: node.id,
-          onSelect: () => {
-            setFocusNodeId(node.id);
-            selectPage("network");
-          },
-        });
-      }
-    }
-
-    const aiSnap =
-      getCachedResource<AiConnectSnapshot>(CACHE_KEYS.aiConnect)?.data;
-    if (aiSnap) {
-      for (const prof of aiSnap.mcp_profiles) {
-        items.push({
-          id: `profile:${prof.id}`,
-          group: "AI Connect",
-          label: `MCP · ${prof.id}`,
-          subtitle: prof.path,
-          keywords: `mcp profile ${prof.upstream_id} ${prof.auth_scheme}`,
-          badge: `${prof.exposed_tool_count} tools`,
-          badgeTone: prof.read_only ? "ok" : "warn",
-          dotTone: healthTone(prof.health),
-          entity: "profile",
-          entityId: prof.id,
-          onSelect: () => selectPage("ai-connect"),
-        });
-      }
-      for (const mc of aiSnap.model_contracts) {
-        items.push({
-          id: `model:${mc.alias}`,
-          group: "AI Connect",
-          label: `Model · ${mc.alias}`,
-          subtitle: `${mc.upstream_id} → ${mc.upstream_model}`,
-          keywords: `model alias contract ${mc.upstream_model}`,
-          badge: mc.enabled ? "enabled" : "disabled",
-          badgeTone: mc.enabled ? "ok" : "muted",
-          dotTone: mc.enabled ? "ok" : "muted",
-          entity: "model",
-          entityId: mc.alias,
-          onSelect: () => selectPage("ai-connect"),
-        });
-      }
-    }
-
-    return items;
-  }, [
-    hubSnapshot,
-    theme,
-    paletteVersion,
-    authState,
-    selectPage,
-    onManualRefresh,
-    toggleTheme,
-    onOpenAccount,
-    onOpenSignIn,
-  ]);
+  const paletteItems = useMemo(
+    () =>
+      buildPaletteItems({
+        hubSnapshot,
+        theme,
+        paletteVersion,
+        authState,
+        selectPage,
+        onManualRefresh,
+        toggleTheme,
+        onOpenAccount,
+        onOpenSignIn,
+        setAutoExportDiagnostics,
+        setFocusNodeId,
+      }),
+    [
+      hubSnapshot,
+      theme,
+      paletteVersion,
+      authState,
+      selectPage,
+      onManualRefresh,
+      toggleTheme,
+      onOpenAccount,
+      onOpenSignIn,
+    ],
+  );
 
   const overall = hubSnapshot?.overall ?? "unknown";
   const activeStreams = hubSnapshot?.active_streams ?? 0;
