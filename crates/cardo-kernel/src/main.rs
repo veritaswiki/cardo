@@ -282,7 +282,7 @@ fn main() -> Result<()> {
 }
 
 fn handle_validate(args: ValidateArgs) -> Result<()> {
-    let raw = std::fs::read_to_string(&args.config)
+    let raw = std::fs::read_to_string(&args.config) // ASYNC-SYNC-OK: sync CLI-only path
         .with_context(|| format!("failed reading config file {}", args.config.display()))?;
     let cfg: CardoConfig =
         serde_yaml::from_str(&raw).context("failed parsing YAML into CardoConfig")?;

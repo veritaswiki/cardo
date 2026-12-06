@@ -119,12 +119,12 @@ static REDACTOR: LazyLock<CompiledRedactor> = LazyLock::new(|| {
     ];
 
     let set = RegexSet::new(specs.iter().map(|(p, _)| p.as_str()))
-        .expect("valid built-in redaction RegexSet");
+        .expect("valid built-in redaction RegexSet"); // INVARIANT: static built-in patterns
     let patterns = specs
         .into_iter()
         .map(|(pat, repl)| {
             (
-                Regex::new(&pat).expect("valid built-in redaction regex"),
+                Regex::new(&pat).expect("valid built-in redaction regex"), // INVARIANT: static built-in patterns
                 repl,
             )
         })
@@ -256,8 +256,8 @@ fn check_hyphen_prefix_slow(bytes: &[u8], i: usize) -> bool {
     match [bytes[i - 2], bytes[i - 1]] {
         [b's', b'k'] => true,
         [b'p', b's'] => i >= 3 && bytes[i - 3] == b'o',
-        [b'e', b'y'] => i >= 5 && &bytes[i - 5..i] == b"tskey",
-        [b'd', b'o'] => i >= 5 && &bytes[i - 5..i] == b"cardo",
+        [b'e', b'y'] => i >= 5 && bytes.get(i - 5..i) == Some(b"tskey".as_slice()),
+        [b'd', b'o'] => i >= 5 && bytes.get(i - 5..i) == Some(b"cardo".as_slice()),
         [b'x', _] => i >= 4 && bytes[i - 4] == b'x' && bytes[i - 3] == b'o',
         _ => false,
     }
@@ -270,9 +270,9 @@ fn check_underscore_prefix_slow(bytes: &[u8], i: usize) -> bool {
         [b'c', b'f'] | [b's', b'k'] => true,
         [b'h', b'p'] | [b'h', b'o'] => i >= 3 && bytes[i - 3] == b'g',
         [b'p', b's'] => i >= 3 && bytes[i - 3] == b'o',
-        [b'e', b'y'] => i >= 5 && &bytes[i - 5..i] == b"tskey",
-        [b'd', b'o'] => i >= 5 && &bytes[i - 5..i] == b"cardo",
-        [b'a', b't'] => i >= 10 && &bytes[i - 10..i] == b"github_pat",
+        [b'e', b'y'] => i >= 5 && bytes.get(i - 5..i) == Some(b"tskey".as_slice()),
+        [b'd', b'o'] => i >= 5 && bytes.get(i - 5..i) == Some(b"cardo".as_slice()),
+        [b'a', b't'] => i >= 10 && bytes.get(i - 10..i) == Some(b"github_pat".as_slice()),
         _ => false,
     }
 }
@@ -348,8 +348,13 @@ fn might_contain_secret(input: &str) -> bool {
                             if (b1 | b2) >= 0x80 {
                                 return true;
                             }
-                            if (i + 7 <= len && bytes[i..i + 6].eq_ignore_ascii_case(b"bearer"))
-                                || bytes[i..i + 5].eq_ignore_ascii_case(b"basic")
+                            if (i + 7 <= len
+                                && bytes
+                                    .get(i..i + 6)
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(b"bearer")))
+                                || bytes
+                                    .get(i..i + 5)
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(b"basic"))
                             {
                                 return true;
                             }
@@ -743,5 +748,63 @@ mod tests {
             "minted [REDACTED_TOKEN] for session [REDACTED_TOKEN]"
         );
         assert_eq!(json["safe"], "workspace-personal");
+    }
+
+    #[test]
+    fn scrub_text_deterministic_utf8_and_secret_fuzz_invariants() {
+        let mut state: u64 = 0x5EED_CAFE_1234_5678;
+        let mut next_u64 = || -> u64 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let utf8_fragments = [
+            "中文日志",
+            "边界🚀测试",
+            "αβγδε",
+            "line\nbreak",
+            "   ",
+            "=",
+            ":",
+            "/",
+            "?",
+            "&",
+            "\"",
+            "'",
+        ];
+
+        for round in 0..128u64 {
+            let suffix = format!("{:016x}{:08x}", next_u64(), round);
+            let secrets = [
+                format!("{}{}", ["sk", "-"].concat(), suffix),
+                format!("{}{}", ["tskey", "-auth-"].concat(), suffix),
+                format!("{}{}", ["cardo", "_pat_"].concat(), suffix),
+                format!("{}{}", ["ghp", "_"].concat(), suffix),
+                format!("{}{}", ["AIza", "Sy"].concat(), suffix),
+            ];
+            let secret = &secrets[(next_u64() as usize) % secrets.len()];
+            let pre = utf8_fragments[(next_u64() as usize) % utf8_fragments.len()];
+            let mid = utf8_fragments[(next_u64() as usize) % utf8_fragments.len()];
+            let post = utf8_fragments[(next_u64() as usize) % utf8_fragments.len()];
+
+            let sample = match round % 3 {
+                0 => format!("{pre} token={secret} {mid} Authorization: Bearer {secret} {post}"),
+                1 => format!("{pre} https://user:{secret}@api.example.com/v1?k={secret} {post}"),
+                _ => format!("{pre} {mid} {secret} {post}"),
+            };
+
+            let once = redact_text(&sample);
+            assert!(
+                !once.contains(&suffix),
+                "round {round}: secret suffix leaked in scrubbed output: {once}"
+            );
+            assert_eq!(
+                redact_text(&once),
+                once,
+                "round {round}: scrub_text must be idempotent"
+            );
+        }
     }
 }

@@ -66,11 +66,20 @@ impl DefaultAiPipe {
             };
         }
 
-        let Some(alias) = self.find_alias(&req.alias) else {
+        let req_alias = req.alias.trim();
+        if req_alias.is_empty() {
+            return ModelRouteDecision::Deny {
+                err_class: ErrorClass::PolicyBlocked,
+                http_status: 400,
+                reason: "missing logical model alias".to_string(),
+            };
+        }
+
+        let Some(alias) = self.find_alias(req_alias) else {
             return ModelRouteDecision::Deny {
                 err_class: ErrorClass::PolicyBlocked,
                 http_status: 404,
-                reason: format!("unknown logical model alias '{}'", req.alias),
+                reason: format!("unknown logical model alias '{req_alias}'"),
             };
         };
 
@@ -85,7 +94,18 @@ impl DefaultAiPipe {
         // Effort policy checks
         if let Some(ref effort) = req.effort {
             let eff = effort.trim();
-            if !eff.is_empty() {
+            if eff.is_empty() {
+                if !alias.allowed_efforts.is_empty() {
+                    return ModelRouteDecision::Deny {
+                        err_class: ErrorClass::PolicyBlocked,
+                        http_status: 403,
+                        reason: format!(
+                            "empty reasoning effort is not permitted for alias '{}'",
+                            alias.alias
+                        ),
+                    };
+                }
+            } else {
                 if alias
                     .denied_efforts
                     .iter()
@@ -130,6 +150,27 @@ impl DefaultAiPipe {
             };
         };
 
+        let upstream_url = upstream.url.trim();
+        if upstream_url.is_empty()
+            || (!upstream_url.starts_with("http://") && !upstream_url.starts_with("https://"))
+        {
+            return ModelRouteDecision::Deny {
+                err_class: ErrorClass::ConfigInvalid,
+                http_status: 500,
+                reason: format!(
+                    "upstream '{}' has invalid url for alias '{}'",
+                    upstream.id, alias.alias
+                ),
+            };
+        }
+        if alias.upstream_model.trim().is_empty() {
+            return ModelRouteDecision::Deny {
+                err_class: ErrorClass::ConfigInvalid,
+                http_status: 500,
+                reason: format!("alias '{}' has empty upstream_model", alias.alias),
+            };
+        }
+
         let auth_header = match upstream.auth_mode {
             UpstreamAuthMode::BearerInject | UpstreamAuthMode::HeaderInject => {
                 let Some(ref sref) = upstream.auth_secret_ref else {
@@ -143,11 +184,23 @@ impl DefaultAiPipe {
                     };
                 };
                 match self.vault.resolve_secret(sref) {
-                    Ok(secret) => build_upstream_auth_header(
-                        upstream.auth_mode,
-                        upstream.auth_header.as_deref(),
-                        Some(&secret),
-                    ),
+                    Ok(secret) => {
+                        let Some(header) = build_upstream_auth_header(
+                            upstream.auth_mode,
+                            upstream.auth_header.as_deref(),
+                            Some(&secret),
+                        ) else {
+                            return ModelRouteDecision::Deny {
+                                err_class: ErrorClass::ConfigInvalid,
+                                http_status: 503,
+                                reason: format!(
+                                    "upstream '{}' failed to build {} auth header",
+                                    upstream.id, upstream.auth_mode
+                                ),
+                            };
+                        };
+                        Some(header)
+                    }
                     Err(_) => {
                         return ModelRouteDecision::Deny {
                             err_class: ErrorClass::Internal,
@@ -163,9 +216,14 @@ impl DefaultAiPipe {
         // Sliding-window RPM check
         let now = Instant::now();
         let window = Duration::from_secs(RPM_WINDOW_SECS);
-        if let Some(limit) = alias.rpm_limit
-            && let Ok(mut rpm_map) = self.rpm_windows.lock()
-        {
+        if let Some(limit) = alias.rpm_limit {
+            let Ok(mut rpm_map) = self.rpm_windows.lock() else {
+                return ModelRouteDecision::Deny {
+                    err_class: ErrorClass::Internal,
+                    http_status: 503,
+                    reason: "model router RPM state unavailable".to_string(),
+                };
+            };
             prune_and_cap_rpm_map(&mut rpm_map, &alias.alias, now, window);
             let queue = rpm_map.entry(alias.alias.clone()).or_default();
             while queue
@@ -187,21 +245,45 @@ impl DefaultAiPipe {
         }
 
         // Daily UTC USD budget check
-        let today = Utc::now().date_naive();
-        let est_cost = req
-            .estimated_cost_usd
-            .filter(|v| v.is_finite() && *v > 0.0)
-            .unwrap_or(0.0);
-        if let Some(budget) = alias.daily_budget_usd
-            && let Ok(mut spend_map) = self.daily_spend.lock()
-        {
+        if let Some(budget) = alias.daily_budget_usd {
+            if !budget.is_finite() || budget <= 0.0 {
+                return ModelRouteDecision::Deny {
+                    err_class: ErrorClass::BudgetExceeded,
+                    http_status: 429,
+                    reason: format!(
+                        "daily USD budget is invalid or exhausted for model alias '{}'",
+                        alias.alias
+                    ),
+                };
+            }
+            let est_cost = match req.estimated_cost_usd {
+                Some(v) if !v.is_finite() || v < 0.0 => {
+                    return ModelRouteDecision::Deny {
+                        err_class: ErrorClass::PolicyBlocked,
+                        http_status: 400,
+                        reason: format!(
+                            "invalid estimated_cost_usd for model alias '{}'",
+                            alias.alias
+                        ),
+                    };
+                }
+                Some(v) => v,
+                None => 0.0,
+            };
+            let today = Utc::now().date_naive();
+            let Ok(mut spend_map) = self.daily_spend.lock() else {
+                return ModelRouteDecision::Deny {
+                    err_class: ErrorClass::Internal,
+                    http_status: 503,
+                    reason: "model router spend state unavailable".to_string(),
+                };
+            };
             prune_and_cap_spend_map(&mut spend_map, &alias.alias, today);
             let entry = spend_map.entry(alias.alias.clone()).or_insert((today, 0.0));
             if entry.0 != today {
                 *entry = (today, 0.0);
             }
-            if entry.1 + est_cost > budget + f64::EPSILON
-                || (est_cost == 0.0 && entry.1 >= budget && budget > 0.0)
+            if entry.1 + est_cost > budget + f64::EPSILON || (est_cost == 0.0 && entry.1 >= budget)
             {
                 return ModelRouteDecision::Deny {
                     err_class: ErrorClass::BudgetExceeded,
@@ -216,9 +298,14 @@ impl DefaultAiPipe {
         }
 
         // Commit RPM timestamp now that all checks succeeded
-        if alias.rpm_limit.is_some()
-            && let Ok(mut rpm_map) = self.rpm_windows.lock()
-        {
+        if alias.rpm_limit.is_some() {
+            let Ok(mut rpm_map) = self.rpm_windows.lock() else {
+                return ModelRouteDecision::Deny {
+                    err_class: ErrorClass::Internal,
+                    http_status: 503,
+                    reason: "model router RPM state unavailable".to_string(),
+                };
+            };
             prune_and_cap_rpm_map(&mut rpm_map, &alias.alias, now, window);
             let queue = rpm_map.entry(alias.alias.clone()).or_default();
             queue.push_back(now);
@@ -232,5 +319,80 @@ impl DefaultAiPipe {
             max_output_tokens: alias.max_output_tokens,
             auth_header,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_and_cap_rpm_map_evicts_expired_windows_and_enforces_capacity() {
+        let base = Instant::now();
+        let window = Duration::from_secs(RPM_WINDOW_SECS);
+        let now = base + Duration::from_secs(RPM_WINDOW_SECS + 10);
+
+        let mut map: HashMap<String, VecDeque<Instant>> = HashMap::new();
+        for i in 0..MAX_TRACKED_KEYS {
+            let mut q = VecDeque::new();
+            // First half are expired, second half are still active within the window
+            if i < MAX_TRACKED_KEYS / 2 {
+                q.push_back(base);
+            } else {
+                q.push_back(base + Duration::from_secs(RPM_WINDOW_SECS + 5));
+            }
+            map.insert(format!("alias-{i}"), q);
+        }
+
+        prune_and_cap_rpm_map(&mut map, "incoming-new", now, window);
+        assert!(map.len() < MAX_TRACKED_KEYS);
+        assert!(!map.contains_key("alias-0"));
+        assert!(map.contains_key(&format!("alias-{}", MAX_TRACKED_KEYS - 1)));
+
+        // Fill completely with active entries and verify hard capacity cap eviction
+        map.clear();
+        for i in 0..MAX_TRACKED_KEYS {
+            let mut q = VecDeque::new();
+            q.push_back(
+                base + Duration::from_secs(RPM_WINDOW_SECS) + Duration::from_micros(i as u64 + 1),
+            );
+            map.insert(format!("active-{i}"), q);
+        }
+        prune_and_cap_rpm_map(&mut map, "incoming-overflow", now, window);
+        map.entry("incoming-overflow".to_string())
+            .or_default()
+            .push_back(now);
+        assert!(map.len() <= MAX_TRACKED_KEYS);
+        assert!(!map.contains_key("active-0"));
+    }
+
+    #[test]
+    fn prune_and_cap_spend_map_evicts_stale_dates_and_enforces_capacity() {
+        let today = NaiveDate::from_ymd_opt(2026, 4, 15).unwrap();
+        let yesterday = NaiveDate::from_ymd_opt(2026, 4, 14).unwrap();
+
+        let mut map: HashMap<String, (NaiveDate, f64)> = HashMap::new();
+        for i in 0..MAX_TRACKED_KEYS {
+            let date = if i < MAX_TRACKED_KEYS / 2 {
+                yesterday
+            } else {
+                today
+            };
+            map.insert(format!("alias-{i}"), (date, 1.25));
+        }
+
+        prune_and_cap_spend_map(&mut map, "incoming-new", today);
+        assert!(map.len() < MAX_TRACKED_KEYS);
+        assert!(!map.contains_key("alias-0"));
+        assert!(map.contains_key(&format!("alias-{}", MAX_TRACKED_KEYS - 1)));
+
+        // Fill completely with today's entries and verify hard capacity cap
+        map.clear();
+        for i in 0..MAX_TRACKED_KEYS {
+            map.insert(format!("today-{i}"), (today, 0.5));
+        }
+        prune_and_cap_spend_map(&mut map, "incoming-overflow", today);
+        map.insert("incoming-overflow".to_string(), (today, 0.1));
+        assert!(map.len() <= MAX_TRACKED_KEYS);
     }
 }

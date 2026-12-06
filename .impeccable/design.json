@@ -1,0 +1,471 @@
+{
+  "schemaVersion": 2,
+  "generatedAt": "2026-12-06T11:25:00+08:00",
+  "title": "Design System: VeritasWiki Design System v2.0",
+  "extensions": {
+    "themes": {
+      "crisp-white": {
+        "displayName": "Crisp White Studio (Heptabase × Amp Default Light)",
+        "shell": "#FAFAF8",
+        "canvas": "#F7F7F7",
+        "whiteboard": "#EEEDED",
+        "sheet": "#FFFFFF",
+        "input": "#FCFCFC",
+        "border": "#E6E6E4",
+        "borderStrong": "#D4D4D0",
+        "inkPrimary": "#141414",
+        "inkReading": "#2E2E2E",
+        "inkSecondary": "#595959",
+        "inkMuted": "#666560",
+        "selection": "rgba(75, 155, 230, 0.28)"
+      },
+      "warm-paper": {
+        "displayName": "Warm Paper Editorial (Long-Read Light)",
+        "shell": "#F7F5F0",
+        "canvas": "#F7F5F0",
+        "whiteboard": "#EFECE4",
+        "sheet": "#FCFBF8",
+        "input": "#FCFBF8",
+        "border": "#DFDBD1",
+        "borderStrong": "#C5BFB3",
+        "inkPrimary": "#1F1E1C",
+        "inkReading": "#1F1E1C",
+        "inkSecondary": "#524F49",
+        "inkMuted": "#66625B",
+        "selection": "rgba(75, 155, 230, 0.25)"
+      },
+      "carbon-noir": {
+        "displayName": "Carbon Noir Workbench (Amp × Heptabase Dark)",
+        "shell": "#0B0D0C",
+        "canvas": "#0B0D0C",
+        "whiteboard": "#141615",
+        "sheet": "#191F1C",
+        "input": "#121614",
+        "kuroForest": "#182A1F",
+        "border": "#262D29",
+        "borderStrong": "#39433D",
+        "inkPrimary": "#ECEAE0",
+        "inkReading": "#ECEAE0",
+        "inkSecondary": "#B4B6AA",
+        "inkMuted": "#8E9288",
+        "selection": "rgba(94, 160, 255, 0.28)"
+      }
+    },
+    "colorMeta": {
+      "white-sheet": {
+        "role": "neutral",
+        "displayName": "Heptabase Pure Drafting White",
+        "canonical": "oklch(100% 0 0)",
+        "tonalRamp": [
+          "#141414",
+          "#2E2E2E",
+          "#595959",
+          "#666560",
+          "#ADADAD",
+          "#E6E6E4",
+          "#F7F7F7",
+          "#FFFFFF"
+        ]
+      },
+      "paper-canvas": {
+        "role": "neutral",
+        "displayName": "Warm Editorial Linen",
+        "canonical": "oklch(97.1% 0.008 88)",
+        "tonalRamp": [
+          "#1F1E1C",
+          "#524F49",
+          "#66625B",
+          "#89847B",
+          "#C5BFB3",
+          "#DFDBD1",
+          "#EFECE4",
+          "#F7F5F0"
+        ]
+      },
+      "carbon-canvas": {
+        "role": "neutral",
+        "displayName": "Amp Carbon Obsidian",
+        "canonical": "oklch(15.2% 0.006 155)",
+        "tonalRamp": [
+          "#0B0D0C",
+          "#121614",
+          "#191F1C",
+          "#262D29",
+          "#39433D",
+          "#5E6862",
+          "#B4B6AA",
+          "#ECEAE0"
+        ]
+      },
+      "kuro-forest": {
+        "role": "secondary",
+        "displayName": "Amp Kuro Forest Wash",
+        "canonical": "oklch(26.5% 0.036 152)",
+        "tonalRamp": [
+          "#0C1610",
+          "#132219",
+          "#182A1F",
+          "#233C2D",
+          "#335440",
+          "#557A64",
+          "#98B8A4",
+          "#DCEAE1"
+        ]
+      },
+      "research-blue-light": {
+        "role": "primary",
+        "displayName": "Heptabase Research Blue",
+        "canonical": "oklch(53.4% 0.198 258)",
+        "tonalRamp": [
+          "#0A2252",
+          "#113782",
+          "#164BB0",
+          "#1967D2",
+          "#207DFF",
+          "#5EA0FF",
+          "#A3C8FF",
+          "#DBEAFE"
+        ]
+      },
+      "pine-teal-light": {
+        "role": "primary",
+        "displayName": "Lectio Deep Pine-Teal",
+        "canonical": "oklch(48.8% 0.095 184)",
+        "tonalRamp": [
+          "#04211E",
+          "#073934",
+          "#0A544E",
+          "#0E6F68",
+          "#149288",
+          "#2DD4BF",
+          "#7CEAD9",
+          "#D7FAF4"
+        ]
+      },
+      "amp-ember-dark": {
+        "role": "primary",
+        "displayName": "Amp Burnished Ember",
+        "canonical": "oklch(72.6% 0.165 48)",
+        "tonalRamp": [
+          "#3D1504",
+          "#6B2508",
+          "#95350D",
+          "#B84312",
+          "#DC5E24",
+          "#F6833B",
+          "#FBAD7B",
+          "#FEE3CF"
+        ]
+      }
+    },
+    "whiteboardPastels": {
+      "light": {
+        "yellow": {
+          "card": "#F5EBC8",
+          "section": "hsla(46, 74%, 88%, 0.42)",
+          "border": "hsl(45, 79%, 57%)",
+          "connection": "#E8BC3A"
+        },
+        "red": {
+          "card": "#F5D6D8",
+          "section": "hsla(356, 60%, 90%, 0.42)",
+          "border": "hsl(5, 93%, 70%)",
+          "connection": "#FA776B"
+        },
+        "blue": {
+          "card": "#D1E4EE",
+          "section": "hsla(197, 47%, 88%, 0.42)",
+          "border": "hsl(205, 87%, 64%)",
+          "connection": "#52AFF3"
+        },
+        "green": {
+          "card": "#D7E4D0",
+          "section": "hsla(103, 23%, 86%, 0.42)",
+          "border": "hsl(140, 68%, 52%)",
+          "connection": "#33D86A"
+        },
+        "orange": {
+          "card": "#F5E0CA",
+          "section": "hsla(31, 64%, 88%, 0.42)",
+          "border": "hsl(33, 79%, 57%)",
+          "connection": "#E89B3D"
+        },
+        "purple": {
+          "card": "#DFD8EC",
+          "section": "hsla(264, 26%, 88%, 0.42)",
+          "border": "hsl(268, 97%, 77%)",
+          "connection": "#C28DFD"
+        },
+        "grey": {
+          "card": "#E3E3E3",
+          "section": "rgba(0, 0, 0, 0.04)",
+          "border": "hsl(0, 0%, 68%)",
+          "connection": "#ADADAD"
+        }
+      },
+      "dark": {
+        "yellow": {
+          "card": "#3F3427",
+          "section": "hsla(32, 24%, 20%, 0.55)",
+          "border": "#8A6F32",
+          "connection": "#D1A100"
+        },
+        "red": {
+          "card": "#3B2826",
+          "section": "hsla(9, 22%, 19%, 0.55)",
+          "border": "#8F433E",
+          "connection": "#F87171"
+        },
+        "blue": {
+          "card": "#202E38",
+          "section": "hsla(204, 28%, 17%, 0.55)",
+          "border": "#3A668A",
+          "connection": "#5EA0FF"
+        },
+        "green": {
+          "card": "#26312A",
+          "section": "hsla(144, 12%, 17%, 0.55)",
+          "border": "#3B6E52",
+          "connection": "#34D399"
+        },
+        "orange": {
+          "card": "#3D2E22",
+          "section": "hsla(28, 28%, 19%, 0.55)",
+          "border": "#946233",
+          "connection": "#F6833B"
+        },
+        "purple": {
+          "card": "#31283B",
+          "section": "hsla(270, 19%, 19%, 0.55)",
+          "border": "#6F5394",
+          "connection": "#C084FC"
+        },
+        "grey": {
+          "card": "#242625",
+          "section": "rgba(255, 255, 255, 0.04)",
+          "border": "#484E4A",
+          "connection": "#8E9288"
+        }
+      }
+    },
+    "shadows": [
+      {
+        "name": "hb-card-rest",
+        "value": "0 0 0 1px rgba(0, 0, 0, 0.08), 0 2px 4px rgba(0, 0, 0, 0.05)",
+        "purpose": "Heptabase pure-white seated card whisper contact."
+      },
+      {
+        "name": "hb-card-hover",
+        "value": "0 0 0 1px rgba(0, 0, 0, 0.14), 0 2px 6px rgba(0, 0, 0, 0.07)",
+        "purpose": "Seated card hover crisp border without jump."
+      },
+      {
+        "name": "hb-float-white",
+        "value": "0 0 0 1px rgba(0, 0, 0, 0.06), 0 4px 24px rgba(0, 0, 0, 0.08), inset 0 0.5px 0 hsla(0, 0%, 100%, 0.7)",
+        "purpose": "Lifted Quick-Look card with 0.5px Retina specular highlight."
+      },
+      {
+        "name": "hb-main-modal",
+        "value": "0 0 0 1px hsla(0, 0%, 6%, 0.05), 0 3px 6px hsla(0, 0%, 6%, 0.1), 0 9px 24px hsla(0, 0%, 6%, 0.2)",
+        "purpose": "Elevated modal and Command Palette shadow."
+      },
+      {
+        "name": "hb-focus-halo",
+        "value": "inset 0 0 0 1px var(--accent), 0 0 0 2px color-mix(in srgb, var(--accent) 22%, transparent)",
+        "purpose": "Heptabase crisp dual focus ring."
+      },
+      {
+        "name": "amp-float-dark",
+        "value": "0 4px 14px rgba(0, 0, 0, 0.48), 0 20px 52px rgba(0, 0, 0, 0.56), 0 0 0 1px rgba(236, 234, 224, 0.09), inset 0 1px 0 rgba(236, 234, 224, 0.07)",
+        "purpose": "Carbon Noir elevated floating layer."
+      }
+    ],
+    "motion": [
+      {
+        "name": "dur-instant",
+        "value": "0ms",
+        "purpose": "High-frequency tab switching, filter toggles, whiteboard selection."
+      },
+      {
+        "name": "dur-exit",
+        "value": "120ms",
+        "purpose": "Snappy dismissal of popovers and dialogs."
+      },
+      {
+        "name": "dur-overlay",
+        "value": "175ms",
+        "purpose": "Quick-Look Pin, drawers, modals, dropdowns."
+      },
+      {
+        "name": "ease-amp-snap",
+        "value": "cubic-bezier(0.16, 1, 0.3, 1)",
+        "purpose": "Amp signature snappy deceleration curve."
+      },
+      {
+        "name": "ease-emil",
+        "value": "cubic-bezier(0.23, 1, 0.32, 1)",
+        "purpose": "Fluid drawer & sheet deceleration curve."
+      },
+      {
+        "name": "amp-hold-confirm",
+        "value": "scaleX(var(--hold-progress)) + 2px leading edge + 640ms settle",
+        "purpose": "Replaces destructive confirm modals with tactile hold charge."
+      },
+      {
+        "name": "amp-pending-shimmer",
+        "value": "5.2s ease-in-out skew(-14deg) oklch sheen",
+        "purpose": "Live async/AI progress sheen without spinner clutter."
+      },
+      {
+        "name": "amp-save-pulse",
+        "value": "450ms scale(1 -> 1.18 -> 1)",
+        "purpose": "Silent autosave confirmation pulse."
+      },
+      {
+        "name": "hb-label-scale",
+        "value": "scale(calc(1 / var(--board-zoom, 1)))",
+        "purpose": "Zoom-invariant whiteboard section titles."
+      }
+    ],
+    "breakpoints": [
+      {
+        "name": "mobile-baseline",
+        "value": "390px"
+      },
+      {
+        "name": "sm",
+        "value": "640px"
+      },
+      {
+        "name": "md",
+        "value": "768px"
+      },
+      {
+        "name": "lg",
+        "value": "1024px"
+      },
+      {
+        "name": "desktop-baseline",
+        "value": "1440px"
+      }
+    ],
+    "wikiAccents": {
+      "lectio.wiki": {
+        "light": "#0E6F68",
+        "dark": "#2DD4BF",
+        "onDark": "#04211E",
+        "defaultLightTheme": "crisp-white (warm-paper toggle for long reads)"
+      },
+      "cardo.wiki": {
+        "light": "#1967D2",
+        "dark": "#5EA0FF",
+        "onDark": "#0B0D0C",
+        "defaultLightTheme": "crisp-white"
+      },
+      "clavis.wiki": {
+        "light": "#B84312",
+        "dark": "#F6833B",
+        "onDark": "#0B0D0C",
+        "defaultLightTheme": "crisp-white"
+      },
+      "animus": {
+        "light": "#166534",
+        "dark": "#34D399",
+        "onDark": "#041A0F",
+        "defaultLightTheme": "crisp-white"
+      },
+      "norma": {
+        "light": "#B84312",
+        "dark": "#F6833B",
+        "onDark": "#0B0D0C",
+        "defaultLightTheme": "crisp-white"
+      }
+    }
+  },
+  "components": [
+    {
+      "name": "Amp Ink-First White Primary Button",
+      "kind": "button",
+      "refersTo": "button-ink-white",
+      "description": "High-contrast graphite ink CTA on Crisp White surfaces without loud color clutter.",
+      "html": "<button class=\"ds-amp-ink-btn\">New thread</button>",
+      "css": ".ds-amp-ink-btn { display: inline-flex; align-items: center; justify-content: center; height: 36px; padding: 8px 16px; border: 1px solid transparent; border-radius: 6px; background: #141414; color: #FFFFFF; font-size: 13px; font-weight: 500; cursor: pointer; touch-action: manipulation; transition: background 140ms cubic-bezier(0.16, 1, 0.3, 1), transform 120ms cubic-bezier(0.16, 1, 0.3, 1); } @media (hover: hover) and (pointer: fine) { .ds-amp-ink-btn:hover { background: #292929; } } .ds-amp-ink-btn:active { transform: scale(0.97); } .ds-amp-ink-btn:focus-visible { outline: none; box-shadow: 0 0 0 2px #FAFAF8, 0 0 0 4px #1967D2; }"
+    },
+    {
+      "name": "Heptabase Pure-White Whiteboard Card (Preview Fade)",
+      "kind": "card",
+      "refersTo": "card-white",
+      "description": "Crisp #FFFFFF card on #EEEDED whiteboard with bottom preview dissolve and dual focus ring.",
+      "html": "<article class=\"ds-hb-card\" tabindex=\"0\"><h4 class=\"ds-hb-title\">导航 · 跨区并置</h4><p class=\"ds-hb-body\">把不同文档的摘录平铺在白板上，同时通过 Quick-Look 浮层把正在整理的综合卡置顶实时改写。</p><div class=\"ds-hb-fade\"></div></article>",
+      "css": ".ds-hb-card { position: relative; background: #FFFFFF; color: #2E2E2E; border-radius: 8px; padding: 14px 16px; max-width: 280px; max-height: 120px; overflow: hidden; box-shadow: 0 0 0 1px rgba(0,0,0,0.08), 0 2px 4px rgba(0,0,0,0.05); transition: box-shadow 150ms cubic-bezier(0.23, 1, 0.32, 1); } @media (hover: hover) and (pointer: fine) { .ds-hb-card:hover { box-shadow: 0 0 0 1px rgba(0,0,0,0.14), 0 2px 6px rgba(0,0,0,0.07); } } .ds-hb-card:focus-visible { outline: none; box-shadow: inset 0 0 0 1px #1967D2, 0 0 0 2px rgba(75,155,230,0.22); } .ds-hb-title { font-size: 14px; font-weight: 600; margin: 0 0 6px 0; } .ds-hb-body { font-size: 13px; color: #595959; line-height: 1.55; margin: 0; } .ds-hb-fade { position: absolute; inset-inline: 0; bottom: 0; height: 28px; background: linear-gradient(180deg, hsla(0,0%,100%,0), #FFFFFF); pointer-events: none; }"
+    },
+    {
+      "name": "Detached Quick-Look Action Capsule",
+      "kind": "custom",
+      "refersTo": "topbar-white",
+      "description": "Heptabase outside-top-right floating control strip with × Close N batch dismiss.",
+      "html": "<div class=\"ds-ql-capsule\"><button class=\"ds-ql-btn\">× Close 2</button></div>",
+      "css": ".ds-ql-capsule { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 999px; background: #FFFFFF; color: #2E2E2E; font-size: 12px; font-variant-numeric: tabular-nums; box-shadow: 0 0 0 1px rgba(0,0,0,0.06), 0 4px 16px rgba(0,0,0,0.08), inset 0 0.5px 0 hsla(0,0%,100%,0.7); } .ds-ql-btn { background: transparent; border: none; color: inherit; cursor: pointer; touch-action: manipulation; font-weight: 500; padding: 2px 4px; }"
+    },
+    {
+      "name": "Amp Chip Fade Mask Strip",
+      "kind": "nav",
+      "refersTo": "topbar-white",
+      "description": "Smooth right-edge alpha fade for scrollable tab and metadata strips.",
+      "html": "<div class=\"ds-chip-strip\"><span>LiquidText_B1_English</span><span>·</span><span>Tool for Thought</span><span>·</span><span>Active Reading</span><span>·</span><span>Quick-Look Stack</span></div>",
+      "css": ".ds-chip-strip { display: flex; align-items: center; gap: 8px; overflow-x: auto; white-space: nowrap; max-width: 280px; padding-right: 36px; font-size: 13px; color: #2E2E2E; scrollbar-width: none; mask-image: linear-gradient(to right, black calc(100% - 3rem), rgba(0,0,0,0.7) calc(100% - 2rem), rgba(0,0,0,0.25) calc(100% - 1rem), transparent); }"
+    }
+  ],
+  "narrative": {
+    "northStar": "Pure Drafting Paper × Precision Ink Workbench",
+    "overview": "Unifies Heptabase's Crisp White drafting desk (#FFFFFF cards on #EEEDED whiteboard and #F7F7F7 chrome, 7 pastel card/section/connection tints, zoom-invariant section titles, bottom preview fade, 0.5px specular floats, dual focus halo) with Amp's chalk-white ink-first buttons (#FAFAF8 / #141414), Carbon Noir dark workbench (#0B0D0C + #182A1F Kuro Forest), Hold-to-Confirm charge bar, OKLCH Pending Shimmer, Save-Status Pulse, and Chip Fade Mask across all VeritasWiki repositories.",
+    "keyCharacteristics": [
+      "Three first-class themes: Crisp White Studio (default Light), Warm Paper Editorial, Carbon Noir Workbench (63/63 pairs WCAG AA >= 5.00:1)",
+      "Amp ink-first white buttons (#141414) reserving wiki accents strictly for focus halos, links, and landmark CTAs",
+      "Complete Heptabase 7-color pastel whiteboard card, 40%-alpha section, and curved Bezier connection system",
+      "Zoom-invariant section labels (--label-scale), bottom preview dissolve (--preview-blur), 0.5px Retina specular floats, and detached × Close N Quick-Look capsule",
+      "Amp Hold-to-Confirm, OKLCH Pending Shimmer, Save-Status Pulse, physics Typing Dots, and Chip Fade Mask"
+    ],
+    "rules": [
+      {
+        "name": "The Crisp White Separation Rule",
+        "body": "Stage #FFFFFF cards on #F7F7F7 chrome or #EEEDED drafting canvas with 1px hairline separation.",
+        "section": "colors"
+      },
+      {
+        "name": "The Amp Ink-First Light Rule",
+        "body": "Default routine white-theme primary actions to #141414 graphite ink; keep chromatic accent <= 10%.",
+        "section": "colors"
+      },
+      {
+        "name": "The One Voice Per Wiki Rule",
+        "body": "Never mix two sibling wiki accents on one screen.",
+        "section": "colors"
+      },
+      {
+        "name": "The Zero Weight-Shift Rule",
+        "body": "Hover, focus, active, and selected states never mutate font-weight.",
+        "section": "typography"
+      },
+      {
+        "name": "The Earned Elevation & 0.5px Specular Rule",
+        "body": "Static panes stay flat; lifted white sheets carry dual shadows + 0.5px Retina top specular highlight.",
+        "section": "elevation"
+      }
+    ],
+    "dos": [
+      "Support Crisp White Studio (default), Warm Paper Editorial, and Carbon Noir Workbench via semantic tokens.",
+      "Use #FFFFFF cards on #EEEDED whiteboard / #F7F7F7 chrome paired with #141414 ink buttons in Crisp White.",
+      "Implement zoom-invariant section titles, bottom preview fade, 0.5px specular floats, and dual focus halos.",
+      "Use Amp Hold-to-Confirm, Save-Status Pulse, OKLCH Pending Shimmer, and Chip Fade Mask.",
+      "Audit every UI milestone via 2x DPR screenshots across all 3 themes, 1440px+390px, and break-ui with Gemini 4 Neon xhigh."
+    ],
+    "donts": [
+      "Don't collapse Crisp White mode into muddy beige or drop pure white cards onto pure white canvas unbordered.",
+      "Don't spray saturated brand color over every toolbar button in light mode.",
+      "Don't use ALL-CAPS kickers, decorative 01/02 numbers, metadata pill soup, nested card cages, !important, or transition: all.",
+      "Don't use 100vh, unguarded touch hover rules, or <44x44px mobile tap targets.",
+      "Don't delegate visual direction or blind UI review to low-tier fast models."
+    ]
+  }
+}

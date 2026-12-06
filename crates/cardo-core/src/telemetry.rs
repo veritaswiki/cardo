@@ -314,7 +314,7 @@ pub fn parse_df_all_mounts(stdout: &str) -> Vec<DfStat> {
         };
         rows.push(DfStat {
             filesystem: cols[0].to_string(),
-            mount: cols[5..].join(" "),
+            mount: cols.get(5..).unwrap_or_default().join(" "),
             total_gib: round1(total_b / BYTES_PER_GIB),
             used_gib: round1(used_b / BYTES_PER_GIB),
             avail_gib: round1(avail_b / BYTES_PER_GIB),
@@ -372,11 +372,7 @@ pub fn parse_systemctl_list_units(stdout: &str) -> Vec<SystemctlUnitRow> {
             load_state: cols[1].to_string(),
             active_state: cols[2].to_string(),
             sub_state: cols[3].to_string(),
-            description: if cols.len() > 4 {
-                cols[4..].join(" ")
-            } else {
-                String::new()
-            },
+            description: cols.get(4..).unwrap_or_default().join(" "),
         });
     }
     rows

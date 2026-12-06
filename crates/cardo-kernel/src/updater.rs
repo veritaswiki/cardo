@@ -136,7 +136,7 @@ fn load_or_generate_signing_key(path: Option<&Path>) -> Result<(SigningKey, Stri
     let Some(key_path) = path else {
         return Ok(generate_ed25519_keypair());
     };
-    let raw = std::fs::read(key_path)
+    let raw = std::fs::read(key_path) // ASYNC-SYNC-OK: sync CLI-only path
         .with_context(|| format!("failed reading signing key file {}", key_path.display()))?;
     let seed: [u8; 32] = if raw.len() == 32 {
         raw.try_into()
@@ -160,14 +160,15 @@ pub fn pack_signed_release(params: &PackReleaseParams) -> Result<PackReleaseOutp
     let (signing_key, pubkey_hex) =
         load_or_generate_signing_key(params.signing_key_file.as_deref())?;
 
-    std::fs::create_dir_all(&params.out_dir).with_context(|| {
-        format!(
-            "failed creating output directory {}",
-            params.out_dir.display()
-        )
-    })?;
+    std::fs::create_dir_all(&params.out_dir) // ASYNC-SYNC-OK: sync CLI-only path
+        .with_context(|| {
+            format!(
+                "failed creating output directory {}",
+                params.out_dir.display()
+            )
+        })?;
 
-    let new_bytes = std::fs::read(&params.new_bin)
+    let new_bytes = std::fs::read(&params.new_bin) // ASYNC-SYNC-OK: sync CLI-only path
         .with_context(|| format!("failed reading new binary {}", params.new_bin.display()))?;
     if new_bytes.is_empty() || new_bytes.len() as u64 > MAX_BINARY_BYTES {
         bail!(
@@ -178,12 +179,12 @@ pub fn pack_signed_release(params: &PackReleaseParams) -> Result<PackReleaseOutp
 
     let asset_name = format!("{}-{}", params.component, params.platform);
     let out_bin = params.out_dir.join(&asset_name);
-    std::fs::write(&out_bin, &new_bytes)
+    std::fs::write(&out_bin, &new_bytes) // ASYNC-SYNC-OK: sync CLI-only path
         .with_context(|| format!("failed writing {}", out_bin.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&out_bin, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&out_bin, std::fs::Permissions::from_mode(0o755)); // ASYNC-SYNC-OK: sync CLI-only path
     }
 
     let to_sha256 = sha256_hex(&new_bytes);
@@ -202,7 +203,7 @@ pub fn pack_signed_release(params: &PackReleaseParams) -> Result<PackReleaseOutp
 
     let mut deltas = Vec::new();
     if let Some(ref old_path) = params.old_bin {
-        let old_bytes = std::fs::read(old_path)
+        let old_bytes = std::fs::read(old_path) // ASYNC-SYNC-OK: sync CLI-only path
             .with_context(|| format!("failed reading old binary {}", old_path.display()))?;
         let from_sha256 = sha256_hex(&old_bytes);
         if from_sha256 != to_sha256 {
@@ -227,7 +228,7 @@ pub fn pack_signed_release(params: &PackReleaseParams) -> Result<PackReleaseOutp
 
             let delta_name = format!("{}-{}.delta", params.component, params.platform);
             let delta_path = params.out_dir.join(&delta_name);
-            std::fs::write(&delta_path, &patch_bytes)
+            std::fs::write(&delta_path, &patch_bytes) // ASYNC-SYNC-OK: sync CLI-only path
                 .with_context(|| format!("failed writing delta {}", delta_path.display()))?;
             checksum_rows.push((patch_sha256.clone(), delta_name.clone()));
 
@@ -262,7 +263,7 @@ pub fn pack_signed_release(params: &PackReleaseParams) -> Result<PackReleaseOutp
 
     let manifest_path = params.out_dir.join(MANIFEST_ASSET_NAME);
     if params.merge && manifest_path.exists() {
-        let existing_bytes = std::fs::read(&manifest_path)
+        let existing_bytes = std::fs::read(&manifest_path) // ASYNC-SYNC-OK: sync CLI-only path
             .with_context(|| format!("failed reading existing {}", manifest_path.display()))?;
         let existing: SignedReleaseManifest = serde_json::from_slice(&existing_bytes)
             .context("failed parsing existing release-manifest.json for merge")?;
@@ -271,7 +272,7 @@ pub fn pack_signed_release(params: &PackReleaseParams) -> Result<PackReleaseOutp
 
     let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
     let manifest_sha = sha256_hex(&manifest_bytes);
-    std::fs::write(&manifest_path, &manifest_bytes)
+    std::fs::write(&manifest_path, &manifest_bytes) // ASYNC-SYNC-OK: sync CLI-only path
         .context("failed writing release-manifest.json")?;
 
     let mut checksum_map = std::collections::BTreeMap::<String, String>::new();
@@ -293,13 +294,11 @@ pub fn pack_signed_release(params: &PackReleaseParams) -> Result<PackReleaseOutp
         sums.push_str(name);
         sums.push('\n');
     }
-    std::fs::write(params.out_dir.join(SHA256SUMS_ASSET_NAME), sums)
+    std::fs::write(params.out_dir.join(SHA256SUMS_ASSET_NAME), sums) // ASYNC-SYNC-OK: sync CLI-only path
         .context("failed writing SHA256SUMS")?;
-    std::fs::write(
-        params.out_dir.join("publisher.pub.hex"),
-        format!("{pubkey_hex}\n"),
-    )
-    .context("failed writing publisher.pub.hex")?;
+    let pubkey_path = params.out_dir.join("publisher.pub.hex");
+    std::fs::write(&pubkey_path, format!("{pubkey_hex}\n")) // ASYNC-SYNC-OK: sync CLI-only path
+        .context("failed writing publisher.pub.hex")?;
 
     Ok(PackReleaseOutput {
         manifest,
@@ -314,7 +313,7 @@ pub fn verify_module_manifest_file(
     pubkey_hex: &str,
     artifact_path: Option<&Path>,
 ) -> Result<ModuleManifest> {
-    let raw = std::fs::read_to_string(manifest_path)
+    let raw = std::fs::read_to_string(manifest_path) // ASYNC-SYNC-OK: sync CLI-only path
         .with_context(|| format!("failed reading manifest {}", manifest_path.display()))?;
     let manifest: ModuleManifest = if raw.trim_start().starts_with('{') {
         serde_json::from_str(&raw).context("failed parsing JSON module manifest")?

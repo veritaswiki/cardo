@@ -4,7 +4,7 @@
  * 本页提供极简三筛选统一脱敏流与网关脉冲归因标签，并支持一键导出脱敏诊断快照交给任意 Agent 排障。
  */
 
-import { useCallback, useEffect, useMemo, useState } from "preact/hooks";
+import { useCallback, useEffect, useMemo, useRef, useState } from "preact/hooks";
 import {
   CACHE_KEYS,
   diagnosticSnapshotFilename,
@@ -277,20 +277,55 @@ export function LogsView({
     },
   );
 
+  const mountedRef = useRef<boolean>(false);
+  const exportCtrlRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      exportCtrlRef.current?.abort();
+      exportCtrlRef.current = null;
+    };
+  }, []);
+
   const handleExportDiagnostics = useCallback(async () => {
+    exportCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    exportCtrlRef.current = ctrl;
+
     setExporting(true);
     setExportError(null);
     try {
-      const res = await fetchDiagnostics();
+      const res = await fetchDiagnostics(ctrl.signal);
+      if (
+        !mountedRef.current ||
+        ctrl.signal.aborted ||
+        exportCtrlRef.current !== ctrl
+      ) {
+        return;
+      }
       setDiagnosticBundle(res.data);
     } catch (err) {
+      if (
+        !mountedRef.current ||
+        ctrl.signal.aborted ||
+        exportCtrlRef.current !== ctrl
+      ) {
+        return;
+      }
       setExportError(
         err instanceof Error
           ? err.message
           : "Failed to fetch diagnostic snapshot",
       );
     } finally {
-      setExporting(false);
+      if (exportCtrlRef.current === ctrl) {
+        exportCtrlRef.current = null;
+        if (mountedRef.current) {
+          setExporting(false);
+        }
+      }
     }
   }, []);
 

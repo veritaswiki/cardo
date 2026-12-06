@@ -59,7 +59,8 @@ pub fn build_upstream_auth_header(
 pub fn normalize_route_path_str(raw: &str) -> &str {
     let trimmed = raw.trim();
     if trimmed.len() > 1 {
-        trimmed.trim_end_matches('/')
+        let stripped = trimmed.trim_end_matches('/');
+        if stripped.is_empty() { "/" } else { stripped }
     } else {
         trimmed
     }
@@ -79,9 +80,9 @@ pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     if norm_prefix == "/" {
         return norm_path.starts_with('/');
     }
-    norm_path == norm_prefix
-        || (norm_path.starts_with(norm_prefix)
-            && norm_path.as_bytes().get(norm_prefix.len()) == Some(&b'/'))
+    norm_path
+        .strip_prefix(norm_prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// Resolves a configured path relative to `data_dir`, mapping `./data/...` and `data/...`

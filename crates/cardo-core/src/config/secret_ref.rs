@@ -177,11 +177,10 @@ fn extract_secret_from_content(
 }
 
 fn strip_matching_quotes(val: &str) -> &str {
-    if val.len() >= 2
-        && ((val.starts_with('"') && val.ends_with('"'))
-            || (val.starts_with('\'') && val.ends_with('\'')))
-    {
-        &val[1..val.len() - 1]
+    if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        inner
+    } else if let Some(inner) = val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        inner
     } else {
         val
     }

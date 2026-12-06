@@ -4,23 +4,15 @@
  * 或上游模型变更触发 404 雪崩；同时提供 30 秒脱敏接入片段与可 Dry-Run / 回滚的 Cardo MCP 控制面。
  */
 
-import { useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import {
   CACHE_KEYS,
-  CardoApiError,
   fetchAiConnect,
-  postControlApply,
-  postControlPlan,
   postControlRollback,
 } from "../api/client.ts";
-import { Drawer } from "../components/Drawer.tsx";
-import {
-  CheckIcon,
-  CopyIcon,
-  DiffIcon,
-  LockIcon,
-  UndoIcon,
-} from "../components/Icons.tsx";
+import { AiConnectPlanDrawer, planSeverity, planStatusTone } from "../components/AiConnectPlanDrawer.tsx";
+import { AiConnectSnippetsPane } from "../components/AiConnectSnippetsPane.tsx";
+import { DiffIcon, LockIcon, UndoIcon } from "../components/Icons.tsx";
 import {
   Badge,
   EmptyState,
@@ -35,7 +27,6 @@ import {
 import {
   formatBytes,
   formatContextWindow,
-  formatDiffValue,
   formatRelativeTime,
   formatShortSha,
   healthTone,
@@ -44,22 +35,12 @@ import { useCopyFeedback } from "../lib/useCopyFeedback.ts";
 import { invalidateResourceCache, useResource } from "../lib/useResource.ts";
 import type {
   AiConnectSnapshot,
-  ApplyReceipt,
-  PlanReceipt,
   RollbackReceipt,
-  Severity,
 } from "../types/cardo.ts";
 
 export interface AiConnectViewProps {
   refreshSeq: number;
 }
-
-const SAMPLE_PLAN_PLACEHOLDER = `# Paste proposed cardo.yaml to run schema, conflict, and diff dry-run
-version: 1
-server:
-  bind_host: "127.0.0.1"
-  port: 18080
-`;
 
 const MCP_COLS = [
   "Profile & Path",
@@ -78,225 +59,6 @@ const MODEL_COLS = [
 ];
 const PLAN_COLS = ["Plan", "Status", "Diff", "SHA / Time"];
 
-function isApplyReceipt(value: unknown): value is ApplyReceipt {
-  if (typeof value !== "object" || value === null) return false;
-  const c = value as Record<string, unknown>;
-  return (
-    typeof c.plan_id === "string" &&
-    typeof c.applied_at === "string" &&
-    typeof c.old_sha256 === "string" &&
-    typeof c.new_sha256 === "string" &&
-    typeof c.rolled_back_on_error === "boolean"
-  );
-}
-
-function planStatusTone(status: string): "ok" | "accent" | "warn" | "muted" {
-  if (status === "applied") return "ok";
-  if (status === "pending") return "accent";
-  return status === "expired" ? "warn" : "muted";
-}
-
-function planSeverity(status: string): Severity {
-  return status === "applied" ? "ok" : status === "expired" ? "warn" : "unknown";
-}
-
-function PlanDiffDrawer({
-  onClose,
-  onApplied,
-}: {
-  onClose: () => void;
-  onApplied: (receipt: ApplyReceipt) => void;
-}) {
-  const [yamlText, setYamlText] = useState("");
-  const [planning, setPlanning] = useState(false);
-  const [applying, setApplying] = useState(false);
-  const [drawerError, setDrawerError] = useState<string | null>(null);
-  const [planReceipt, setPlanReceipt] = useState<PlanReceipt | null>(null);
-  const [applyReceipt, setApplyReceipt] = useState<ApplyReceipt | null>(null);
-
-  async function handlePlan() {
-    if (!yamlText.trim()) {
-      setDrawerError("Provide YAML configuration content before running a dry-run plan.");
-      return;
-    }
-    setPlanning(true);
-    setDrawerError(null);
-    setApplyReceipt(null);
-    try {
-      const res = await postControlPlan(yamlText);
-      setPlanReceipt(res.data);
-    } catch (err) {
-      setPlanReceipt(null);
-      setDrawerError(err instanceof Error ? err.message : "Plan dry-run failed");
-    } finally {
-      setPlanning(false);
-    }
-  }
-
-  async function handleApply() {
-    if (!planReceipt || !planReceipt.diff.valid) return;
-    setApplying(true);
-    setDrawerError(null);
-    try {
-      const res = await postControlApply(planReceipt.plan_id);
-      setApplyReceipt(res.data);
-      invalidateResourceCache();
-      onApplied(res.data);
-    } catch (err) {
-      if (err instanceof CardoApiError && isApplyReceipt(err.data)) {
-        setApplyReceipt(err.data);
-        setDrawerError(err.message);
-        invalidateResourceCache();
-        onApplied(err.data);
-      } else {
-        setDrawerError(err instanceof Error ? err.message : "Apply plan failed");
-      }
-    } finally {
-      setApplying(false);
-    }
-  }
-
-  const diffRows = planReceipt
-    ? [
-        ...planReceipt.diff.added.map((e, i) => ({
-          k: `a-${i}`,
-          cls: "diff-add",
-          sign: "+",
-          text: `${e.path} = ${formatDiffValue(e.value)}`,
-        })),
-        ...planReceipt.diff.changed.map((c, i) => ({
-          k: `c-${i}`,
-          cls: "diff-chg",
-          sign: "~",
-          text: `${c.path}: ${formatDiffValue(c.before)} → ${formatDiffValue(c.after)}`,
-        })),
-        ...planReceipt.diff.removed.map((e, i) => ({
-          k: `r-${i}`,
-          cls: "diff-rem",
-          sign: "-",
-          text: `${e.path} = ${formatDiffValue(e.value)}`,
-        })),
-      ]
-    : [];
-
-  return (
-    <Drawer
-      title="Declarative Config Plan / Dry-Run"
-      subtitle="POST /api/control/plan → review diff → POST /api/control/apply"
-      width="wide"
-      closeLabel="Close plan drawer"
-      entity="plan"
-      entityId={planReceipt?.plan_id}
-      onClose={onClose}
-    >
-      {drawerError ? <InlineErrorBanner message={drawerError} /> : null}
-
-      {applyReceipt ? (
-        <InlineBanner
-          tone={applyReceipt.rolled_back_on_error ? "warn" : "ok"}
-          role="status"
-        >
-          <span class="mono num">
-            {applyReceipt.rolled_back_on_error
-              ? `Self-check failed; auto-rolled back ${applyReceipt.plan_id} (${formatShortSha(applyReceipt.old_sha256)})`
-              : `Applied ${applyReceipt.plan_id} (${formatShortSha(applyReceipt.old_sha256)} → ${formatShortSha(applyReceipt.new_sha256)})`}
-          </span>
-        </InlineBanner>
-      ) : null}
-
-      <section class="section-block">
-        <label htmlFor="cardo-plan-yaml" class="section-eyebrow">
-          Proposed YAML (zero plaintext secrets; use env: / file: references)
-        </label>
-        <textarea
-          id="cardo-plan-yaml"
-          class="yaml-textarea"
-          value={yamlText}
-          onInput={(e) => setYamlText(e.currentTarget.value)}
-          placeholder={SAMPLE_PLAN_PLACEHOLDER}
-          spellcheck={false}
-        />
-        <div class="section-actions">
-          <button
-            type="button"
-            class="btn btn-primary"
-            onClick={() => void handlePlan()}
-            disabled={planning || applying}
-          >
-            <DiffIcon size={14} />
-            {planning ? "Validating..." : "Run Dry-Run Plan"}
-          </button>
-          {planReceipt ? (
-            <button
-              type="button"
-              class="btn mono num"
-              onClick={() => void handleApply()}
-              disabled={!planReceipt.diff.valid || applying || Boolean(applyReceipt)}
-            >
-              {applying ? "Applying..." : `Apply Plan (${planReceipt.plan_id})`}
-            </button>
-          ) : null}
-        </div>
-      </section>
-
-      {planReceipt ? (
-        <section class="section-block">
-          <SectionHeader
-            title="Dry-Run Diff"
-            badge={
-              <Badge tone={planReceipt.diff.valid ? "ok" : "crit"}>
-                {planReceipt.diff.valid ? "Valid" : "Blocked"}
-              </Badge>
-            }
-            actions={
-              <span class="cell-sub mono num">
-                {formatShortSha(planReceipt.diff.old_sha256)} →{" "}
-                {formatShortSha(planReceipt.proposed_sha256)}
-              </span>
-            }
-          />
-
-          {planReceipt.diff.errors.length > 0 ? (
-            <InlineBanner tone="crit" role="alert">
-              <div class="cell-stack">
-                {planReceipt.diff.errors.map((e, idx) => (
-                  <span key={idx} class="mono">
-                    {e}
-                  </span>
-                ))}
-              </div>
-            </InlineBanner>
-          ) : null}
-
-          {planReceipt.diff.warnings.length > 0 ? (
-            <InlineBanner tone="warn" role="status">
-              <div class="cell-stack">
-                {planReceipt.diff.warnings.map((w, idx) => (
-                  <span key={idx} class="mono">
-                    Warning: {w}
-                  </span>
-                ))}
-              </div>
-            </InlineBanner>
-          ) : null}
-
-          {diffRows.length === 0 ? (
-            <EmptyState text="No structural diff between active configuration and proposed YAML." />
-          ) : (
-            <div class="diff-list">
-              {diffRows.map((row) => (
-                <div key={row.k} class={`diff-row ${row.cls}`}>
-                  <span class="diff-sign">{row.sign}</span>
-                  <span>{row.text}</span>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-      ) : null}
-    </Drawer>
-  );
-}
 
 export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
   const [activeClient, setActiveClient] = useState<string>("");
@@ -325,11 +87,33 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
     },
   );
 
+  const mountedRef = useRef<boolean>(false);
+  const rollbackCtrlRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      rollbackCtrlRef.current?.abort();
+      rollbackCtrlRef.current = null;
+    };
+  }, []);
+
   async function handleRollback() {
+    if (rollbackCtrlRef.current) return;
+    const ctrl = new AbortController();
+    rollbackCtrlRef.current = ctrl;
     setRollingBack(true);
     setActionError(null);
     try {
-      const res = await postControlRollback();
+      const res = await postControlRollback(ctrl.signal);
+      if (
+        !mountedRef.current ||
+        ctrl.signal.aborted ||
+        rollbackCtrlRef.current !== ctrl
+      ) {
+        return;
+      }
       const receipt: RollbackReceipt = res.data;
       setConfirmRollback(false);
       setControlNotice({
@@ -339,9 +123,21 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
       invalidateResourceCache();
       reload();
     } catch (err) {
+      if (
+        !mountedRef.current ||
+        ctrl.signal.aborted ||
+        rollbackCtrlRef.current !== ctrl
+      ) {
+        return;
+      }
       setActionError(err instanceof Error ? err.message : "Rollback failed");
     } finally {
-      setRollingBack(false);
+      if (rollbackCtrlRef.current === ctrl) {
+        rollbackCtrlRef.current = null;
+        if (mountedRef.current) {
+          setRollingBack(false);
+        }
+      }
     }
   }
 
@@ -642,85 +438,13 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
         <SectionHeader title="30-Second Client Setup & Cardo MCP Control" />
 
         <div class="split-surface">
-          <div class="split-pane">
-            <div class="pane-head">
-              <h3 class="pane-title">Sanitized Client Snippets</h3>
-              {activeSnippet ? (
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  onClick={() =>
-                    void copy(activeSnippet.snippet, activeSnippet.client)
-                  }
-                >
-                  {copiedKey === activeSnippet.client ? (
-                    <>
-                      <CheckIcon size={13} />
-                      Copied
-                    </>
-                  ) : (
-                    <>
-                      <CopyIcon size={13} />
-                      Copy Snippet
-                    </>
-                  )}
-                </button>
-              ) : null}
-            </div>
-
-            {snapshot.client_snippets.length === 0 ? (
-              <EmptyState text="No client snippets returned by Cardo." />
-            ) : (
-              <>
-                <div
-                  class="client-tab-strip"
-                  role="group"
-                  aria-label="Client configuration snippets"
-                >
-                  {snapshot.client_snippets.map((bundle) => {
-                    const isActive = bundle.client === activeSnippet?.client;
-                    return (
-                      <button
-                        key={bundle.client}
-                        type="button"
-                        aria-pressed={isActive}
-                        class={`client-tab${isActive ? " client-tab-active" : ""}`}
-                        onClick={() => setActiveClient(bundle.client)}
-                      >
-                        {bundle.label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {activeSnippet ? (
-                  <>
-                    <div class="cell-inline">
-                      <MetaText tone="accent" mono>
-                        {activeSnippet.transport}
-                      </MetaText>
-                      <span class="cell-sub" aria-hidden="true">
-                        ·
-                      </span>
-                      <span class="cell-sub mono">
-                        {activeSnippet.endpoint_url}
-                      </span>
-                    </div>
-                    <pre class="code-block">
-                      <code>{activeSnippet.snippet}</code>
-                    </pre>
-                    {activeSnippet.notes.length > 0 ? (
-                      <ul class="notes-list">
-                        {activeSnippet.notes.map((note, idx) => (
-                          <li key={idx}>{note}</li>
-                        ))}
-                      </ul>
-                    ) : null}
-                  </>
-                ) : null}
-              </>
-            )}
-          </div>
+          <AiConnectSnippetsPane
+            snippets={snapshot.client_snippets}
+            activeSnippet={activeSnippet}
+            copiedKey={copiedKey}
+            onSelectClient={setActiveClient}
+            onCopy={copy}
+          />
 
           <div class="split-pane">
             <div class="pane-head">
@@ -839,7 +563,7 @@ export function AiConnectView({ refreshSeq }: AiConnectViewProps) {
       </section>
 
       {planOpen ? (
-        <PlanDiffDrawer
+        <AiConnectPlanDrawer
           onClose={() => setPlanOpen(false)}
           onApplied={(receipt) => {
             setControlNotice(

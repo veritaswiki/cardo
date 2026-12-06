@@ -9,6 +9,80 @@
  */
 
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+
+const DEFAULT_MAX_PROD_LOC = 650;
+// Monotonic LOC ratchet: legacy files above 650 LOC are pinned at their current
+// line count and may only shrink. All newly created or modularized files must stay <= 650 LOC.
+const LEGACY_LOC_RATCHET = {};
+
+function walkFiles(dir, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.name === "node_modules" || entry.name === "dist" || entry.name === "target" || entry.name.startsWith(".")) {
+      continue;
+    }
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkFiles(full, out);
+    } else if (entry.isFile()) {
+      out.push(full);
+    }
+  }
+  return out;
+}
+
+function countRustProdLoc(content) {
+  const lines = content.replace(/\r?\n$/, "").split(/\r?\n/);
+  let count = 0;
+  for (const line of lines) {
+    if (/^\s*#\[cfg\(test\)\]/.test(line)) break;
+    count += 1;
+  }
+  return count;
+}
+
+function runLocRatchetScan(rootDir) {
+  const violations = [];
+  let checked = 0;
+
+  for (const full of walkFiles(path.join(rootDir, "crates"))) {
+    if (!full.endsWith(".rs")) continue;
+    const rel = path.relative(rootDir, full).split(path.sep).join("/");
+    const base = path.basename(full);
+    if (
+      rel.includes("/tests/") ||
+      rel.includes("/benches/") ||
+      rel.includes("/examples/") ||
+      base === "tests.rs" ||
+      base === "build.rs" ||
+      base.endsWith("_test.rs") ||
+      base.endsWith("_tests.rs")
+    ) {
+      continue;
+    }
+    checked += 1;
+    const loc = countRustProdLoc(fs.readFileSync(full, "utf8"));
+    const cap = LEGACY_LOC_RATCHET[rel] ?? DEFAULT_MAX_PROD_LOC;
+    if (loc > cap) {
+      violations.push(`LOC ratchet violation: ${rel} has ${loc} prod lines (max ${cap})`);
+    }
+  }
+
+  for (const full of walkFiles(path.join(rootDir, "web", "src"))) {
+    if (!full.endsWith(".ts") && !full.endsWith(".tsx")) continue;
+    const rel = path.relative(rootDir, full).split(path.sep).join("/");
+    checked += 1;
+    const loc = fs.readFileSync(full, "utf8").replace(/\r?\n$/, "").split(/\r?\n/).length;
+    const cap = LEGACY_LOC_RATCHET[rel] ?? DEFAULT_MAX_PROD_LOC;
+    if (loc > cap) {
+      violations.push(`LOC ratchet violation: ${rel} has ${loc} lines (max ${cap})`);
+    }
+  }
+
+  return { violations, checked };
+}
+
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runStaticGovernanceScan } from "./e2e/static-scan.mjs";
@@ -49,6 +123,8 @@ function runStaticGate(requireDistFresh) {
     rootDir: REPO_ROOT,
     requireDistFresh,
   });
+  const locRatchet = runLocRatchetScan(REPO_ROOT);
+  findings.push(...locRatchet.violations);
   const elapsed = ((Date.now() - started) / 1000).toFixed(2);
 
   if (findings.length > 0) {
@@ -65,7 +141,7 @@ function runStaticGate(requireDistFresh) {
       ? `web/dist present but stale (${stats.distReason})`
       : "web/dist not built yet";
   console.log(
-    `[PASS] Static governance scan: 0 leaks/violations across ${stats.scannedFiles} repo files; ${distNote} (${elapsed}s)`,
+    `[PASS] Static governance scan: 0 leaks/violations across ${stats.scannedFiles} repo files (LOC ratchet: ${locRatchet.checked} prod files OK); ${distNote} (${elapsed}s)`,
   );
 }
 

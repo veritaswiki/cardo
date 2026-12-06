@@ -1,0 +1,540 @@
+//! Core Virtual MCP proxy forwarding pipeline: auth, policy inspection,
+//! upstream HTTP/SSE execution, budget enforcement, and telemetry pulse emission.
+
+use super::{build_upstream_headers, build_upstream_url};
+use crate::http_util::{
+    PulseParams, api_err, auth_error_response, build_resource_uri, emit_workspace_pulse,
+    headers_to_btreemap, overloaded_503_response, read_body_bounded, scrub_text,
+};
+use crate::proxy::{
+    BodyReadError, MAX_NON_STREAM_RESPONSE_BYTES, SseMode, SseStreamSpec, contains_ascii_ci,
+    copy_safe_response_headers, read_non_stream_body_with_timeout, select_upstream_client,
+    starts_with_ascii_ci, stream_sse_response,
+};
+use crate::state::{KernelState, RuntimeState};
+use crate::tenant::{TenantRuntime, TenantTokenEntry};
+use axum::Json;
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::header::HeaderValue;
+use axum::http::{Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use cardo_core::config::McpProfileConfig;
+use cardo_core::model::{ErrorClass, Severity, StreamKind};
+use cardo_core::module::{AiPipeSlot, AuthRequest, McpInspectDecision};
+use cardo_core::redact::redact_json_value;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub(super) async fn handle_mcp_proxy_inner(
+    state: Arc<KernelState>,
+    rt: Arc<RuntimeState>,
+    tenant: Option<Arc<TenantRuntime>>,
+    token: Option<TenantTokenEntry>,
+    profile: McpProfileConfig,
+    norm_path: String,
+    req: Request,
+) -> Response {
+    let started = Instant::now();
+    let req_id = uuid::Uuid::new_v4().simple().to_string();
+    let method = req.method().clone();
+    let pulse_source = format!("ai_pipe:{}", profile.id);
+    let workspace_id = tenant.as_ref().map(|t| t.workspace_id.clone());
+    let used_token_id = token.as_ref().map(|t| t.token_id.clone());
+
+    if !matches!(method, Method::POST | Method::GET | Method::DELETE) {
+        let mut resp = api_err(
+            &rt,
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            ErrorClass::PolicyBlocked,
+            "only GET, POST, DELETE are permitted for MCP endpoints",
+        );
+        resp.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("GET, POST, DELETE"));
+        return resp;
+    }
+
+    let req_headers_map = headers_to_btreemap(req.headers());
+
+    // 1. Global IdentitySlot authentication (only for global non-tenant profiles).
+    if tenant.is_none() && !profile.auth_scheme.is_anonymous() {
+        let auth_req = AuthRequest {
+            method: method.as_str().to_string(),
+            path: norm_path.clone(),
+            authorization: req_headers_map.get("authorization").cloned(),
+            headers: req_headers_map.clone(),
+            required_scheme: Some(profile.auth_scheme),
+            resource_uri: Some(build_resource_uri(&rt, req.headers(), &norm_path)),
+        };
+        if let Err(auth_err) = rt.modules.identity().authenticate(&auth_req).await {
+            let summary = format!("{method} {norm_path} auth denied");
+            emit_workspace_pulse(
+                &state,
+                workspace_id,
+                used_token_id,
+                PulseParams {
+                    req_id: Some(req_id),
+                    source: pulse_source,
+                    endpoint_id: Some(profile.upstream_id.clone()),
+                    kind: StreamKind::GatewayPulse,
+                    severity: Severity::Warn,
+                    status: Some(auth_err.http_status()),
+                    err_class: ErrorClass::AuthDenied,
+                    ttft_ms: None,
+                    total_ms: Some(started.elapsed().as_millis() as u64),
+                    bytes: None,
+                    summary: &summary,
+                },
+            );
+            return auth_error_response(&rt, &auth_err);
+        }
+    }
+
+    // 2. Bounded Yang-plane inflight limiter + active_streams RAII tracking.
+    let Some(stream_guard) = state.try_acquire_stream_guard(&rt) else {
+        let summary = format!("{method} {norm_path} overloaded (max_inflight_streams reached)");
+        emit_workspace_pulse(
+            &state,
+            workspace_id,
+            used_token_id,
+            PulseParams {
+                req_id: Some(req_id),
+                source: pulse_source,
+                endpoint_id: Some(profile.upstream_id.clone()),
+                kind: StreamKind::GatewayPulse,
+                severity: Severity::Warn,
+                status: Some(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
+                err_class: ErrorClass::RateLimited,
+                ttft_ms: None,
+                total_ms: Some(started.elapsed().as_millis() as u64),
+                bytes: None,
+                summary: &summary,
+            },
+        );
+        return overloaded_503_response(&rt);
+    };
+
+    // 3. Collect dynamically bounded request body.
+    let (parts, body) = req.into_parts();
+    let raw_body = match read_body_bounded(&rt, &parts.headers, body).await {
+        Ok(b) => b,
+        Err(resp) => {
+            let summary = format!("{method} {norm_path} request body exceeds limit");
+            emit_workspace_pulse(
+                &state,
+                workspace_id,
+                used_token_id,
+                PulseParams {
+                    req_id: Some(req_id),
+                    source: pulse_source,
+                    endpoint_id: Some(profile.upstream_id.clone()),
+                    kind: StreamKind::GatewayPulse,
+                    severity: Severity::Warn,
+                    status: Some(StatusCode::PAYLOAD_TOO_LARGE.as_u16()),
+                    err_class: ErrorClass::PolicyBlocked,
+                    ttft_ms: None,
+                    total_ms: Some(started.elapsed().as_millis() as u64),
+                    bytes: None,
+                    summary: &summary,
+                },
+            );
+            return resp;
+        }
+    };
+
+    let parsed_json: Option<serde_json::Value> = if !raw_body.is_empty() {
+        serde_json::from_slice(&raw_body).ok()
+    } else {
+        None
+    };
+
+    // 4. Inspect request via tenant's or global AiPipeSlot (strip bad headers, inject headers, block disallowed tools).
+    let decision = match &tenant {
+        Some(t) => {
+            t.ai_pipe
+                .inspect_mcp_request(&profile.id, &req_headers_map, parsed_json.as_ref())
+        }
+        None => rt.modules.ai_pipe().inspect_mcp_request(
+            &profile.id,
+            &req_headers_map,
+            parsed_json.as_ref(),
+        ),
+    };
+
+    let (outbound_body, stripped_headers, injected_headers, tool_name) = match decision {
+        McpInspectDecision::Block {
+            err_class,
+            http_status,
+            mut jsonrpc_error,
+            reason,
+        } => {
+            let clean_reason = scrub_text(&rt, &reason);
+            let summary = format!("{method} {norm_path} blocked: {clean_reason}");
+            emit_workspace_pulse(
+                &state,
+                workspace_id,
+                used_token_id,
+                PulseParams {
+                    req_id: Some(req_id),
+                    source: pulse_source,
+                    endpoint_id: Some(profile.upstream_id.clone()),
+                    kind: StreamKind::GatewayPulse,
+                    severity: Severity::Warn,
+                    status: Some(http_status),
+                    err_class,
+                    ttft_ms: None,
+                    total_ms: Some(started.elapsed().as_millis() as u64),
+                    bytes: None,
+                    summary: &summary,
+                },
+            );
+            rt.modules.vault_ref().redact_json(&mut jsonrpc_error);
+            redact_json_value(&mut jsonrpc_error);
+            let status = StatusCode::from_u16(http_status).unwrap_or(StatusCode::FORBIDDEN);
+            return (status, Json(jsonrpc_error)).into_response();
+        }
+        McpInspectDecision::Allow {
+            forwarded_body,
+            stripped_headers,
+            injected_headers,
+            tool_name,
+        } => {
+            let bytes = match forwarded_body {
+                Some(v) => match serde_json::to_vec(&v) {
+                    Ok(buf) => Bytes::from(buf),
+                    Err(_) => raw_body,
+                },
+                None => raw_body,
+            };
+            (bytes, stripped_headers, injected_headers, tool_name)
+        }
+    };
+
+    // 5. Resolve configured upstream (tenant-isolated or global) & build HTTP request.
+    let upstream_opt = match &tenant {
+        Some(t) => t.upstreams_by_id.get(&profile.upstream_id).cloned(),
+        None => rt
+            .config
+            .ai_pipe
+            .upstreams
+            .iter()
+            .find(|u| u.id == profile.upstream_id)
+            .cloned(),
+    };
+    let Some(upstream) = upstream_opt else {
+        let summary = format!("unknown upstream_id '{}'", profile.upstream_id);
+        emit_workspace_pulse(
+            &state,
+            workspace_id,
+            used_token_id,
+            PulseParams {
+                req_id: Some(req_id),
+                source: pulse_source,
+                endpoint_id: Some(profile.upstream_id.clone()),
+                kind: StreamKind::GatewayPulse,
+                severity: Severity::Critical,
+                status: Some(StatusCode::BAD_GATEWAY.as_u16()),
+                err_class: ErrorClass::UpstreamError,
+                ttft_ms: None,
+                total_ms: Some(started.elapsed().as_millis() as u64),
+                bytes: None,
+                summary: &summary,
+            },
+        );
+        return api_err(
+            &rt,
+            StatusCode::BAD_GATEWAY,
+            "upstream_not_configured",
+            ErrorClass::UpstreamError,
+            "upstream MCP server not configured",
+        );
+    };
+
+    let upstream_headers = match build_upstream_headers(
+        &rt,
+        &parts.headers,
+        &profile,
+        &upstream,
+        &stripped_headers,
+        &injected_headers,
+    ) {
+        Ok(h) => h,
+        Err(_) => {
+            let summary = format!("upstream '{}' credentials unavailable", upstream.id);
+            emit_workspace_pulse(
+                &state,
+                workspace_id,
+                used_token_id,
+                PulseParams {
+                    req_id: Some(req_id),
+                    source: pulse_source,
+                    endpoint_id: Some(upstream.id.clone()),
+                    kind: StreamKind::GatewayPulse,
+                    severity: Severity::Critical,
+                    status: Some(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
+                    err_class: ErrorClass::AuthDenied,
+                    ttft_ms: None,
+                    total_ms: Some(started.elapsed().as_millis() as u64),
+                    bytes: None,
+                    summary: &summary,
+                },
+            );
+            return api_err(
+                &rt,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "upstream_credentials_unavailable",
+                ErrorClass::AuthDenied,
+                "upstream credentials unavailable",
+            );
+        }
+    };
+
+    let target_url = build_upstream_url(&upstream.url, parts.uri.query());
+    let (client, _outbound_lane) =
+        select_upstream_client(&rt, &target_url, upstream.disable_keepalive);
+
+    let req_method =
+        reqwest::Method::from_bytes(method.as_str().as_bytes()).unwrap_or(reqwest::Method::POST);
+    let mut upstream_req = client
+        .request(req_method, &target_url)
+        .headers(upstream_headers);
+    if !outbound_body.is_empty() {
+        upstream_req = upstream_req.body(outbound_body);
+    }
+
+    let connect_timeout = Duration::from_secs(upstream.timeout_secs.max(1));
+    let upstream_resp = match tokio::time::timeout(connect_timeout, upstream_req.send()).await {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(_)) => {
+            let summary = format!("{method} {norm_path} upstream unreachable");
+            emit_workspace_pulse(
+                &state,
+                workspace_id,
+                used_token_id,
+                PulseParams {
+                    req_id: Some(req_id),
+                    source: pulse_source,
+                    endpoint_id: Some(upstream.id.clone()),
+                    kind: StreamKind::GatewayPulse,
+                    severity: Severity::Critical,
+                    status: Some(StatusCode::BAD_GATEWAY.as_u16()),
+                    err_class: ErrorClass::UpstreamError,
+                    ttft_ms: None,
+                    total_ms: Some(started.elapsed().as_millis() as u64),
+                    bytes: None,
+                    summary: &summary,
+                },
+            );
+            return api_err(
+                &rt,
+                StatusCode::BAD_GATEWAY,
+                "upstream_unavailable",
+                ErrorClass::UpstreamError,
+                "upstream MCP server unavailable",
+            );
+        }
+        Err(_) => {
+            let summary = format!("{method} {norm_path} upstream timed out");
+            emit_workspace_pulse(
+                &state,
+                workspace_id,
+                used_token_id,
+                PulseParams {
+                    req_id: Some(req_id),
+                    source: pulse_source,
+                    endpoint_id: Some(upstream.id.clone()),
+                    kind: StreamKind::GatewayPulse,
+                    severity: Severity::Critical,
+                    status: Some(StatusCode::GATEWAY_TIMEOUT.as_u16()),
+                    err_class: ErrorClass::UpstreamTimeout,
+                    ttft_ms: None,
+                    total_ms: Some(started.elapsed().as_millis() as u64),
+                    bytes: None,
+                    summary: &summary,
+                },
+            );
+            return api_err(
+                &rt,
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream_timeout",
+                ErrorClass::UpstreamTimeout,
+                "upstream MCP server timed out",
+            );
+        }
+    };
+
+    let ttft_ms = started.elapsed().as_millis() as u64;
+    let status =
+        StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let content_type = upstream_resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let is_sse = contains_ascii_ci(content_type, "text/event-stream");
+    let is_json = !is_sse && contains_ascii_ci(content_type, "application/json");
+    let is_text = !is_sse && !is_json && starts_with_ascii_ci(content_type, "text/");
+    let out_headers = copy_safe_response_headers(upstream_resp.headers());
+    let tool_suffix = tool_name
+        .as_deref()
+        .map(|t| format!(" tool={t}"))
+        .unwrap_or_default();
+
+    // 6A. Stream SSE responses while rewriting JSON-RPC `data:` frames and holding ActiveStreamGuard!
+    if is_sse {
+        return stream_sse_response(SseStreamSpec {
+            state,
+            stream_guard,
+            upstream_resp,
+            status,
+            out_headers,
+            req_id,
+            source: pulse_source,
+            endpoint_id: Some(upstream.id),
+            workspace_id,
+            used_token_id,
+            summary_prefix: format!("{method} {norm_path} [sse]{tool_suffix}"),
+            started,
+            ttft_ms,
+            mode: SseMode::McpRewrite {
+                rt,
+                tenant,
+                profile_id: profile.id,
+            },
+            force_sse_headers: true,
+        });
+    }
+
+    // 6B. Non-streaming response (`application/json` or plain text) with bounded body read timeout.
+    let raw_resp_bytes = match read_non_stream_body_with_timeout(
+        upstream_resp,
+        connect_timeout,
+        MAX_NON_STREAM_RESPONSE_BYTES,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(BodyReadError::ReadFailed) => {
+            drop(stream_guard);
+            let summary = format!("{method} {norm_path} upstream body read error");
+            emit_workspace_pulse(
+                &state,
+                workspace_id,
+                used_token_id,
+                PulseParams {
+                    req_id: Some(req_id),
+                    source: pulse_source,
+                    endpoint_id: Some(upstream.id),
+                    kind: StreamKind::GatewayPulse,
+                    severity: Severity::Critical,
+                    status: Some(StatusCode::BAD_GATEWAY.as_u16()),
+                    err_class: ErrorClass::UpstreamError,
+                    ttft_ms: Some(ttft_ms),
+                    total_ms: Some(started.elapsed().as_millis() as u64),
+                    bytes: None,
+                    summary: &summary,
+                },
+            );
+            return api_err(
+                &rt,
+                StatusCode::BAD_GATEWAY,
+                "upstream_read_error",
+                ErrorClass::UpstreamError,
+                "failed reading upstream response",
+            );
+        }
+        Err(BodyReadError::Timeout) => {
+            drop(stream_guard);
+            let summary = format!("{method} {norm_path} upstream body read timed out");
+            emit_workspace_pulse(
+                &state,
+                workspace_id,
+                used_token_id,
+                PulseParams {
+                    req_id: Some(req_id),
+                    source: pulse_source,
+                    endpoint_id: Some(upstream.id),
+                    kind: StreamKind::GatewayPulse,
+                    severity: Severity::Critical,
+                    status: Some(StatusCode::GATEWAY_TIMEOUT.as_u16()),
+                    err_class: ErrorClass::UpstreamTimeout,
+                    ttft_ms: Some(ttft_ms),
+                    total_ms: Some(started.elapsed().as_millis() as u64),
+                    bytes: None,
+                    summary: &summary,
+                },
+            );
+            return api_err(
+                &rt,
+                StatusCode::GATEWAY_TIMEOUT,
+                "upstream_timeout",
+                ErrorClass::UpstreamTimeout,
+                "upstream response body timed out",
+            );
+        }
+    };
+
+    let (final_bytes, truncated) =
+        if is_json && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw_resp_bytes) {
+            let rewrite = match &tenant {
+                Some(t) => t.ai_pipe.rewrite_mcp_response(&profile.id, val),
+                None => rt.modules.ai_pipe().rewrite_mcp_response(&profile.id, val),
+            };
+            let encoded = serde_json::to_vec(&rewrite.body).unwrap_or(raw_resp_bytes);
+            (encoded, rewrite.truncated)
+        } else if is_text && let Ok(text) = std::str::from_utf8(&raw_resp_bytes) {
+            let (clean, trunc) = match &tenant {
+                Some(t) => t.ai_pipe.truncate_text_response(&profile.id, text),
+                None => rt
+                    .modules
+                    .ai_pipe()
+                    .truncate_text_response(&profile.id, text),
+            };
+            (clean.into_bytes(), trunc)
+        } else {
+            (raw_resp_bytes, false)
+        };
+
+    let total_bytes = final_bytes.len() as u64;
+    let err_class = if truncated {
+        ErrorClass::Truncated
+    } else if status.as_u16() >= 400 {
+        ErrorClass::UpstreamError
+    } else {
+        ErrorClass::None
+    };
+
+    drop(stream_guard);
+    let summary = format!("{method} {norm_path}{tool_suffix} -> {}", status.as_u16());
+    emit_workspace_pulse(
+        &state,
+        workspace_id,
+        used_token_id,
+        PulseParams {
+            req_id: Some(req_id),
+            source: pulse_source,
+            endpoint_id: Some(upstream.id),
+            kind: StreamKind::GatewayPulse,
+            severity: if status.as_u16() >= 500 {
+                Severity::Critical
+            } else if status.as_u16() >= 400 || truncated {
+                Severity::Warn
+            } else {
+                Severity::Ok
+            },
+            status: Some(status.as_u16()),
+            err_class,
+            ttft_ms: Some(ttft_ms),
+            total_ms: Some(started.elapsed().as_millis() as u64),
+            bytes: Some(total_bytes),
+            summary: &summary,
+        },
+    );
+
+    let mut response = Response::new(Body::from(final_bytes));
+    *response.status_mut() = status;
+    *response.headers_mut() = out_headers;
+    response
+}

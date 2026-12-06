@@ -999,3 +999,326 @@ async fn malformed_oauth_authorize_post_returns_http_400_not_err() {
         .expect("expected OAuth response");
     assert_eq!(bad_utf8.status, 400);
 }
+
+fn build_w4_oauth_identity(dir: &std::path::Path, passphrase: &str) -> DefaultIdentity {
+    let pass_file = dir.join("oauth.pass");
+    let jwt_file = dir.join("jwt.key");
+    let csrf_file = dir.join("csrf.key");
+    write_file_0600(&pass_file, format!("{passphrase}\n").as_bytes()).unwrap();
+    write_file_0600(&jwt_file, b"0123456789abcdef0123456789abcdef").unwrap();
+    write_file_0600(&csrf_file, b"fedcba9876543210fedcba9876543210").unwrap();
+
+    let vault: Arc<dyn VaultRefSlot> = Arc::new(DefaultVaultRef::new(
+        test_manifest(
+            SlotKind::VaultRef,
+            vec![Capability::ReadConfig, Capability::ReadSecretsRef],
+        ),
+        VaultConfig::default(),
+    ));
+    let cfg = IdentityConfig {
+        admin_session_secret: None,
+        admin_bearer_token: None,
+        probe_hmac_secret: None,
+        probe_replay_window_secs: 300,
+        amp_jwt: None,
+        oauth21: Some(OAuth21Config {
+            enabled: true,
+            public_base_url: "https://mem.cardo.example".to_string(),
+            passphrase_ref: SecretRef::new(format!("file:{}", pass_file.display())),
+            jwt_secret_ref: SecretRef::new(format!("file:{}", jwt_file.display())),
+            csrf_secret_ref: SecretRef::new(format!("file:{}", csrf_file.display())),
+            static_client_id: None,
+            static_client_secret_ref: None,
+            allowed_scopes: vec!["mcp:tools".to_string(), "mcp:nmem".to_string()],
+            access_token_ttl_secs: 3600,
+            refresh_token_ttl_days: 7,
+            state_file: PathBuf::from("oauth-state.json"),
+        }),
+        static_bearers: Vec::new(),
+        accounts: AccountsConfig::default(),
+    };
+    DefaultIdentity::new(
+        test_manifest(
+            SlotKind::Identity,
+            vec![Capability::ReadConfig, Capability::ReadSecretsRef],
+        ),
+        cfg,
+        vec![
+            make_profile("nmem", "/mcp/nmem/ro"),
+            make_profile("ov", "/mcp/ov/ro"),
+        ],
+        dir.to_path_buf(),
+        vault,
+    )
+}
+
+async fn issue_test_oauth_pair(
+    id: &DefaultIdentity,
+    client_name: &str,
+    resource: &str,
+    passphrase: &str,
+) -> (String, String, String) {
+    let empty_hdrs = BTreeMap::new();
+    let form_hdrs = BTreeMap::from([(
+        "content-type".to_string(),
+        "application/x-www-form-urlencoded".to_string(),
+    )]);
+
+    let dcr_body = serde_json::json!({
+        "client_name": client_name,
+        "redirect_uris": ["http://127.0.0.1:8765/callback"],
+        "token_endpoint_auth_method": "none"
+    })
+    .to_string();
+    let dcr_resp = id
+        .handle_oauth_endpoint(
+            "POST",
+            "/oauth/register",
+            None,
+            &empty_hdrs,
+            dcr_body.as_bytes(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dcr_resp.status, 201);
+    let dcr_json: serde_json::Value = serde_json::from_str(&dcr_resp.body).unwrap();
+    let client_id = dcr_json["client_id"].as_str().unwrap().to_string();
+
+    let verifier = "wave4-verifier-0123456789abcdefghijklmnopqrstuvwxyz-ABCDEFGHIJ";
+    let challenge = pkce_s256_challenge(verifier);
+    let qs = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", "http://127.0.0.1:8765/callback")
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", "st-w4")
+        .append_pair("scope", "mcp:tools mcp:nmem")
+        .append_pair("resource", resource)
+        .finish();
+    let consent = id
+        .handle_oauth_endpoint("GET", "/oauth/authorize", Some(&qs), &empty_hdrs, &[])
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(consent.status, 200);
+    let csrf = extract_hidden_input(&consent.body, "csrf_token");
+
+    let approve_post = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("csrf_token", &csrf)
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", "http://127.0.0.1:8765/callback")
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", "st-w4")
+        .append_pair("scope", "mcp:tools mcp:nmem")
+        .append_pair("resource", resource)
+        .append_pair("passphrase", passphrase)
+        .append_pair("decision", "approve")
+        .finish();
+    let redir = id
+        .handle_oauth_endpoint(
+            "POST",
+            "/oauth/authorize",
+            None,
+            &form_hdrs,
+            approve_post.as_bytes(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(redir.status, 302);
+    let loc = redir
+        .headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+        .map(|(_, v)| v.clone())
+        .unwrap();
+    let parsed_loc = url::Url::parse(&loc).unwrap();
+    let code = parsed_loc
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .map(|(_, v)| v.into_owned())
+        .unwrap();
+
+    let tok_post = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "authorization_code")
+        .append_pair("client_id", &client_id)
+        .append_pair("code", &code)
+        .append_pair("redirect_uri", "http://127.0.0.1:8765/callback")
+        .append_pair("code_verifier", verifier)
+        .append_pair("resource", resource)
+        .finish();
+    let tok_resp = id
+        .handle_oauth_endpoint(
+            "POST",
+            "/oauth/token",
+            None,
+            &form_hdrs,
+            tok_post.as_bytes(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tok_resp.status, 200);
+    let tok_json: serde_json::Value = serde_json::from_str(&tok_resp.body).unwrap();
+    let access = tok_json["access_token"].as_str().unwrap().to_string();
+    let refresh = tok_json["refresh_token"].as_str().unwrap().to_string();
+    assert!(!access.is_empty() && !refresh.is_empty());
+    (client_id, access, refresh)
+}
+
+#[tokio::test]
+async fn oauth_cross_client_and_cross_resource_refresh_is_rejected_without_corrupting_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = build_w4_oauth_identity(dir.path(), "w4-oauth-pass");
+
+    let resource_a = "https://mem.cardo.example/mcp/nmem/ro";
+    let resource_b = "https://mem.cardo.example/mcp/ov/ro";
+    let (client_a, _access_a, refresh_a) =
+        issue_test_oauth_pair(&id, "Client A", resource_a, "w4-oauth-pass").await;
+    let (client_b, _access_b, _refresh_b) =
+        issue_test_oauth_pair(&id, "Client B", resource_b, "w4-oauth-pass").await;
+    assert_ne!(client_a, client_b);
+
+    let form_hdrs = BTreeMap::from([(
+        "content-type".to_string(),
+        "application/x-www-form-urlencoded".to_string(),
+    )]);
+
+    // 1. Cross-client refresh attempt by Client B using Client A's refresh token must fail closed.
+    let hijack_post = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "refresh_token")
+        .append_pair("client_id", &client_b)
+        .append_pair("refresh_token", &refresh_a)
+        .finish();
+    let hijack_resp = id
+        .handle_oauth_endpoint(
+            "POST",
+            "/oauth/token",
+            None,
+            &form_hdrs,
+            hijack_post.as_bytes(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hijack_resp.status, 400);
+    assert!(hijack_resp.body.contains("invalid_grant"));
+
+    // 2. Cross-resource (RFC 8707) refresh attempt by Client A targeting resource B must fail closed.
+    let cross_res_post = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "refresh_token")
+        .append_pair("client_id", &client_a)
+        .append_pair("refresh_token", &refresh_a)
+        .append_pair("resource", resource_b)
+        .finish();
+    let cross_res_resp = id
+        .handle_oauth_endpoint(
+            "POST",
+            "/oauth/token",
+            None,
+            &form_hdrs,
+            cross_res_post.as_bytes(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cross_res_resp.status, 400);
+    assert!(cross_res_resp.body.contains("invalid_target"));
+
+    // 3. Legitimate Client A refresh token was NOT destroyed by Client B's probe and still works.
+    let legit_post = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "refresh_token")
+        .append_pair("client_id", &client_a)
+        .append_pair("refresh_token", &refresh_a)
+        .append_pair("resource", resource_a)
+        .finish();
+    let legit_resp = id
+        .handle_oauth_endpoint(
+            "POST",
+            "/oauth/token",
+            None,
+            &form_hdrs,
+            legit_post.as_bytes(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        legit_resp.status, 200,
+        "owner refresh token must remain intact after rejected cross-client probe"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_refresh_token_rotation_allows_exactly_one_winner_and_revokes_family_on_race() {
+    let dir = tempfile::tempdir().unwrap();
+    let id = Arc::new(build_w4_oauth_identity(dir.path(), "w4-race-pass"));
+
+    let resource_a = "https://mem.cardo.example/mcp/nmem/ro";
+    let (client_id, _access, refresh) =
+        issue_test_oauth_pair(&id, "Race Client", resource_a, "w4-race-pass").await;
+
+    let form_hdrs = BTreeMap::from([(
+        "content-type".to_string(),
+        "application/x-www-form-urlencoded".to_string(),
+    )]);
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "refresh_token")
+        .append_pair("client_id", &client_id)
+        .append_pair("refresh_token", &refresh)
+        .append_pair("resource", resource_a)
+        .finish();
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let mut handles = Vec::new();
+    for _ in 0..8 {
+        let id_c = Arc::clone(&id);
+        let hdrs_c = form_hdrs.clone();
+        let body_c = body.clone();
+        let b_c = Arc::clone(&barrier);
+        handles.push(tokio::spawn(async move {
+            b_c.wait().await;
+            id_c.handle_oauth_endpoint("POST", "/oauth/token", None, &hdrs_c, body_c.as_bytes())
+                .await
+                .unwrap()
+                .unwrap()
+        }));
+    }
+
+    let mut winners = Vec::new();
+    let mut rejected = 0usize;
+    for h in handles {
+        let resp = h.await.unwrap();
+        if resp.status == 200 {
+            let j: serde_json::Value = serde_json::from_str(&resp.body).unwrap();
+            winners.push(j["access_token"].as_str().unwrap().to_string());
+        } else {
+            assert_eq!(resp.status, 400);
+            assert!(resp.body.contains("invalid_grant"));
+            rejected += 1;
+        }
+    }
+
+    assert_eq!(winners.len(), 1, "exactly one concurrent refresher may win");
+    assert_eq!(rejected, 7, "all 7 concurrent losers must be rejected");
+
+    let winner_access = &winners[0];
+    let auth_res = id
+        .authenticate(&AuthRequest {
+            method: "POST".to_string(),
+            path: "/mcp/nmem/ro".to_string(),
+            authorization: Some(format!("Bearer {winner_access}")),
+            headers: BTreeMap::new(),
+            required_scheme: Some(AuthSchemeRequirement::OAuth21),
+            resource_uri: Some(resource_a.to_string()),
+        })
+        .await;
+    assert!(
+        auth_res.is_err(),
+        "winner access token must be revoked after concurrent refresh replay detection"
+    );
+}
