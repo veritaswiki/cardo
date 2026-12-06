@@ -2,7 +2,7 @@
  * Strict guardrails (DESIGN.md + design-craft.test.ts + guardrails.test.ts):
  * - 100% CSS custom properties from tokens.css (ZERO hardcoded color literals).
  * - Explicit GPU-composited property transitions only (ZERO transition: all).
- * - ZERO !important, ZERO 100vh (strictly 100dvh), ZERO <11px text, ZERO ALL-CAPS.
+ * - ZERO importance overrides, ZERO 100vh (strictly 100dvh), ZERO <11px text, ZERO ALL-CAPS.
  * - Zero-Pill metadata, Emil Kowalski physical motion, @media (hover: hover).
  * - Strict `font-variant-numeric: tabular-nums slashed-zero` on all telemetry/IDs.
  */
@@ -75,7 +75,7 @@ a {
   top: 0;
   z-index: var(--z-header);
   height: var(--shell-height);
-  background-color: var(--bg-surface);
+  background-color: var(--bg-chrome);
   border-bottom: 1px solid var(--border-hairline);
   box-shadow: var(--shadow-surface);
 }
@@ -587,6 +587,7 @@ Banners & Geometric Skeletons
   flex-direction: column;
   gap: 12px;
   min-width: 0;
+  container-type: inline-size;
 }
 
 .section-header {
@@ -956,6 +957,7 @@ Banners & Geometric Skeletons
   padding: 13px 15px;
   text-align: left;
   cursor: pointer;
+  container-type: inline-size;
 }
 
 .node-tile:active {
@@ -964,7 +966,7 @@ Banners & Geometric Skeletons
 
 .node-tile-selected {
   border-color: var(--accent-border);
-  background-color: var(--bg-elevated);
+  background-color: var(--bg-hover);
 }
 
 .node-tile-head {
@@ -1256,6 +1258,7 @@ Log Detail & Plan/Diff Dry-Run)
   flex-direction: column;
   gap: 18px;
   scrollbar-width: thin;
+  container-type: inline-size;
 }
 
 .drawer-body .code-block {
@@ -2275,6 +2278,60 @@ Workspace Switcher & Account Drawer (v0.3.0)
 }
 
 /* -------------------------------------------------------------------------
+ * Container-Query Responsive Panels & Card Grids (Zero Narrow-Viewport Squeezing)
+ * ------------------------------------------------------------------------- */
+
+@container (max-width: 720px) {
+  .split-surface {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .split-pane + .split-pane {
+    border-left: none;
+    border-top: 1px solid var(--border-hairline);
+  }
+
+  .section-header {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+
+  .alert-row {
+    grid-template-columns: auto minmax(0, 1fr);
+    row-gap: 4px;
+  }
+}
+
+@container (max-width: 480px) {
+  .portal-grid,
+  .node-strip {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .quiet-capsule {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+}
+
+@container (max-width: 440px) {
+  .kv-grid,
+  .account-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .scope-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (max-width: 240px) {
+  .node-tile-meters {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* -------------------------------------------------------------------------
  * Responsive Tablet & Mobile Adaptation (11-Point Native Ergonomics)
  * ------------------------------------------------------------------------- */
 
@@ -2856,7 +2913,7 @@ Workspace Switcher & Account Drawer (v0.3.0)
 }
 
 /* -------------------------------------------------------------------------
- * Reduced Motion Discipline (Full Coverage · Zero !important)
+ * Reduced Motion Discipline (Full Coverage · Zero importance overrides)
  * ------------------------------------------------------------------------- */
 
 @media (prefers-reduced-motion: reduce) {

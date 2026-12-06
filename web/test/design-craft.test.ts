@@ -99,6 +99,33 @@ describe("Cardo Design Craft Constitution (DESIGN.md)", () => {
     ).toEqual([]);
   });
 
+  it("locks DESIGN.md v2.0 Carbon Noir, Crisp White, Cobalt Blue (#1967D2), and @container responsive panels", () => {
+    const dark = extractThemeTokens(tokensCss, ":root {");
+    const light = extractThemeTokens(tokensCss, ':root[data-theme="light"] {');
+
+    // Carbon Noir (Dark)
+    expect(dark["--bg-canvas"]?.toUpperCase()).toBe("#0B0D0C");
+    expect(dark["--bg-surface"]?.toUpperCase()).toBe("#121614");
+    expect(dark["--bg-hover"]?.toUpperCase()).toBe("#182A1F");
+    expect(dark["--ink-primary"]?.toUpperCase()).toBe("#F0F2F1");
+    expect(dark["--accent"]?.toUpperCase()).toBe("#1967D2");
+    expect(dark["--accent-ink"]?.toUpperCase()).toBe("#60A5FA");
+
+    // Crisp White (Light)
+    expect(light["--bg-canvas"]?.toUpperCase()).toBe("#F7F7F7");
+    expect(light["--bg-surface"]?.toUpperCase()).toBe("#FFFFFF");
+    expect(light["--ink-primary"]?.toUpperCase()).toBe("#141414");
+    expect(light["--accent"]?.toUpperCase()).toBe("#1967D2");
+
+    // Legacy Obsidian / Warm Ceramic tokens removed
+    expect(tokensCss.toLowerCase()).not.toContain("#0a0c10");
+    expect(tokensCss.toLowerCase()).not.toContain("#f5f4f0");
+
+    // Container-query responsive panels & card grids
+    expect(appCss).toContain("container-type: inline-size");
+    expect(appCss).toContain("@container");
+  });
+
   it("enforces WCAG AA >= 4.5:1 contrast for primary, secondary, and muted inks on Dark & Light surfaces", () => {
     const dark = extractThemeTokens(tokensCss, ":root {");
     const light = extractThemeTokens(tokensCss, ':root[data-theme="light"] {');
