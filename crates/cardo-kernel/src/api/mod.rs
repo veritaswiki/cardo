@@ -369,5 +369,9 @@ fn serve_embedded_ui(uri: &Uri, headers: &HeaderMap) -> Response {
         return build_embedded_asset_response(index, headers);
     }
 
+    if candidate == "favicon.ico" {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+
     (StatusCode::NOT_FOUND, "asset not found").into_response()
 }
