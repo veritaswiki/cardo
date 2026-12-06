@@ -23,10 +23,10 @@ use cardo_core::update::build_http_client;
 use chrono::Utc;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
 const MAX_TAIL_BYTES_PER_TICK: usize = 64 * 1024;
 const MAX_LINES_PER_FILE_PER_TICK: usize = 200;
@@ -159,10 +159,10 @@ impl IncrementalLogTailer {
     /// Reads newly appended lines from each allowlisted log file, handles log
     /// rotation/truncation, and ALWAYS runs `cardo_core::redact::redact_text`
     /// on every record before returning.
-    pub fn poll_files(&mut self, specs: &[LogFileSpec]) -> Vec<ProbeLogRecord> {
+    pub async fn poll_files(&mut self, specs: &[LogFileSpec]) -> Vec<ProbeLogRecord> {
         let mut records = Vec::new();
         for spec in specs {
-            if let Ok(lines) = self.read_new_lines(&spec.path) {
+            if let Ok(lines) = self.read_new_lines(&spec.path).await {
                 for line in lines {
                     let clean = redact_text(&line);
                     let severity = Severity::infer_from_log_line(&clean);
@@ -178,8 +178,8 @@ impl IncrementalLogTailer {
         records
     }
 
-    fn read_new_lines(&mut self, path: &Path) -> Result<Vec<String>> {
-        let meta = std::fs::metadata(path)?;
+    async fn read_new_lines(&mut self, path: &Path) -> Result<Vec<String>> {
+        let meta = tokio::fs::metadata(path).await?;
         let file_len = meta.len();
         #[cfg(unix)]
         let inode = {
@@ -199,11 +199,21 @@ impl IncrementalLogTailer {
         }
 
         let to_read = (file_len - cursor.offset).min(MAX_TAIL_BYTES_PER_TICK as u64) as usize;
-        let mut file = File::open(path)?;
-        file.seek(SeekFrom::Start(cursor.offset))?;
+        let mut file = File::open(path).await?;
+        file.seek(SeekFrom::Start(cursor.offset)).await?;
         let mut buf = vec![0u8; to_read];
-        let n = file.read(&mut buf)?;
-        buf.truncate(n);
+        let mut total_read = 0usize;
+        while total_read < to_read {
+            let Some(dst) = buf.get_mut(total_read..) else {
+                break;
+            };
+            let n = file.read(dst).await?;
+            if n == 0 {
+                break;
+            }
+            total_read += n;
+        }
+        buf.truncate(total_read);
 
         // Advance cursor strictly on `\n` boundaries and cap at MAX_LINES_PER_FILE_PER_TICK
         // so burst writes (>200 lines) and multi-byte UTF-8 characters at 64 KiB are never
@@ -212,11 +222,16 @@ impl IncrementalLogTailer {
         let mut pos = 0usize;
         let mut consumed = 0usize;
         while pos < buf.len() && lines.len() < MAX_LINES_PER_FILE_PER_TICK {
-            let Some(rel_nl) = buf[pos..].iter().position(|&b| b == b'\n') else {
+            let Some(remaining) = buf.get(pos..) else {
+                break;
+            };
+            let Some(rel_nl) = remaining.iter().position(|&b| b == b'\n') else {
                 break;
             };
             let line_end = pos + rel_nl;
-            let raw_line = &buf[pos..line_end];
+            let Some(raw_line) = buf.get(pos..line_end) else {
+                break;
+            };
             let line_str = String::from_utf8_lossy(raw_line);
             let trimmed = line_str.trim();
             if !trimmed.is_empty() {
@@ -230,8 +245,10 @@ impl IncrementalLogTailer {
         // stop on a valid UTF-8 boundary so multi-byte characters are never split.
         if consumed == 0 && buf.len() == MAX_TAIL_BYTES_PER_TICK {
             let valid_len = utf8_floor_boundary(&buf);
-            if valid_len > 0 {
-                let line_str = String::from_utf8_lossy(&buf[..valid_len]);
+            if let Some(prefix) = buf.get(..valid_len)
+                && !prefix.is_empty()
+            {
+                let line_str = String::from_utf8_lossy(prefix);
                 let trimmed = line_str.trim();
                 if !trimmed.is_empty() {
                     lines.push(trimmed.to_string());
@@ -546,7 +563,7 @@ pub async fn push_probe_cycle(
         bail!("hub rejected heartbeat with HTTP {hb_status}");
     }
 
-    let mut records = tailer.poll_files(log_files);
+    let mut records = tailer.poll_files(log_files).await;
     records.extend(tailer.poll_systemd_units(systemd_units).await);
 
     // Final defense-in-depth redaction guarantee BEFORE signing & transmitting.
@@ -607,8 +624,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn incremental_tailer_redacts_secrets_and_handles_rotation() {
+    #[tokio::test]
+    async fn incremental_tailer_redacts_secrets_and_handles_rotation() {
         let tmp = tempfile::tempdir().unwrap();
         let log_path = tmp.path().join("sing-box.log");
         let leaked = ["sk", "-", "supersecretprobe1234567890"].concat();
@@ -621,7 +638,7 @@ mod tests {
         let specs = vec![LogFileSpec::parse(&format!("sing-box:{}", log_path.display())).unwrap()];
         let mut tailer = IncrementalLogTailer::new();
 
-        let batch1 = tailer.poll_files(&specs);
+        let batch1 = tailer.poll_files(&specs).await;
         assert_eq!(batch1.len(), 3);
         assert_eq!(batch1[0].service, "sing-box");
         assert_eq!(batch1[0].severity, Severity::Ok);
@@ -631,7 +648,7 @@ mod tests {
         assert!(batch1[2].message.contains("[REDACTED_TOKEN]"));
 
         // No new bytes -> empty batch
-        assert!(tailer.poll_files(&specs).is_empty());
+        assert!(tailer.poll_files(&specs).await.is_empty());
 
         // Append line -> incremental read only gets new line
         let mut f = std::fs::OpenOptions::new()
@@ -640,19 +657,19 @@ mod tests {
             .unwrap();
         use std::io::Write;
         writeln!(f, "FATAL crash detected").unwrap();
-        let batch2 = tailer.poll_files(&specs);
+        let batch2 = tailer.poll_files(&specs).await;
         assert_eq!(batch2.len(), 1);
         assert_eq!(batch2[0].severity, Severity::Critical);
 
         // Simulate truncation / rotation
         std::fs::write(&log_path, "INFO rotated\n").unwrap();
-        let batch3 = tailer.poll_files(&specs);
+        let batch3 = tailer.poll_files(&specs).await;
         assert_eq!(batch3.len(), 1);
         assert_eq!(batch3[0].message, "INFO rotated");
     }
 
-    #[test]
-    fn incremental_tailer_burst_over_200_lines_and_utf8_64k_boundary_never_drops_or_splits() {
+    #[tokio::test]
+    async fn incremental_tailer_burst_over_200_lines_and_utf8_64k_boundary_never_drops_or_splits() {
         let tmp = tempfile::tempdir().unwrap();
         let log_path = tmp.path().join("burst.log");
 
@@ -666,9 +683,9 @@ mod tests {
         let specs = vec![LogFileSpec::parse(&format!("burst:{}", log_path.display())).unwrap()];
         let mut tailer = IncrementalLogTailer::new();
 
-        let tick1 = tailer.poll_files(&specs);
-        let tick2 = tailer.poll_files(&specs);
-        let tick3 = tailer.poll_files(&specs);
+        let tick1 = tailer.poll_files(&specs).await;
+        let tick2 = tailer.poll_files(&specs).await;
+        let tick3 = tailer.poll_files(&specs).await;
         assert_eq!(tick1.len(), 200);
         assert_eq!(tick2.len(), 150);
         assert!(tick3.is_empty());
@@ -687,12 +704,30 @@ mod tests {
 
         let utf8_specs =
             vec![LogFileSpec::parse(&format!("utf8:{}", utf8_path.display())).unwrap()];
-        let u1 = tailer.poll_files(&utf8_specs);
-        let u2 = tailer.poll_files(&utf8_specs);
-        let u3 = tailer.poll_files(&utf8_specs);
+        let u1 = tailer.poll_files(&utf8_specs).await;
+        let u2 = tailer.poll_files(&utf8_specs).await;
+        let u3 = tailer.poll_files(&utf8_specs).await;
         let combined: Vec<String> = u1.into_iter().chain(u2).map(|r| r.message).collect();
         assert!(u3.is_empty());
         assert_eq!(combined.len(), 2);
         assert_eq!(combined[1], "INFO 中文UTF8边界测试");
+
+        // 3. Unbounded >64 KiB single line without `\n` splitting inside a 3-byte UTF-8 char
+        //    must advance cleanly on a UTF-8 char boundary without U+FFFD corruption or stall.
+        let long_path = tmp.path().join("unbounded-utf8.log");
+        let prefix = "x".repeat(MAX_TAIL_BYTES_PER_TICK - 1);
+        let tail_word = "界尾\n";
+        std::fs::write(&long_path, format!("{prefix}{tail_word}")).unwrap();
+
+        let long_specs =
+            vec![LogFileSpec::parse(&format!("long:{}", long_path.display())).unwrap()];
+        let l1 = tailer.poll_files(&long_specs).await;
+        let l2 = tailer.poll_files(&long_specs).await;
+        let l3 = tailer.poll_files(&long_specs).await;
+        assert_eq!(l1.len(), 1);
+        assert_eq!(l2.len(), 1);
+        assert!(l3.is_empty());
+        assert!(!l1[0].message.contains('\u{FFFD}'));
+        assert_eq!(l2[0].message, "界尾");
     }
 }

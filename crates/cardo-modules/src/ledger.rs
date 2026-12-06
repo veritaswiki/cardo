@@ -21,11 +21,12 @@ use cardo_core::module::{
 use cardo_core::telemetry::is_valid_unit_name;
 use chrono::Utc;
 use std::collections::{BTreeSet, HashSet, VecDeque};
-use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
+use tokio::fs::File;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
 const MAX_LOG_RING_ENTRIES: usize = 10_000;
 const TAIL_READ_BYTES: u64 = 128 * 1024;
@@ -80,16 +81,16 @@ impl DefaultLedger {
         Ok(())
     }
 
-    fn collect_tail_file_entries(&self) -> Vec<LogEntry> {
+    async fn collect_tail_file_entries(&self) -> Vec<LogEntry> {
         let mut out = Vec::new();
         for src in &self.config.tail_files {
             let path = resolve_data_path(&self.data_dir, &src.path.to_string_lossy());
-            let Ok(lines) = tail_file_lines(&path, TAIL_READ_BYTES, MAX_TAIL_LINES_PER_FILE) else {
+            let Ok((lines, modified)) =
+                tail_file_lines(&path, TAIL_READ_BYTES, MAX_TAIL_LINES_PER_FILE).await
+            else {
                 continue;
             };
-            let ts = std::fs::metadata(&path)
-                .ok()
-                .and_then(|m| m.modified().ok())
+            let ts = modified
                 .map(chrono::DateTime::<Utc>::from)
                 .unwrap_or_else(Utc::now);
             for (idx, line) in lines.into_iter().enumerate() {
@@ -190,14 +191,20 @@ impl DefaultLedger {
     }
 }
 
-fn tail_file_lines(path: &Path, max_bytes: u64, max_lines: usize) -> Result<Vec<String>> {
-    let mut file = File::open(path)?;
-    let len = file.metadata()?.len();
+async fn tail_file_lines(
+    path: &Path,
+    max_bytes: u64,
+    max_lines: usize,
+) -> Result<(Vec<String>, Option<SystemTime>)> {
+    let mut file = File::open(path).await?;
+    let meta = file.metadata().await?;
+    let len = meta.len();
+    let modified = meta.modified().ok();
     if len > max_bytes {
-        file.seek(SeekFrom::Start(len - max_bytes))?;
+        file.seek(SeekFrom::Start(len - max_bytes)).await?;
     }
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
+    file.read_to_end(&mut buf).await?;
     let text = String::from_utf8_lossy(&buf);
     let mut lines: Vec<String> = text
         .lines()
@@ -209,7 +216,7 @@ fn tail_file_lines(path: &Path, max_bytes: u64, max_lines: usize) -> Result<Vec<
         let start = lines.len() - max_lines;
         lines = lines.split_off(start);
     }
-    Ok(lines)
+    Ok((lines, modified))
 }
 
 #[async_trait]
@@ -305,7 +312,7 @@ impl LedgerSlot for DefaultLedger {
             .cloned()
             .collect();
 
-        all.extend(self.collect_tail_file_entries());
+        all.extend(self.collect_tail_file_entries().await);
         all.extend(self.collect_systemd_entries(query).await);
 
         let mut sources: BTreeSet<String> = BTreeSet::new();

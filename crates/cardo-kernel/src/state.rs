@@ -1238,7 +1238,7 @@ impl KernelState {
         if let Some(ref cfg_path) = self.config_path
             && let Err(err) = write_file_0600(cfg_path, new_yaml.as_bytes())
         {
-            let _ = std::fs::remove_file(&backup_file);
+            let _ = tokio::fs::remove_file(&backup_file).await;
             if let Some(pid) = plan_id {
                 let _ = old_rt.modules.control_mcp().finalize_plan(pid, false);
             }
@@ -1340,7 +1340,8 @@ impl KernelState {
             .unwrap_or("snapshot.yaml")
             .to_string();
 
-        let prev_yaml = std::fs::read_to_string(&latest)
+        let prev_yaml = tokio::fs::read_to_string(&latest)
+            .await
             .map_err(|_| RollbackError::Internal("failed reading backup snapshot".to_string()))?;
         let restored_cfg = CardoConfig::load_from_yaml_str(&prev_yaml)
             .map_err(|e| RollbackError::SelfCheckFailed(redact_text(&e.to_string())))?;

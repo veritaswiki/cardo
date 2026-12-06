@@ -373,11 +373,8 @@ impl DefaultControlMcp {
     }
 }
 
-fn load_persisted_plans(path: &Path) -> BTreeMap<String, StoredPlan> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return BTreeMap::new();
-    };
-    let Ok(list) = serde_json::from_str::<Vec<StoredPlan>>(&raw) else {
+fn parse_persisted_plans(raw: &str) -> BTreeMap<String, StoredPlan> {
+    let Ok(list) = serde_json::from_str::<Vec<StoredPlan>>(raw) else {
         return BTreeMap::new();
     };
     let mut map = BTreeMap::new();
@@ -385,6 +382,21 @@ fn load_persisted_plans(path: &Path) -> BTreeMap<String, StoredPlan> {
         map.insert(plan.plan_id.clone(), plan);
     }
     map
+}
+
+fn load_persisted_plans(path: &Path) -> BTreeMap<String, StoredPlan> {
+    let raw = std::fs::read_to_string(path); // ASYNC-SYNC-OK: sync constructor/finalize_plan
+    let Ok(raw) = raw else {
+        return BTreeMap::new();
+    };
+    parse_persisted_plans(&raw)
+}
+
+async fn load_persisted_plans_async(path: &Path) -> BTreeMap<String, StoredPlan> {
+    let Ok(raw) = tokio::fs::read_to_string(path).await else {
+        return BTreeMap::new();
+    };
+    parse_persisted_plans(&raw)
 }
 
 #[async_trait]
@@ -688,7 +700,8 @@ impl ControlMcpSlot for DefaultControlMcp {
         let now = Utc::now();
         let ttl = self.config.plan_ttl_secs.max(30) as i64;
         let expires_at = now + Duration::seconds(ttl);
-        let plan_id = format!("plan_{}", &Uuid::new_v4().simple().to_string()[..12]);
+        let raw_uuid = Uuid::new_v4().simple().to_string();
+        let plan_id = format!("plan_{}", raw_uuid.get(..12).unwrap_or(&raw_uuid));
 
         let stored = StoredPlan {
             plan_id: plan_id.clone(),
@@ -701,12 +714,13 @@ impl ControlMcpSlot for DefaultControlMcp {
             status: "pending".to_string(),
         };
 
+        let disk_plans = load_persisted_plans_async(&self.plans_path).await;
         {
             let mut map = self
                 .plans
                 .write()
                 .map_err(|_| anyhow::anyhow!("control_mcp plans lock poisoned"))?;
-            for (k, v) in load_persisted_plans(&self.plans_path) {
+            for (k, v) in disk_plans {
                 map.entry(k).or_insert(v);
             }
             while map.len() >= MAX_STORED_PLANS {
@@ -815,7 +829,8 @@ impl ControlMcpSlot for DefaultControlMcp {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("no configuration backup snapshot available"))?;
 
-        let raw = std::fs::read_to_string(&latest)
+        let raw = tokio::fs::read_to_string(&latest)
+            .await
             .with_context(|| "failed reading configuration backup snapshot")?;
         let restored_cfg = CardoConfig::load_from_yaml_str(&raw)
             .with_context(|| "backup configuration snapshot failed validation")?;

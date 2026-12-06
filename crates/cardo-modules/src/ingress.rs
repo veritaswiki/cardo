@@ -2,6 +2,7 @@
 //! longest-prefix matching, and optional upstream health probe reconciliation.
 
 use anyhow::Result;
+use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use cardo_core::config::{IngressConfig, normalize_route_path, path_matches_prefix};
 use cardo_core::model::{HealthStatus, IngressRouteView};
@@ -10,7 +11,7 @@ use cardo_core::module::{
 };
 use cardo_core::update::build_http_client;
 use futures_util::future::join_all;
-use std::sync::RwLock;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 const PROBE_TIMEOUT_SECS: u64 = 2;
@@ -19,7 +20,7 @@ const PROBE_TIMEOUT_SECS: u64 = 2;
 pub struct DefaultIngress {
     manifest: ModuleManifest,
     guard: CapabilityGuard,
-    routes: RwLock<Vec<IngressRouteView>>,
+    routes: ArcSwap<Vec<IngressRouteView>>,
     http_client: Option<reqwest::Client>,
 }
 
@@ -55,7 +56,7 @@ impl DefaultIngress {
         Self {
             manifest,
             guard,
-            routes: RwLock::new(initial_routes),
+            routes: ArcSwap::from_pointee(initial_routes),
             http_client,
         }
     }
@@ -65,7 +66,7 @@ fn strip_host_port(raw_host: &str) -> String {
     let trimmed = raw_host.trim().to_ascii_lowercase();
     if trimmed.starts_with('[') {
         if let Some(end) = trimmed.find(']') {
-            return trimmed[..=end].to_string();
+            return trimmed.get(..=end).unwrap_or(&trimmed).to_string();
         }
         return trimmed;
     }
@@ -116,7 +117,7 @@ impl IngressSlot for DefaultIngress {
     }
 
     fn list_routes(&self) -> Vec<IngressRouteView> {
-        let mut list = self.routes.read().map(|g| g.clone()).unwrap_or_default();
+        let mut list = (**self.routes.load()).clone();
         list.sort_by(|a, b| {
             let a_pri = a.track != "primary";
             let b_pri = b.track != "primary";
@@ -133,7 +134,7 @@ impl IngressSlot for DefaultIngress {
         let norm_path = normalize_route_path(path);
         let target_host = host.map(strip_host_port).filter(|h| !h.is_empty());
 
-        let routes = self.routes.read().ok()?;
+        let routes = self.routes.load();
         routes
             .iter()
             .filter(|r| match &target_host {
@@ -164,9 +165,7 @@ impl IngressSlot for DefaultIngress {
         let futs = snapshot.into_iter().map(|r| probe_route_health(client, r));
         let updated = join_all(futs).await;
 
-        if let Ok(mut guard) = self.routes.write() {
-            *guard = updated.clone();
-        }
+        self.routes.store(Arc::new(updated.clone()));
         Ok(updated)
     }
 }
