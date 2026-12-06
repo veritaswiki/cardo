@@ -315,6 +315,7 @@ mod tests {
             rate_limit_rpm: None,
             resource_name: Some("Generic RO".to_string()),
             scopes: vec!["mcp:tools".to_string()],
+            unwrap_sse_json: false,
         });
 
         let vault: Arc<dyn VaultRefSlot> = Arc::new(DefaultVaultRef::new(

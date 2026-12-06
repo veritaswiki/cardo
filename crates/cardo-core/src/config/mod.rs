@@ -16,7 +16,7 @@ pub use schema::{
     PortalGroupConfig, PortalServiceConfig, RegistrationMode, ServerConfig, StaticBearerClient,
     UpdateConfig, UpstreamAuthMode, VaultConfig, classify_outbound_lane,
 };
-pub use secret_ref::{SecretFileExtractor, SecretRef, SecretRefKind};
+pub use secret_ref::{ClavisLeaseMode, SecretFileExtractor, SecretRef, SecretRefKind};
 pub use validate::{ValidationReport, validate_bind_host};
 
 use crate::crypto::{ensure_dir_0700, sha256_hex, write_file_0600};

@@ -1,7 +1,7 @@
 //! Core Virtual MCP proxy forwarding pipeline: auth, policy inspection,
 //! upstream HTTP/SSE execution, budget enforcement, and telemetry pulse emission.
 
-use super::{build_upstream_headers, build_upstream_url};
+use super::{build_upstream_headers, build_upstream_url, principal_satisfies_profile_scopes};
 use crate::http_util::{
     PulseParams, api_err, auth_error_response, build_resource_uri, emit_workspace_pulse,
     headers_to_btreemap, overloaded_503_response, read_body_bounded, scrub_text,
@@ -42,16 +42,22 @@ pub(super) async fn handle_mcp_proxy_inner(
     let workspace_id: Option<String> = None;
     let used_token_id = token.as_ref().map(|t| t.token_id.clone());
 
+    if method == Method::OPTIONS {
+        return build_mcp_cors_preflight_response(req.headers());
+    }
+
     if !matches!(method, Method::POST | Method::GET | Method::DELETE) {
         let mut resp = api_err(
             &rt,
             StatusCode::METHOD_NOT_ALLOWED,
             "method_not_allowed",
             ErrorClass::PolicyBlocked,
-            "only GET, POST, DELETE are permitted for MCP endpoints",
+            "only GET, POST, DELETE, OPTIONS are permitted for MCP endpoints",
         );
-        resp.headers_mut()
-            .insert(header::ALLOW, HeaderValue::from_static("GET, POST, DELETE"));
+        resp.headers_mut().insert(
+            header::ALLOW,
+            HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+        );
         return resp;
     }
 
@@ -67,27 +73,66 @@ pub(super) async fn handle_mcp_proxy_inner(
             required_scheme: Some(profile.auth_scheme),
             resource_uri: Some(build_resource_uri(&rt, req.headers(), &norm_path)),
         };
-        if let Err(auth_err) = rt.modules.identity().authenticate(&auth_req).await {
-            let summary = format!("{method} {norm_path} auth denied");
-            emit_workspace_pulse(
-                &state,
-                workspace_id,
-                used_token_id,
-                PulseParams {
-                    req_id: Some(req_id),
-                    source: pulse_source,
-                    endpoint_id: Some(profile.upstream_id.clone()),
-                    kind: StreamKind::GatewayPulse,
-                    severity: Severity::Warn,
-                    status: Some(auth_err.http_status()),
-                    err_class: ErrorClass::AuthDenied,
-                    ttft_ms: None,
-                    total_ms: Some(started.elapsed().as_millis() as u64),
-                    bytes: None,
-                    summary: &summary,
-                },
-            );
-            return auth_error_response(&rt, &auth_err);
+        match rt.modules.identity().authenticate(&auth_req).await {
+            Ok(principal) => {
+                if !principal_satisfies_profile_scopes(
+                    principal.scheme,
+                    &principal.scopes,
+                    &profile.scopes,
+                ) {
+                    let summary = format!("{method} {norm_path} insufficient_scope");
+                    emit_workspace_pulse(
+                        &state,
+                        workspace_id,
+                        used_token_id,
+                        PulseParams {
+                            req_id: Some(req_id),
+                            source: pulse_source,
+                            endpoint_id: Some(profile.upstream_id.clone()),
+                            kind: StreamKind::GatewayPulse,
+                            severity: Severity::Warn,
+                            status: Some(StatusCode::FORBIDDEN.as_u16()),
+                            err_class: ErrorClass::AuthDenied,
+                            ttft_ms: None,
+                            total_ms: Some(started.elapsed().as_millis() as u64),
+                            bytes: None,
+                            summary: &summary,
+                        },
+                    );
+                    return api_err(
+                        &rt,
+                        StatusCode::FORBIDDEN,
+                        "insufficient_scope",
+                        ErrorClass::AuthDenied,
+                        format!(
+                            "missing required scope(s): [{}]; re-authenticate with the required scope",
+                            profile.scopes.join(", ")
+                        ),
+                    );
+                }
+            }
+            Err(auth_err) => {
+                let summary = format!("{method} {norm_path} auth denied");
+                emit_workspace_pulse(
+                    &state,
+                    workspace_id,
+                    used_token_id,
+                    PulseParams {
+                        req_id: Some(req_id),
+                        source: pulse_source,
+                        endpoint_id: Some(profile.upstream_id.clone()),
+                        kind: StreamKind::GatewayPulse,
+                        severity: Severity::Warn,
+                        status: Some(auth_err.http_status()),
+                        err_class: ErrorClass::AuthDenied,
+                        ttft_ms: None,
+                        total_ms: Some(started.elapsed().as_millis() as u64),
+                        bytes: None,
+                        summary: &summary,
+                    },
+                );
+                return auth_error_response(&rt, &auth_err);
+            }
         }
     }
 
@@ -372,6 +417,42 @@ pub(super) async fn handle_mcp_proxy_inner(
         .map(|t| format!(" tool={t}"))
         .unwrap_or_default();
 
+    // 6A-unwrap. Unwrap single-frame `text/event-stream` into `application/json` when `unwrap_sse_json` is enabled.
+    if is_sse && profile.unwrap_sse_json {
+        let raw_sse = match read_non_stream_body_with_timeout(
+            upstream_resp,
+            connect_timeout,
+            MAX_NON_STREAM_RESPONSE_BYTES,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(_) => {
+                drop(stream_guard);
+                return api_err(
+                    &rt,
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_sse_read_error",
+                    ErrorClass::UpstreamError,
+                    "failed reading upstream SSE response for JSON unwrapping",
+                );
+            }
+        };
+        drop(stream_guard);
+        if let Some(mut unwrapped) = unwrap_sse_json_frame(&raw_sse) {
+            rt.modules.vault_ref().redact_json(&mut unwrapped);
+            redact_json_value(&mut unwrapped);
+            return (status, out_headers, Json(unwrapped)).into_response();
+        }
+        return api_err(
+            &rt,
+            StatusCode::BAD_GATEWAY,
+            "invalid_sse_json_frame",
+            ErrorClass::UpstreamError,
+            "upstream SSE stream did not contain a valid JSON data frame",
+        );
+    }
+
     // 6A. Stream SSE responses while rewriting JSON-RPC `data:` frames and holding ActiveStreamGuard!
     if is_sse {
         return stream_sse_response(SseStreamSpec {
@@ -520,4 +601,48 @@ pub(super) async fn handle_mcp_proxy_inner(
     *response.status_mut() = status;
     *response.headers_mut() = out_headers;
     response
+}
+
+fn build_mcp_cors_preflight_response(req_headers: &axum::http::HeaderMap) -> Response {
+    let mut builder = Response::builder()
+        .status(StatusCode::NO_CONTENT)
+        .header(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            "GET, POST, DELETE, OPTIONS",
+        )
+        .header(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            "Authorization, Content-Type, Mcp-Session-Id",
+        )
+        .header(header::ACCESS_CONTROL_MAX_AGE, "600")
+        .header(header::VARY, "Origin");
+    if let Some(origin) = req_headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
+        let trimmed = origin.trim();
+        if !trimmed.is_empty() && !trimmed.contains('\r') && !trimmed.contains('\n') {
+            builder = builder.header(header::ACCESS_CONTROL_ALLOW_ORIGIN, trimmed);
+        }
+    }
+    builder
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::NO_CONTENT.into_response())
+}
+
+pub fn unwrap_sse_json_frame(raw: &[u8]) -> Option<serde_json::Value> {
+    let text = std::str::from_utf8(raw).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(payload) = trimmed.strip_prefix("data:") {
+            let candidate = payload.trim();
+            if candidate.is_empty() || candidate == "[DONE]" {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(candidate) {
+                return Some(val);
+            }
+        }
+    }
+    None
 }

@@ -618,6 +618,7 @@ mod tests {
             rate_limit_rpm: None,
             resource_name: None,
             scopes: vec![],
+            unwrap_sse_json: false,
         };
 
         let write_variants = [

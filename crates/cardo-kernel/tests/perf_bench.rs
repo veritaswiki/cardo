@@ -83,6 +83,7 @@ fn build_bench_ai_pipe() -> DefaultAiPipe {
                 rate_limit_rpm: Some(120),
                 resource_name: Some("OAuth Resource A".to_string()),
                 scopes: vec!["mcp:tools".to_string()],
+                unwrap_sse_json: false,
             },
             McpProfileConfig {
                 id: "oauth-res-b".to_string(),
@@ -99,6 +100,7 @@ fn build_bench_ai_pipe() -> DefaultAiPipe {
                 rate_limit_rpm: Some(120),
                 resource_name: Some("OAuth Resource B".to_string()),
                 scopes: vec!["mcp:tools".to_string()],
+                unwrap_sse_json: false,
             },
             McpProfileConfig {
                 id: "amp-mcp".to_string(),
@@ -115,6 +117,7 @@ fn build_bench_ai_pipe() -> DefaultAiPipe {
                 rate_limit_rpm: Some(120),
                 resource_name: Some("Amp JWT MCP".to_string()),
                 scopes: vec!["mcp:tools".to_string()],
+                unwrap_sse_json: false,
             },
             McpProfileConfig {
                 id: "nmem-readonly".to_string(),
@@ -140,6 +143,7 @@ fn build_bench_ai_pipe() -> DefaultAiPipe {
                 rate_limit_rpm: Some(120),
                 resource_name: Some("Nowledge Mem MCP (Read-Only)".to_string()),
                 scopes: vec!["mcp:tools".to_string(), "mcp:nmem".to_string()],
+                unwrap_sse_json: false,
             },
         ],
         model_aliases: Vec::new(),
