@@ -58,6 +58,9 @@ const FORBIDDEN_ENV_KEYS: &[&str] = &[
     "ENV",
     "IFS",
     "PROMPT_COMMAND",
+    "NODE_OPTIONS",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -367,5 +370,47 @@ mod tests {
 
         let ok = run_cmd("uname", &["-s"], None, 1).await.unwrap();
         assert_eq!(ok.status_code, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rejects_traversal_shell_and_non_allowlisted_programs() {
+        let bad_programs = [
+            "",
+            "   ",
+            "sh",
+            "/bin/sh",
+            "bash",
+            "../uname",
+            "/usr/bin/../bin/sh",
+            "uname;id",
+            "uname\0",
+            "curl",
+        ];
+        for prog in bad_programs {
+            assert!(
+                run_cmd(prog, &[], None, 1).await.is_err(),
+                "disallowed program '{prog}' must be rejected fail-closed"
+            );
+        }
+
+        let blocked_env_keys = [
+            "LD_PRELOAD",
+            "ld_preload",
+            "DYLD_INSERT_LIBRARIES",
+            "BASH_ENV",
+            "NODE_OPTIONS",
+            "PYTHONPATH",
+            "PYTHONSTARTUP",
+            "IFS",
+            "PROMPT_COMMAND",
+        ];
+        for key in blocked_env_keys {
+            let mut envs = HashMap::new();
+            envs.insert(key.to_string(), "1".to_string());
+            assert!(
+                validate_envs(&envs).is_err(),
+                "blocked env key '{key}' must be rejected"
+            );
+        }
     }
 }

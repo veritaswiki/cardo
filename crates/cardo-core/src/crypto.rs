@@ -147,7 +147,7 @@ pub fn verify_password_argon2id(password: &str, phc_hash: &str) -> bool {
 /// Computes HMAC-SHA256 over `data` using `key` and encodes the digest as unpadded base64url.
 pub fn hmac_sha256_b64url(key: &[u8], data: &[u8]) -> String {
     let mut mac =
-        HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts keys of any byte length");
+        HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts keys of any byte length"); // INVARIANT: HMAC accepts any key length
     mac.update(data);
     base64url_encode(&mac.finalize().into_bytes())
 }
@@ -208,7 +208,9 @@ pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        if let Some(chunk) = buf.get(..n) {
+            hasher.update(chunk);
+        }
         total = total.saturating_add(n as u64);
     }
     Ok((hex::encode(hasher.finalize()), total))

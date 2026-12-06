@@ -1648,4 +1648,55 @@ mod tests {
             .unwrap();
         assert_eq!(default_logs_after.total_matched, 1);
     }
+
+    #[test]
+    fn query_logs_clamps_extreme_sqlite_limit_bounds_without_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KernelStore::open(dir.path(), None, 7).unwrap();
+
+        for i in 0..3u64 {
+            store
+                .insert_pulse(
+                    &StreamEvent {
+                        ts: Utc::now(),
+                        req_id: format!("req-limit-{i}"),
+                        source: "kernel:limit".to_string(),
+                        endpoint_id: Some("ep-limit".to_string()),
+                        kind: StreamKind::GatewayPulse,
+                        severity: Severity::Ok,
+                        status: Some(200),
+                        err_class: ErrorClass::None,
+                        ttft_ms: Some(1),
+                        total_ms: Some(2),
+                        bytes: Some(16),
+                        redacted_summary: format!("limit boundary event {i}"),
+                    },
+                    Some("hub-1"),
+                    Some("default"),
+                )
+                .unwrap();
+        }
+
+        for &(query_limit, max_limit) in &[
+            (0usize, 0usize),
+            (0usize, 50usize),
+            (1usize, 1usize),
+            (usize::MAX, 50usize),
+            (50usize, usize::MAX),
+            (i64::MAX as usize, usize::MAX),
+            (usize::MAX, usize::MAX),
+        ] {
+            let resp = store
+                .query_logs(
+                    &LogQuery {
+                        limit: query_limit,
+                        ..LogQuery::default()
+                    },
+                    max_limit,
+                )
+                .unwrap();
+            assert_eq!(resp.total_matched, 3);
+            assert!(resp.entries.len() <= 3);
+        }
+    }
 }

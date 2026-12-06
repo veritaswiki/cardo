@@ -447,13 +447,13 @@ fn truncate_utf8_with_marker(raw: &str, max_bytes: usize) -> (String, bool) {
     let approx_marker = format!("\n[cardo: truncated from {orig_len} to {max_bytes} bytes]");
     if max_bytes <= approx_marker.len() {
         let cut = floor_char_boundary(raw, max_bytes);
-        return (raw[..cut].to_string(), true);
+        return (raw.get(..cut).unwrap_or_default().to_string(), true);
     }
     let budget = max_bytes.saturating_sub(approx_marker.len());
     let cut = floor_char_boundary(raw, budget);
     let marker = format!("\n[cardo: truncated from {orig_len} to {cut} bytes]");
     let mut out = String::with_capacity(cut + marker.len());
-    out.push_str(&raw[..cut]);
+    out.push_str(raw.get(..cut).unwrap_or_default());
     out.push_str(&marker);
     // Final safety clamp if marker length varied by 1 byte
     if out.len() > max_bytes {
@@ -461,7 +461,7 @@ fn truncate_utf8_with_marker(raw: &str, max_bytes: usize) -> (String, bool) {
         let cut2 = floor_char_boundary(raw, adjusted_budget);
         let marker2 = format!("\n[cardo: truncated from {orig_len} to {cut2} bytes]");
         let mut out2 = String::with_capacity(cut2 + marker2.len());
-        out2.push_str(&raw[..cut2]);
+        out2.push_str(raw.get(..cut2).unwrap_or_default());
         out2.push_str(&marker2);
         return (out2, true);
     }
@@ -904,5 +904,85 @@ mod tests {
         assert!(json_serialized_len(&arr_body) <= 512);
         assert_eq!(arr_body["id"], 2);
         assert_eq!(arr_body["result"]["truncated"], true);
+    }
+
+    #[test]
+    fn truncate_utf8_with_marker_exhaustive_multibyte_boundaries() {
+        let sample = "Aα中🚀Bβ界🧪Cγ测试🎯tail";
+        for max_bytes in 0..=(sample.len() + 12) {
+            let (out, truncated) = truncate_utf8_with_marker(sample, max_bytes);
+            if max_bytes >= sample.len() {
+                assert!(!truncated, "max_bytes={max_bytes} should not truncate");
+                assert_eq!(out, sample);
+            } else {
+                assert!(truncated, "max_bytes={max_bytes} must truncate");
+                assert!(
+                    out.len() <= max_bytes,
+                    "max_bytes={max_bytes}: output len {} exceeded budget: {out:?}",
+                    out.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_policy_blocks_write_acronym_and_delimiter_variants_while_allowing_readonly() {
+        let profile = McpProfileConfig {
+            id: "strict".to_string(),
+            path: "/mcp/strict".to_string(),
+            upstream_id: "up1".to_string(),
+            auth_scheme: cardo_core::config::AuthSchemeRequirement::None,
+            read_only: true,
+            allow_tools: vec![],
+            deny_tools: vec![],
+            write_tool_prefixes: vec!["rm_".to_string(), "del_".to_string(), "exec_".to_string()],
+            strip_headers: vec![],
+            inject_headers: std::collections::BTreeMap::new(),
+            max_response_bytes: Some(4096),
+            rate_limit_rpm: None,
+            resource_name: None,
+            scopes: vec![],
+        };
+
+        let write_variants = [
+            "rm_file",
+            "del_item",
+            "exec_cmd",
+            "fs.delete.item",
+            "config/update/route",
+            "dbDropTable",
+            "cache_purge_all",
+            "user:setRole",
+            "patch_policy",
+            "putSecret",
+            "write_file",
+            "CREATE_TENANT",
+            "UPSERT_NODE",
+            "HTTPDeleteUser",
+            "memoryForgetEntry",
+        ];
+        for tool in write_variants {
+            assert!(
+                evaluate_tool_policy(&profile, tool).is_err(),
+                "write-like tool '{tool}' must be blocked under readonly profile"
+            );
+        }
+
+        let readonly_variants = [
+            "list_workspaces",
+            "get_status",
+            "read_logs",
+            "describe_node",
+            "health_check",
+            "search_docs",
+            "inspect_topology",
+            "fetchHTTPStatus",
+        ];
+        for tool in readonly_variants {
+            assert!(
+                evaluate_tool_policy(&profile, tool).is_ok(),
+                "readonly tool '{tool}' should be allowed under readonly profile"
+            );
+        }
     }
 }
