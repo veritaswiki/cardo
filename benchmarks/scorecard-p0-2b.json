@@ -1,0 +1,170 @@
+{
+  "schema_version": "1.0.0",
+  "benchmark_id": "p0-2b-gateway-9route-isolation",
+  "repository": "cardo",
+  "base_commit": "80a2274759f29f899ab2831e6cca92ac4bc10c38",
+  "test_target": "crates/cardo-kernel/tests/p0_2b_gateway_9route_isolation.rs",
+  "reproduce_command": "cargo test -p cardo-kernel --test p0_2b_gateway_9route_isolation -- --nocapture",
+  "isolation_contract": {
+    "bind_mode": "ephemeral 127.0.0.1:0 loopback listeners",
+    "host_ports_touched": false,
+    "static_secret_literals": 0,
+    "runtime_key_generation": "ephemeral RSA-2048 via cardo_core::exec::run_cmd_with_allowlist(openssl) + 0600 temp secret files"
+  },
+  "milestone_anchors": [
+    {
+      "id": "#1",
+      "label": "Baseline Milestone 1 (v0.1.0)",
+      "commit": "8ae9a63",
+      "cardo_steady_rss_mib": 13.56,
+      "cardo_probe_rss_mib": 6.51
+    },
+    {
+      "id": "#2",
+      "label": "Architectural Governance Convergence (B0-B6)",
+      "commit": "b9a3cab",
+      "cardo_steady_rss_mib": 14.11,
+      "cardo_probe_rss_mib": 6.46
+    },
+    {
+      "id": "#3",
+      "label": "Perf & Chaos Soak Wave (P1-A + P1-B)",
+      "commit": "35e1596",
+      "cardo_release_binary_mib": 6.81,
+      "cardo_steady_rss_mib": 13.56,
+      "chaos_peak_rss_mib": 26.26,
+      "chaos_dropped_events": 0
+    },
+    {
+      "id": "#4",
+      "label": "Single-Operator SPI & 9-Route Gateway Cutover",
+      "commit": "80a2274759f2",
+      "cardo_release_binary_mib": 7.22,
+      "cardo_steady_rss_mib": 13.82,
+      "p0_2b_routes_verified": 9
+    }
+  ],
+  "routes": [
+    {
+      "id": "amp-mcp",
+      "path": "/mcp",
+      "auth_scheme": "amp_jwt",
+      "required_scopes": ["mcp:tools"],
+      "unwrap_sse_json": false,
+      "cors_options_status": 204,
+      "unauthenticated_status": 401
+    },
+    {
+      "id": "amp-nmem",
+      "path": "/mcp/nmem",
+      "auth_scheme": "amp_jwt",
+      "required_scopes": ["mcp:nmem"],
+      "unwrap_sse_json": false,
+      "cors_options_status": 204,
+      "unauthenticated_status": 401
+    },
+    {
+      "id": "amp-ov",
+      "path": "/mcp/ov",
+      "auth_scheme": "amp_jwt",
+      "required_scopes": ["mcp:ov"],
+      "unwrap_sse_json": false,
+      "cors_options_status": 204,
+      "unauthenticated_status": 401
+    },
+    {
+      "id": "amp-norma",
+      "path": "/mcp/norma",
+      "auth_scheme": "amp_jwt",
+      "required_scopes": ["mcp:norma"],
+      "unwrap_sse_json": false,
+      "cors_options_status": 204,
+      "unauthenticated_status": 401
+    },
+    {
+      "id": "gemini-nmem",
+      "path": "/gemini/nmem/mcp",
+      "auth_scheme": "static_bearer",
+      "required_scopes": ["mcp:nmem"],
+      "unwrap_sse_json": true,
+      "cors_options_status": 204,
+      "unauthenticated_status": 401
+    },
+    {
+      "id": "agy-nmem",
+      "path": "/agy/nmem/mcp",
+      "auth_scheme": "static_bearer",
+      "required_scopes": ["agy"],
+      "unwrap_sse_json": true,
+      "cors_options_status": 204,
+      "unauthenticated_status": 401
+    },
+    {
+      "id": "gemini-patch-verify",
+      "path": "/gemini/patch-verify/mcp",
+      "auth_scheme": "static_bearer",
+      "required_scopes": ["patch:verify"],
+      "unwrap_sse_json": true,
+      "cors_options_status": 204,
+      "unauthenticated_status": 401
+    },
+    {
+      "id": "gemini-norma",
+      "path": "/gemini/norma/mcp",
+      "auth_scheme": "static_bearer",
+      "required_scopes": ["mcp:norma"],
+      "unwrap_sse_json": true,
+      "cors_options_status": 204,
+      "unauthenticated_status": 401
+    },
+    {
+      "id": "oauth-mcp",
+      "path": "/mcp/oauth",
+      "auth_scheme": "oauth21",
+      "required_scopes": ["mcp:tools"],
+      "unwrap_sse_json": false,
+      "cors_options_status": 204,
+      "unauthenticated_status": 401
+    }
+  ],
+  "adversarial_vectors": [
+    {
+      "id": "V1_SCOPE_ISOLATION",
+      "description": "mcp:nmem and agy static tokens accessing /gemini/patch-verify/mcp (patch:verify) strictly return 403 insufficient_scope; patch:verify token accessing /gemini/nmem/mcp returns 403 insufficient_scope; all 9 routes return 401 without credentials",
+      "expected_status": 403,
+      "expected_error_code": "insufficient_scope",
+      "status": "PASS"
+    },
+    {
+      "id": "V2_SSE_JSON_UNWRAP",
+      "description": "/gemini/nmem/mcp and /agy/nmem/mcp unwrap single-frame text/event-stream data frames into application/json with redacted JSON-RPC payloads",
+      "expected_status": 200,
+      "expected_content_type": "application/json",
+      "status": "PASS"
+    },
+    {
+      "id": "V3_CORS_PREFLIGHT",
+      "description": "OPTIONS preflight across all 9 routes returns 204 No Content with Origin echo, Vary: Origin, Access-Control-Allow-Methods, Access-Control-Allow-Headers, and Max-Age 600",
+      "expected_status": 204,
+      "routes_covered": 9,
+      "status": "PASS"
+    },
+    {
+      "id": "V4_PROMPT_CACHE_BYTE_ORDER",
+      "description": "tools/list pruning removes denied write tools while preserving exact non-alphabetical tool order, verbatim system_prefix, byte-for-byte identical repeated responses, and zero-mutation forwarded request bytes",
+      "byte_for_byte_response_match": true,
+      "byte_for_byte_request_forward": true,
+      "status": "PASS"
+    },
+    {
+      "id": "V5_AMP_JWT_RS256",
+      "description": "Unscoped valid RS256 AmpJwt returns 200 across /mcp, /mcp/nmem, /mcp/ov, /mcp/norma; tampered signature or wrong aud returns 401; explicit mismatched scope claim returns 403 insufficient_scope",
+      "valid_unscoped_status": 200,
+      "tampered_sig_status": 401,
+      "wrong_aud_status": 401,
+      "wrong_explicit_scope_status": 403,
+      "status": "PASS"
+    }
+  ],
+  "overall_verdict": "PASS"
+}
