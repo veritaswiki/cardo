@@ -1,6 +1,3 @@
-//! `ControlMcpSlot` trait implementation: JSON-RPC 2.0 dispatch, L2 dry-run plan,
-//! and L3 controlled apply/rollback lifecycle.
-
 use super::{
     DefaultControlMcp, MAX_PROPOSED_YAML_BYTES, MAX_STORED_PLANS, MCP_PROTOCOL_VERSION, StoredPlan,
     load_persisted_plans, load_persisted_plans_async,
@@ -71,15 +68,27 @@ impl ControlMcpSlot for DefaultControlMcp {
                 mutated_config: None,
             }),
             "tools/call" => {
-                let tool = call
+                let Some(tool) = call
                     .tool_name
                     .as_deref()
-                    .or_else(|| call.arguments.get("name").and_then(Value::as_str))
-                    .unwrap_or("");
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Ok(ControlMcpResult {
+                        ok: false,
+                        payload: self.jsonrpc_err(
+                            id,
+                            -32602,
+                            ErrorClass::ConfigInvalid,
+                            "missing required string parameter 'name'",
+                        ),
+                        err_class: ErrorClass::ConfigInvalid,
+                        mutated_config: None,
+                    });
+                };
                 let args = &call.arguments;
 
                 match tool {
-                    // --- L1 Read-Only ---
                     "cardo_status" => Ok(ControlMcpResult {
                         ok: true,
                         payload: self.jsonrpc_tool_ok(id, self.handle_l1_status(ctx)),
@@ -124,7 +133,6 @@ impl ControlMcpSlot for DefaultControlMcp {
                         mutated_config: None,
                     }),
 
-                    // --- L2 Preview (Zero Mutation) ---
                     "cardo_plan_config" => {
                         let Some(yaml) = args
                             .get("proposed_yaml")
@@ -168,7 +176,6 @@ impl ControlMcpSlot for DefaultControlMcp {
                         }
                     }
 
-                    // --- L3 Controlled Apply ---
                     "cardo_apply_plan" => {
                         if !self.config.allow_apply {
                             return Ok(ControlMcpResult {
@@ -221,7 +228,6 @@ impl ControlMcpSlot for DefaultControlMcp {
                         }
                     }
 
-                    // --- L3 Controlled Rollback ---
                     "cardo_rollback" => {
                         if !self.config.allow_apply {
                             return Ok(ControlMcpResult {
@@ -420,9 +426,6 @@ impl ControlMcpSlot for DefaultControlMcp {
             (proposed, actual_sha)
         };
 
-        // Single-owner commit invariant: backup writing, atomic swap, and plan
-        // finalization happen ONLY inside `KernelState::apply_new_config` AFTER
-        // the 8-slot self-check passes.
         let receipt = ApplyReceipt {
             plan_id: plan_id.to_string(),
             applied_at: now,
@@ -455,8 +458,6 @@ impl ControlMcpSlot for DefaultControlMcp {
             .with_context(|| "backup configuration snapshot failed validation")?;
         let restored_sha256 = restored_cfg.canonical_sha256()?;
 
-        // Backup archival (`.yaml.restored`) happens inside `KernelState::rollback_config`
-        // ONLY after 8-slot self-check passes so failed rollbacks never consume snapshots.
         let receipt = RollbackReceipt {
             rolled_back_at: Utc::now(),
             restored_from: latest
@@ -474,8 +475,6 @@ impl ControlMcpSlot for DefaultControlMcp {
             .plans
             .write()
             .map_err(|_| anyhow::anyhow!("control_mcp plans lock poisoned"))?;
-        // Merge any plans persisted concurrently by an outgoing RuntimeState before
-        // updating `plan_id` so hot-reload finalization never clobbers concurrent plans.
         for (k, v) in load_persisted_plans(&self.plans_path) {
             map.entry(k).or_insert(v);
         }

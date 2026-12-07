@@ -1,6 +1,3 @@
-//! Unified single-operator caller & admin authentication helpers (`cardo_sid_`,
-//! `cardo_pat_`, legacy admin tokens, and open dev fallback).
-
 use super::{
     PulseParams, api_err, auth_error_response, build_resource_uri, emit_gateway_pulse,
     extract_session_token, has_admin_auth_configured, headers_to_btreemap,
@@ -31,18 +28,41 @@ pub struct CallerContext {
 }
 
 impl CallerContext {
-    pub fn can_mutate_control_plane(&self) -> bool {
+    pub fn can_read_control_plane(&self) -> bool {
         match &self.kind {
             CallerKind::OpenDev | CallerKind::LegacyAdmin => true,
             CallerKind::Operator { user, .. } => !user.disabled,
             CallerKind::ApiToken { token } => {
-                token.has_scope("control:apply") || token.has_scope("control:plan")
+                token.has_scope("control:read")
+                    || token.has_scope("control:plan")
+                    || token.has_scope("control:apply")
             }
         }
     }
+
+    pub fn can_plan_control_plane(&self) -> bool {
+        match &self.kind {
+            CallerKind::OpenDev | CallerKind::LegacyAdmin => true,
+            CallerKind::Operator { user, .. } => !user.disabled,
+            CallerKind::ApiToken { token } => {
+                token.has_scope("control:plan") || token.has_scope("control:apply")
+            }
+        }
+    }
+
+    pub fn can_apply_control_plane(&self) -> bool {
+        match &self.kind {
+            CallerKind::OpenDev | CallerKind::LegacyAdmin => true,
+            CallerKind::Operator { user, .. } => !user.disabled,
+            CallerKind::ApiToken { token } => token.has_scope("control:apply"),
+        }
+    }
+
+    pub fn can_mutate_control_plane(&self) -> bool {
+        self.can_plan_control_plane()
+    }
 }
 
-/// Resolves an authenticated operator session (`cardo_sid_...`).
 pub async fn resolve_optional_user_session(
     state: &KernelState,
     headers: &HeaderMap,
@@ -64,7 +84,6 @@ pub async fn resolve_optional_user_session(
     Some(rec)
 }
 
-/// Requires an authenticated operator session (`cardo_sid_...`), returning `401` otherwise.
 pub async fn require_user_session(
     state: &KernelState,
     rt: &RuntimeState,
@@ -82,11 +101,6 @@ pub async fn require_user_session(
     }
 }
 
-/// Enforces single-operator authentication on `/api/*` and `/cardo/mcp`:
-/// 1. Accepts `cardo_sid_...` operator sessions.
-/// 2. Accepts scoped `cardo_pat_...` tokens when `required_pat_scope` is provided.
-/// 3. Preserves legacy `admin_bearer_token` / `admin_session_secret` auth.
-/// 4. Preserves open dev/test access ONLY when `users == 0 && !accounts.require_auth && !has_admin_auth_configured`.
 pub async fn require_caller_auth(
     state: &KernelState,
     rt: &RuntimeState,
@@ -222,7 +236,18 @@ pub async fn require_caller_auth(
         }
     }
 
-    let user_count = state.with_store(|s| s.count_users()).await.unwrap_or(0);
+    let user_count = match state.with_store(|s| s.count_users()).await {
+        Ok(count) => count,
+        Err(_) => {
+            return Err(api_err(
+                rt,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "auth_store_unavailable",
+                ErrorClass::Internal,
+                "authentication store unavailable",
+            ));
+        }
+    };
     if user_count > 0 || rt.config.identity.accounts.require_auth {
         return Err(api_err(
             rt,
@@ -245,8 +270,6 @@ pub async fn require_caller_auth(
     })
 }
 
-/// Backward-compatible wrapper preserving `require_admin_auth` call sites while enforcing
-/// single-operator session & PAT auth rules.
 pub async fn require_admin_auth(
     state: &KernelState,
     rt: &RuntimeState,

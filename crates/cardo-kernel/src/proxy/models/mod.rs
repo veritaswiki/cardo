@@ -1,17 +1,16 @@
-//! Logical Model Northbound routes (`/v1/models`, `/v1/chat/completions`, `/v1/responses`)
-//! for both global host config and workspace-scoped `/w/{workspace_slug}/v1/*` + auto-resolved `cardo_pat_`.
-
 mod execute;
 use execute::execute_v1_model_proxy;
 
 use crate::http_util::{
-    PulseParams, auth_error_response, build_resource_uri, emit_workspace_pulse, headers_to_btreemap,
+    PulseParams, api_err, auth_error_response, build_resource_uri, emit_workspace_pulse,
+    headers_to_btreemap, resolve_optional_user_session,
 };
 use crate::proxy::{PatScopeKind, authenticate_operator_pat};
 use crate::state::{KernelState, RuntimeState};
 use axum::Json;
 use axum::extract::Request;
-use axum::http::StatusCode;
+use axum::http::header::HeaderValue;
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use cardo_core::config::{ModelAliasConfig, normalize_route_path};
 use cardo_core::model::{ErrorClass, Severity, StreamKind};
@@ -44,7 +43,6 @@ fn render_models_list(aliases: &[ModelAliasConfig]) -> Response {
         .into_response()
 }
 
-/// Handles `GET /v1/models` on the single-operator runtime (accepts `cardo_pat_` or IdentitySlot auth).
 pub async fn handle_v1_models(state: Arc<KernelState>, req: Request) -> Response {
     let rt = state.runtime.load_full();
     let (parts, _body) = req.into_parts();
@@ -69,7 +67,6 @@ pub async fn handle_v1_models(state: Arc<KernelState>, req: Request) -> Response
     render_models_list(&rt.config.ai_pipe.model_aliases)
 }
 
-/// Handles `POST /v1/chat/completions` and `POST /v1/responses` on the single-operator runtime.
 pub async fn handle_v1_model_proxy(
     state: Arc<KernelState>,
     subpath: &'static str,
@@ -131,6 +128,64 @@ async fn authenticate_model_request(
             .is_some_and(|o| o.enabled);
 
     if !any_auth_enabled {
+        let user_count = match state.with_store(|s| s.count_users()).await {
+            Ok(count) => count,
+            Err(_) => {
+                return Err(api_err(
+                    rt,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "auth_store_unavailable",
+                    ErrorClass::Internal,
+                    "authentication store unavailable",
+                ));
+            }
+        };
+        if rt.config.identity.accounts.require_auth
+            || (rt.config.identity.accounts.enabled && user_count > 0)
+        {
+            if let Some(session) = resolve_optional_user_session(state, &parts.headers).await {
+                return Ok(AuthPrincipal {
+                    subject: format!("user:{}", session.user.username),
+                    scheme: AuthScheme::AdminSession,
+                    scopes: vec!["*".to_string()],
+                    audience: None,
+                    client_id: Some(session.session_id),
+                });
+            }
+            let norm_path = normalize_route_path(parts.uri.path());
+            let summary = format!("{} {norm_path} auth denied", parts.method);
+            emit_workspace_pulse(
+                state,
+                None,
+                None,
+                PulseParams {
+                    req_id: None,
+                    source: "ai_pipe:models".to_string(),
+                    endpoint_id: None,
+                    kind: StreamKind::GatewayPulse,
+                    severity: Severity::Warn,
+                    status: Some(StatusCode::UNAUTHORIZED.as_u16()),
+                    err_class: ErrorClass::AuthDenied,
+                    ttft_ms: None,
+                    total_ms: None,
+                    bytes: None,
+                    summary: &summary,
+                },
+            );
+            let mut resp = api_err(
+                rt,
+                StatusCode::UNAUTHORIZED,
+                "auth_required",
+                ErrorClass::AuthDenied,
+                "authentication required",
+            );
+            resp.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer realm=\"cardo\""),
+            );
+            return Err(resp);
+        }
+
         return Ok(AuthPrincipal {
             subject: "local-loopback".to_string(),
             scheme: AuthScheme::Anonymous,
