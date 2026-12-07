@@ -1,5 +1,3 @@
-//! Tool-name policy evaluation, UTF-8-safe truncation, and JSON response budget enforcement.
-
 use super::WRITE_MUTATE_VERBS;
 use cardo_core::config::McpProfileConfig;
 use serde_json::{Value, json};
@@ -20,9 +18,6 @@ impl io::Write for CountingWriter {
     }
 }
 
-/// Fast guaranteed upper bound on `serde_json::to_vec(val).len()`.
-/// Returns `None` immediately once the upper bound exceeds `limit` so the caller
-/// can fall back to exact zero-alloc `CountingWriter` measurement.
 pub(super) fn json_serialized_upper_bound(val: &Value, limit: usize) -> Option<usize> {
     fn walk(val: &Value, limit: usize, acc: &mut usize) -> bool {
         let add = match val {
@@ -77,31 +72,97 @@ pub(super) fn json_serialized_len(val: &Value) -> usize {
     }
 }
 
-pub(super) fn glob_matches(pattern: &str, candidate: &str) -> bool {
-    let pat = pattern.trim();
-    if pat.is_empty() {
-        return false;
+pub(super) fn glob_match_bytes(pattern: &[u8], candidate: &[u8]) -> bool {
+    let mut pi = 0usize;
+    let mut ci = 0usize;
+    let mut star_pi: Option<usize> = None;
+    let mut star_ci = 0usize;
+
+    while ci < candidate.len() {
+        if let Some(&pb) = pattern.get(pi) {
+            if pb == b'*' {
+                star_pi = Some(pi);
+                pi += 1;
+                star_ci = ci;
+                continue;
+            }
+            if candidate.get(ci) == Some(&pb) {
+                pi += 1;
+                ci += 1;
+                continue;
+            }
+        }
+        if let Some(sp) = star_pi {
+            star_ci += 1;
+            ci = star_ci;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
     }
-    if pat == "*" {
-        return true;
+
+    while pattern.get(pi) == Some(&b'*') {
+        pi += 1;
     }
-    if let Some(inner) = pat.strip_prefix('*').and_then(|s| s.strip_suffix('*'))
-        && !inner.is_empty()
-    {
-        return candidate.contains(inner);
-    }
-    if let Some(prefix) = pat.strip_suffix('*') {
-        return candidate.starts_with(prefix);
-    }
-    if let Some(suffix) = pat.strip_prefix('*') {
-        return candidate.ends_with(suffix);
-    }
-    candidate == pat
+
+    pi == pattern.len()
 }
 
-/// Splits a tool identifier (`memory_delete`, `deleteMemory`, `ov.write-file`)
-/// into lowercase word tokens so exact verb checks avoid false positives like
-/// `dataset_read` or `offset_get`.
+#[derive(Clone, Copy)]
+pub(super) enum GlobMatch<'a> {
+    Empty,
+    WildcardAll,
+    Exact(&'a str),
+    Prefix(&'a str),
+    Suffix(&'a str),
+    Contains(&'a str),
+    Pattern(&'a str),
+}
+
+impl<'a> GlobMatch<'a> {
+    #[inline]
+    pub(super) fn classify(raw: &'a str) -> Self {
+        let pat = raw.trim();
+        if pat.is_empty() {
+            return Self::Empty;
+        }
+        if !pat.contains('*') {
+            return Self::Exact(pat);
+        }
+        let trimmed = pat.trim_matches('*');
+        if trimmed.is_empty() {
+            return Self::WildcardAll;
+        }
+        if !trimmed.contains('*') {
+            return match (pat.starts_with('*'), pat.ends_with('*')) {
+                (true, true) => Self::Contains(trimmed),
+                (false, true) => Self::Prefix(trimmed),
+                (true, false) => Self::Suffix(trimmed),
+                (false, false) => Self::Exact(pat),
+            };
+        }
+        Self::Pattern(pat)
+    }
+
+    #[inline]
+    pub(super) fn matches(self, candidate: &str) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::WildcardAll => true,
+            Self::Exact(exact) => candidate == exact,
+            Self::Prefix(prefix) => candidate.starts_with(prefix),
+            Self::Suffix(suffix) => candidate.ends_with(suffix),
+            Self::Contains(inner) => candidate.contains(inner),
+            Self::Pattern(pat) => glob_match_bytes(pat.as_bytes(), candidate.as_bytes()),
+        }
+    }
+}
+
+#[inline]
+pub(super) fn glob_matches(pattern: &str, candidate: &str) -> bool {
+    GlobMatch::classify(pattern).matches(candidate)
+}
+
 pub(super) fn split_identifier_tokens(name: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -152,14 +213,6 @@ fn looks_like_write_tool(profile: &McpProfileConfig, tool_name: &str) -> bool {
         .any(|tok| WRITE_MUTATE_VERBS.contains(&tok.as_str()))
 }
 
-/// Evaluates whether `tool_name` is permitted under `profile`.
-///
-/// Precedence:
-/// 1. `deny_tools` always blocks.
-/// 2. If `allow_tools` is non-empty, the tool MUST match `allow_tools` (and an
-///    explicit whitelist entry overrides the heuristic `read_only` verb check).
-/// 3. If `read_only == true` (with empty `allow_tools`), write/delete/mutate
-///    tools are blocked.
 pub fn evaluate_tool_policy(
     profile: &McpProfileConfig,
     tool_name: &str,
@@ -217,7 +270,6 @@ pub(super) fn truncate_utf8_with_marker(raw: &str, max_bytes: usize) -> (String,
         return (raw.to_string(), false);
     }
     let orig_len = raw.len();
-    // Reserve space for the structured marker; iterate once so `kept` matches exact prefix bytes.
     let approx_marker = format!("\n[cardo: truncated from {orig_len} to {max_bytes} bytes]");
     if max_bytes <= approx_marker.len() {
         let cut = floor_char_boundary(raw, max_bytes);
@@ -229,7 +281,6 @@ pub(super) fn truncate_utf8_with_marker(raw: &str, max_bytes: usize) -> (String,
     let mut out = String::with_capacity(cut + marker.len());
     out.push_str(raw.get(..cut).unwrap_or_default());
     out.push_str(&marker);
-    // Final safety clamp if marker length varied by 1 byte
     if out.len() > max_bytes {
         let adjusted_budget = max_bytes.saturating_sub(marker.len());
         let cut2 = floor_char_boundary(raw, adjusted_budget);
@@ -237,7 +288,14 @@ pub(super) fn truncate_utf8_with_marker(raw: &str, max_bytes: usize) -> (String,
         let mut out2 = String::with_capacity(cut2 + marker2.len());
         out2.push_str(raw.get(..cut2).unwrap_or_default());
         out2.push_str(&marker2);
-        return (out2, true);
+        if out2.len() <= max_bytes {
+            return (out2, true);
+        }
+        let fallback_cut = floor_char_boundary(raw, max_bytes);
+        return (
+            raw.get(..fallback_cut).unwrap_or_default().to_string(),
+            true,
+        );
     }
     (out, true)
 }
@@ -275,7 +333,6 @@ fn truncate_strings_in_value(val: &mut Value, max_per_string: usize) -> bool {
         Value::Object(map) => {
             let mut changed = false;
             for (k, v) in map.iter_mut() {
-                // Keep JSON-RPC envelope fields and tool names intact
                 if matches!(k.as_str(), "jsonrpc" | "id" | "type" | "name") {
                     continue;
                 }
@@ -289,6 +346,38 @@ fn truncate_strings_in_value(val: &mut Value, max_per_string: usize) -> bool {
     }
 }
 
+fn truncate_json_string_id(raw: &str, max_json_bytes: usize) -> Option<Value> {
+    if max_json_bytes < 2 {
+        return None;
+    }
+    let mut cap = max_json_bytes.saturating_sub(2).min(raw.len());
+    loop {
+        let cut = floor_char_boundary(raw, cap);
+        let val = Value::String(raw.get(..cut).unwrap_or_default().to_string());
+        if json_serialized_len(&val) <= max_json_bytes {
+            return Some(val);
+        }
+        if cut == 0 {
+            return None;
+        }
+        cap = cut / 2;
+    }
+}
+
+fn build_truncated_fallback_body(id: Value, orig_bytes: usize, limit: usize) -> Value {
+    let summary_text = format!("[cardo: truncated from {orig_bytes} to {limit} bytes]");
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "content": [{ "type": "text", "text": summary_text }],
+            "truncated": true,
+            "original_bytes": orig_bytes,
+            "max_response_bytes": limit,
+        }
+    })
+}
+
 pub(super) fn enforce_json_response_budget(body: &mut Value, limit: usize) -> bool {
     if json_serialized_upper_bound(body, limit).is_some() {
         return false;
@@ -298,7 +387,6 @@ pub(super) fn enforce_json_response_budget(body: &mut Value, limit: usize) -> bo
         return false;
     }
 
-    // Attempt targeted truncation of MCP content text blocks / result strings first.
     let mut target_str_cap = limit.saturating_sub(128).max(64);
     for _ in 0..6 {
         if let Some(result) = body.get_mut("result") {
@@ -317,19 +405,52 @@ pub(super) fn enforce_json_response_budget(body: &mut Value, limit: usize) -> bo
         target_str_cap /= 2;
     }
 
-    // Fallback: replace `result` with a bounded structured text summary when a huge
-    // non-string array/object exceeds `limit`.
-    let id = body.get("id").cloned().unwrap_or(Value::Null);
-    let summary_text = format!("[cardo: truncated from {orig_bytes} to {limit} bytes]");
-    *body = json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": {
-            "content": [{ "type": "text", "text": summary_text }],
-            "truncated": true,
-            "original_bytes": orig_bytes,
-            "max_response_bytes": limit,
+    let orig_id = body.get("id").cloned().unwrap_or(Value::Null);
+    let candidate = build_truncated_fallback_body(orig_id.clone(), orig_bytes, limit);
+    if json_serialized_len(&candidate) <= limit {
+        *body = candidate;
+        return true;
+    }
+
+    let null_fallback = build_truncated_fallback_body(Value::Null, orig_bytes, limit);
+    let null_len = json_serialized_len(&null_fallback);
+    if null_len <= limit {
+        if let Value::String(id_str) = &orig_id {
+            let id_json_budget = limit.saturating_sub(null_len).saturating_add(4);
+            if let Some(bounded_id) = truncate_json_string_id(id_str, id_json_budget) {
+                let bounded_fallback = build_truncated_fallback_body(bounded_id, orig_bytes, limit);
+                if json_serialized_len(&bounded_fallback) <= limit {
+                    *body = bounded_fallback;
+                    return true;
+                }
+            }
         }
+        *body = null_fallback;
+        return true;
+    }
+
+    let minimal_rpc = json!({
+        "jsonrpc": "2.0",
+        "id": Value::Null,
+        "result": { "truncated": true }
     });
+    if json_serialized_len(&minimal_rpc) <= limit {
+        *body = minimal_rpc;
+        return true;
+    }
+
+    let tiny_obj = json!({ "truncated": true });
+    if json_serialized_len(&tiny_obj) <= limit {
+        *body = tiny_obj;
+        return true;
+    }
+
+    if limit >= 4 {
+        *body = Value::Null;
+    } else if limit >= 2 {
+        *body = json!({});
+    } else {
+        *body = json!(0);
+    }
     true
 }

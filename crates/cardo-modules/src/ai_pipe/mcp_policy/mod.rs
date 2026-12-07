@@ -1,6 +1,3 @@
-//! Virtual MCP profile matching, tool policy enforcement (`tools/call` + `tools/list`),
-//! bad-header stripping, header injection, and UTF-8-safe bounded response truncation.
-
 use crate::ai_pipe::{DEFAULT_MAX_RESPONSE_BYTES, DefaultAiPipe};
 use cardo_core::config::{McpProfileConfig, normalize_route_path_str, path_matches_prefix};
 use cardo_core::model::ErrorClass;
@@ -9,8 +6,6 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-/// Token verbs indicating mutating/destructive MCP tool operations blocked when
-/// `profile.read_only == true` (unless explicitly whitelisted in `allow_tools`).
 pub(super) const WRITE_MUTATE_VERBS: &[&str] = &[
     "add", "create", "update", "delete", "write", "edit", "remove", "set", "put", "patch", "apply",
     "sync", "forget", "revise", "resolve", "purge", "drop", "save", "store", "insert", "mutate",
@@ -22,6 +17,21 @@ enum CompiledGlob {
     Prefix(String),
     Suffix(String),
     Contains(String),
+    Pattern(String),
+}
+
+impl CompiledGlob {
+    #[inline]
+    fn matches(&self, candidate: &str) -> bool {
+        let matcher = match self {
+            Self::WildcardAll => GlobMatch::WildcardAll,
+            Self::Prefix(p) => GlobMatch::Prefix(p.as_str()),
+            Self::Suffix(s) => GlobMatch::Suffix(s.as_str()),
+            Self::Contains(c) => GlobMatch::Contains(c.as_str()),
+            Self::Pattern(pat) => GlobMatch::Pattern(pat.as_str()),
+        };
+        matcher.matches(candidate)
+    }
 }
 
 enum ExactToolLookup {
@@ -50,22 +60,14 @@ impl CompiledToolSet {
         let mut exact_vec = Vec::with_capacity(patterns.len());
         let mut globs = Vec::new();
         for raw in patterns {
-            let pat = raw.trim();
-            if pat.is_empty() {
-                continue;
-            }
-            if pat == "*" {
-                globs.push(CompiledGlob::WildcardAll);
-            } else if let Some(inner) = pat.strip_prefix('*').and_then(|s| s.strip_suffix('*'))
-                && !inner.is_empty()
-            {
-                globs.push(CompiledGlob::Contains(inner.to_string()));
-            } else if let Some(prefix) = pat.strip_suffix('*') {
-                globs.push(CompiledGlob::Prefix(prefix.to_string()));
-            } else if let Some(suffix) = pat.strip_prefix('*') {
-                globs.push(CompiledGlob::Suffix(suffix.to_string()));
-            } else {
-                exact_vec.push(pat.to_string());
+            match GlobMatch::classify(raw) {
+                GlobMatch::Empty => {}
+                GlobMatch::WildcardAll => globs.push(CompiledGlob::WildcardAll),
+                GlobMatch::Exact(exact) => exact_vec.push(exact.to_string()),
+                GlobMatch::Prefix(prefix) => globs.push(CompiledGlob::Prefix(prefix.to_string())),
+                GlobMatch::Suffix(suffix) => globs.push(CompiledGlob::Suffix(suffix.to_string())),
+                GlobMatch::Contains(inner) => globs.push(CompiledGlob::Contains(inner.to_string())),
+                GlobMatch::Pattern(pat) => globs.push(CompiledGlob::Pattern(pat.to_string())),
             }
         }
         let is_empty = exact_vec.is_empty() && globs.is_empty();
@@ -86,16 +88,7 @@ impl CompiledToolSet {
         if self.exact.contains(candidate) {
             return true;
         }
-        for g in &self.globs {
-            match g {
-                CompiledGlob::WildcardAll => return true,
-                CompiledGlob::Prefix(p) if candidate.starts_with(p.as_str()) => return true,
-                CompiledGlob::Suffix(s) if candidate.ends_with(s.as_str()) => return true,
-                CompiledGlob::Contains(c) if candidate.contains(c.as_str()) => return true,
-                _ => {}
-            }
-        }
-        false
+        self.globs.iter().any(|g| g.matches(candidate))
     }
 }
 
@@ -165,7 +158,6 @@ impl CompiledProfile {
             .any(|tok| WRITE_MUTATE_VERBS.contains(&tok.as_str()))
     }
 
-    /// Zero-allocation boolean check for hot-path `tools/list` filtering.
     #[inline]
     fn is_tool_allowed(&self, read_only: bool, tool_name: &str) -> bool {
         let trimmed = tool_name.trim();
@@ -229,17 +221,17 @@ impl CompiledProfile {
     }
 }
 
-/// Zero-allocation byte counter for exact `serde_json` serialized size calculation.
 mod budget;
 pub use budget::evaluate_tool_policy;
+use budget::{
+    GlobMatch, enforce_json_response_budget, split_identifier_tokens, truncate_utf8_with_marker,
+};
 #[cfg(test)]
-use budget::json_serialized_len;
-use budget::{enforce_json_response_budget, split_identifier_tokens, truncate_utf8_with_marker};
+use budget::{glob_matches, json_serialized_len};
 
 impl DefaultAiPipe {
     pub(in crate::ai_pipe) fn match_profile_impl(&self, path: &str) -> Option<McpProfileConfig> {
         let norm = normalize_route_path_str(path);
-        // Fast exact match first (avoid SipHash for typical small profile sets)
         if self.compiled_profiles.len() <= 16 {
             for compiled in &self.compiled_profiles {
                 if compiled.norm_path == norm {
@@ -249,7 +241,6 @@ impl DefaultAiPipe {
         } else if let Some(&idx) = self.profiles_by_exact_path.get(norm) {
             return Some(self.config.mcp_profiles[idx].clone());
         }
-        // Longest segment-boundary prefix match (`prefix_order` pre-sorted longest-first)
         for &idx in &self.prefix_order {
             let compiled = &self.compiled_profiles[idx];
             if path_matches_prefix(norm, &compiled.norm_path) {
@@ -299,7 +290,6 @@ impl DefaultAiPipe {
             };
         };
 
-        // 1. Header stripping (case-insensitive via pre-lowercased HashSet)
         let mut stripped_headers = Vec::new();
         for hdr_name in headers.keys() {
             if compiled.should_strip_header(hdr_name) {
@@ -308,7 +298,6 @@ impl DefaultAiPipe {
         }
         let injected_headers = profile.inject_headers.clone();
 
-        // 2. Inspect JSON-RPC request(s) for `tools/call` policy enforcement (zero-alloc slice)
         let mut detected_tool_name: Option<String> = None;
         if let Some(payload) = body {
             let items: &[Value] = match payload {
@@ -353,8 +342,6 @@ impl DefaultAiPipe {
             }
         }
 
-        // `DefaultAiPipe` never mutates request JSON; returning `None` lets the proxy
-        // forward original request bytes zero-copy without deep-cloning & re-encoding JSON.
         McpInspectDecision::Allow {
             forwarded_body: None,
             stripped_headers,
@@ -382,7 +369,6 @@ impl DefaultAiPipe {
         let mut matched_tools_list = false;
         let read_only = profile.read_only;
 
-        // 1. Filter `result.tools` on `tools/list` responses (single object or JSON-RPC batch array)
         let items: &mut [Value] = match &mut body {
             Value::Array(arr) => arr.as_mut_slice(),
             obj @ Value::Object(_) => std::slice::from_mut(obj),
@@ -414,7 +400,6 @@ impl DefaultAiPipe {
             (None, None)
         };
 
-        // 2. Enforce `max_response_bytes`
         let truncated = match profile.max_response_bytes {
             Some(limit) if limit > 0 => enforce_json_response_budget(&mut body, limit),
             _ => false,
@@ -659,6 +644,268 @@ mod tests {
             assert!(
                 evaluate_tool_policy(&profile, tool).is_ok(),
                 "readonly tool '{tool}' should be allowed under readonly profile"
+            );
+        }
+    }
+
+    #[test]
+    fn complex_globs_middle_multi_consecutive_and_non_backtracking() {
+        let mut deny_profile = sample_profile();
+        deny_profile.read_only = false;
+        deny_profile.deny_tools = vec![
+            "db_*_drop".to_string(),
+            "*prod*delete*".to_string(),
+            "mem_*_write*".to_string(),
+        ];
+        let compiled_deny = CompiledProfile::compile(0, &deny_profile, "/mcp/test".to_string());
+
+        for blocked in [
+            "db_users_drop",
+            "db__drop",
+            "db_main_table_drop",
+            "prod_delete",
+            "run_prod_db_delete_all",
+            "mem_cache_write",
+            "mem_v2_write_batch",
+        ] {
+            assert!(
+                evaluate_tool_policy(&deny_profile, blocked).is_err(),
+                "expected deny for {blocked}"
+            );
+            assert!(
+                compiled_deny
+                    .evaluate_tool_policy(&deny_profile, blocked)
+                    .is_err()
+            );
+            assert!(!compiled_deny.is_tool_allowed(deny_profile.read_only, blocked));
+        }
+
+        for allowed in [
+            "db_drop",
+            "db_users_read",
+            "prod_list",
+            "staging_delete",
+            "mem_cache_read",
+        ] {
+            assert!(
+                evaluate_tool_policy(&deny_profile, allowed).is_ok(),
+                "expected allow for {allowed}"
+            );
+            assert!(
+                compiled_deny
+                    .evaluate_tool_policy(&deny_profile, allowed)
+                    .is_ok()
+            );
+            assert!(compiled_deny.is_tool_allowed(deny_profile.read_only, allowed));
+        }
+
+        for multi_star in ["*", "**", "***", "****"] {
+            assert!(glob_matches(multi_star, ""));
+            assert!(glob_matches(multi_star, "any_tool_name"));
+            let mut allow_all = sample_profile();
+            allow_all.read_only = true;
+            allow_all.allow_tools = vec![multi_star.to_string()];
+            let compiled = CompiledProfile::compile(0, &allow_all, "/mcp/test".to_string());
+            assert!(evaluate_tool_policy(&allow_all, "db_users_drop").is_ok());
+            assert!(
+                compiled
+                    .evaluate_tool_policy(&allow_all, "db_users_drop")
+                    .is_ok()
+            );
+            assert!(compiled.is_tool_allowed(allow_all.read_only, "db_users_drop"));
+
+            let mut deny_all = sample_profile();
+            deny_all.read_only = false;
+            deny_all.deny_tools = vec![multi_star.to_string()];
+            let compiled_block = CompiledProfile::compile(0, &deny_all, "/mcp/test".to_string());
+            assert!(evaluate_tool_policy(&deny_all, "read_only_tool").is_err());
+            assert!(
+                compiled_block
+                    .evaluate_tool_policy(&deny_all, "read_only_tool")
+                    .is_err()
+            );
+            assert!(!compiled_block.is_tool_allowed(deny_all.read_only, "read_only_tool"));
+        }
+
+        let long_pat = format!("{}b", "a*".repeat(40));
+        let long_miss = "a".repeat(2000);
+        let long_hit = format!("{}b", "a".repeat(2000));
+        assert!(!glob_matches(&long_pat, &long_miss));
+        assert!(glob_matches(&long_pat, &long_hit));
+
+        let compiled_long = CompiledToolSet::compile(&[long_pat]);
+        assert!(!compiled_long.matches(&long_miss));
+        assert!(compiled_long.matches(&long_hit));
+    }
+
+    #[test]
+    fn glob_policy_and_compiled_profile_are_100_percent_consistent_across_matrix() {
+        let patterns = [
+            "",
+            "   ",
+            "*",
+            "**",
+            "***",
+            "exact_tool",
+            "prefix_*",
+            "prefix_**",
+            "*_suffix",
+            "**_suffix",
+            "*mid*",
+            "**mid**",
+            "a*b",
+            "a**b",
+            "a*b*c",
+            "*a*b*",
+            "a*b*",
+            "*a*b",
+            "db_*_drop",
+            "*prod*delete*",
+            "mem_*_write*",
+        ];
+        let candidates = [
+            "",
+            " ",
+            "exact_tool",
+            "prefix_",
+            "prefix_alpha",
+            "_suffix",
+            "beta_suffix",
+            "mid",
+            "x_mid_y",
+            "ab",
+            "axxb",
+            "abc",
+            "axbyc",
+            "axbycz",
+            "zzaxby",
+            "db__drop",
+            "db_users_drop",
+            "db_drop",
+            "my_prod_delete_job",
+            "prod_read",
+            "mem_kv_write_all",
+            "mem_kv_read",
+            "unrelated_tool",
+        ];
+
+        for pat in patterns {
+            let compiled_set = CompiledToolSet::compile(&[pat.to_string()]);
+            for cand in candidates {
+                assert_eq!(
+                    glob_matches(pat, cand),
+                    compiled_set.matches(cand),
+                    "mismatch for pattern={pat:?}, candidate={cand:?}"
+                );
+            }
+
+            let mut allow_profile = sample_profile();
+            allow_profile.read_only = false;
+            allow_profile.allow_tools = vec![pat.to_string()];
+            let compiled_allow =
+                CompiledProfile::compile(0, &allow_profile, "/mcp/test".to_string());
+
+            let mut deny_profile = sample_profile();
+            deny_profile.read_only = false;
+            deny_profile.deny_tools = vec![pat.to_string()];
+            let compiled_deny = CompiledProfile::compile(0, &deny_profile, "/mcp/test".to_string());
+
+            for cand in candidates {
+                let eval_allow = evaluate_tool_policy(&allow_profile, cand).is_ok();
+                assert_eq!(
+                    eval_allow,
+                    compiled_allow
+                        .evaluate_tool_policy(&allow_profile, cand)
+                        .is_ok(),
+                    "allow_tools evaluate mismatch for pat={pat:?}, cand={cand:?}"
+                );
+                assert_eq!(
+                    eval_allow,
+                    compiled_allow.is_tool_allowed(allow_profile.read_only, cand),
+                    "allow_tools is_tool_allowed mismatch for pat={pat:?}, cand={cand:?}"
+                );
+
+                let eval_deny = evaluate_tool_policy(&deny_profile, cand).is_ok();
+                assert_eq!(
+                    eval_deny,
+                    compiled_deny
+                        .evaluate_tool_policy(&deny_profile, cand)
+                        .is_ok(),
+                    "deny_tools evaluate mismatch for pat={pat:?}, cand={cand:?}"
+                );
+                assert_eq!(
+                    eval_deny,
+                    compiled_deny.is_tool_allowed(deny_profile.read_only, cand),
+                    "deny_tools is_tool_allowed mismatch for pat={pat:?}, cand={cand:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn truncate_utf8_with_marker_tiny_budgets_with_cjk_and_emoji() {
+        let sample = "🚀🎉你好世界🌍测试文本";
+        for max_bytes in [0usize, 1, 2, 3, 4, 8, 16, 32] {
+            let (out, truncated) = truncate_utf8_with_marker(sample, max_bytes);
+            assert!(truncated, "expected truncation at max_bytes={max_bytes}");
+            assert!(
+                out.len() <= max_bytes,
+                "out.len()={} exceeded max_bytes={max_bytes}",
+                out.len()
+            );
+            assert!(std::str::from_utf8(out.as_bytes()).is_ok());
+        }
+    }
+
+    #[test]
+    fn enforce_json_response_budget_bounds_normal_and_oversized_ids() {
+        let numbers: Vec<i32> = (0..500).collect();
+        let mut normal_id_body = json!({
+            "jsonrpc": "2.0",
+            "id": "req-normal-42",
+            "result": { "numbers": numbers }
+        });
+        assert!(enforce_json_response_budget(&mut normal_id_body, 512));
+        assert!(json_serialized_len(&normal_id_body) <= 512);
+        assert_eq!(normal_id_body["jsonrpc"], "2.0");
+        assert_eq!(normal_id_body["id"], "req-normal-42");
+        assert_eq!(normal_id_body["result"]["truncated"], true);
+
+        let oversized_id = "id_你好🚀_".repeat(300);
+        let mut oversized_id_body = json!({
+            "jsonrpc": "2.0",
+            "id": oversized_id,
+            "result": { "numbers": (0..500).collect::<Vec<i32>>() }
+        });
+        assert!(enforce_json_response_budget(&mut oversized_id_body, 512));
+        assert!(
+            json_serialized_len(&oversized_id_body) <= 512,
+            "oversized id fallback exceeded limit: {}",
+            json_serialized_len(&oversized_id_body)
+        );
+        assert_eq!(oversized_id_body["jsonrpc"], "2.0");
+        assert_eq!(oversized_id_body["result"]["truncated"], true);
+
+        let escaped_oversized_id = "\"".repeat(1024);
+        let mut escaped_id_body = json!({
+            "jsonrpc": "2.0",
+            "id": escaped_oversized_id,
+            "result": { "numbers": (0..500).collect::<Vec<i32>>() }
+        });
+        assert!(enforce_json_response_budget(&mut escaped_id_body, 256));
+        assert!(json_serialized_len(&escaped_id_body) <= 256);
+
+        for tiny_limit in [1usize, 2, 4, 16, 32, 64, 128] {
+            let mut tiny_body = json!({
+                "jsonrpc": "2.0",
+                "id": "x".repeat(512),
+                "result": { "numbers": (0..200).collect::<Vec<i32>>() }
+            });
+            assert!(enforce_json_response_budget(&mut tiny_body, tiny_limit));
+            assert!(
+                json_serialized_len(&tiny_body) <= tiny_limit,
+                "tiny_limit={tiny_limit} exceeded: {}",
+                json_serialized_len(&tiny_body)
             );
         }
     }
