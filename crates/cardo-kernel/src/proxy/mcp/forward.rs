@@ -30,6 +30,48 @@ use cardo_core::redact::redact_json_value;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+struct McpPulseCtx {
+    workspace_id: Option<String>,
+    used_token_id: Option<String>,
+    req_id: String,
+    source: String,
+    endpoint_id: String,
+    started: Instant,
+}
+
+impl McpPulseCtx {
+    #[allow(clippy::too_many_arguments)]
+    fn emit(
+        self,
+        state: &KernelState,
+        severity: Severity,
+        status: u16,
+        err_class: ErrorClass,
+        ttft_ms: Option<u64>,
+        bytes: Option<u64>,
+        summary: &str,
+    ) {
+        emit_workspace_pulse(
+            state,
+            self.workspace_id,
+            self.used_token_id,
+            PulseParams {
+                req_id: Some(self.req_id),
+                source: self.source,
+                endpoint_id: Some(self.endpoint_id),
+                kind: StreamKind::GatewayPulse,
+                severity,
+                status: Some(status),
+                err_class,
+                ttft_ms,
+                total_ms: Some(self.started.elapsed().as_millis() as u64),
+                bytes,
+                summary,
+            },
+        );
+    }
+}
+
 pub(super) async fn handle_mcp_proxy_inner(
     state: Arc<KernelState>,
     rt: Arc<RuntimeState>,
@@ -38,12 +80,15 @@ pub(super) async fn handle_mcp_proxy_inner(
     norm_path: String,
     req: Request,
 ) -> Response {
-    let started = Instant::now();
-    let req_id = uuid::Uuid::new_v4().simple().to_string();
     let method = req.method().clone();
-    let pulse_source = format!("ai_pipe:{}", profile.id);
-    let workspace_id: Option<String> = None;
-    let used_token_id = token.as_ref().map(|t| t.token_id.clone());
+    let pulse = McpPulseCtx {
+        workspace_id: None,
+        used_token_id: token.as_ref().map(|t| t.token_id.clone()),
+        req_id: uuid::Uuid::new_v4().simple().to_string(),
+        source: format!("ai_pipe:{}", profile.id),
+        endpoint_id: profile.upstream_id.clone(),
+        started: Instant::now(),
+    };
 
     if method == Method::OPTIONS {
         return build_mcp_cors_preflight_response(req.headers());
@@ -84,23 +129,14 @@ pub(super) async fn handle_mcp_proxy_inner(
                     &profile.scopes,
                 ) {
                     let summary = format!("{method} {norm_path} insufficient_scope");
-                    emit_workspace_pulse(
+                    pulse.emit(
                         &state,
-                        workspace_id,
-                        used_token_id,
-                        PulseParams {
-                            req_id: Some(req_id),
-                            source: pulse_source,
-                            endpoint_id: Some(profile.upstream_id.clone()),
-                            kind: StreamKind::GatewayPulse,
-                            severity: Severity::Warn,
-                            status: Some(StatusCode::FORBIDDEN.as_u16()),
-                            err_class: ErrorClass::AuthDenied,
-                            ttft_ms: None,
-                            total_ms: Some(started.elapsed().as_millis() as u64),
-                            bytes: None,
-                            summary: &summary,
-                        },
+                        Severity::Warn,
+                        StatusCode::FORBIDDEN.as_u16(),
+                        ErrorClass::AuthDenied,
+                        None,
+                        None,
+                        &summary,
                     );
                     return api_err(
                         &rt,
@@ -116,23 +152,14 @@ pub(super) async fn handle_mcp_proxy_inner(
             }
             Err(auth_err) => {
                 let summary = format!("{method} {norm_path} auth denied");
-                emit_workspace_pulse(
+                pulse.emit(
                     &state,
-                    workspace_id,
-                    used_token_id,
-                    PulseParams {
-                        req_id: Some(req_id),
-                        source: pulse_source,
-                        endpoint_id: Some(profile.upstream_id.clone()),
-                        kind: StreamKind::GatewayPulse,
-                        severity: Severity::Warn,
-                        status: Some(auth_err.http_status()),
-                        err_class: ErrorClass::AuthDenied,
-                        ttft_ms: None,
-                        total_ms: Some(started.elapsed().as_millis() as u64),
-                        bytes: None,
-                        summary: &summary,
-                    },
+                    Severity::Warn,
+                    auth_err.http_status(),
+                    ErrorClass::AuthDenied,
+                    None,
+                    None,
+                    &summary,
                 );
                 return auth_error_response(&rt, &auth_err);
             }
@@ -142,23 +169,14 @@ pub(super) async fn handle_mcp_proxy_inner(
     // 2. Bounded Yang-plane inflight limiter + active_streams RAII tracking.
     let Some(stream_guard) = state.try_acquire_stream_guard(&rt) else {
         let summary = format!("{method} {norm_path} overloaded (max_inflight_streams reached)");
-        emit_workspace_pulse(
+        pulse.emit(
             &state,
-            workspace_id,
-            used_token_id,
-            PulseParams {
-                req_id: Some(req_id),
-                source: pulse_source,
-                endpoint_id: Some(profile.upstream_id.clone()),
-                kind: StreamKind::GatewayPulse,
-                severity: Severity::Warn,
-                status: Some(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
-                err_class: ErrorClass::RateLimited,
-                ttft_ms: None,
-                total_ms: Some(started.elapsed().as_millis() as u64),
-                bytes: None,
-                summary: &summary,
-            },
+            Severity::Warn,
+            StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            ErrorClass::RateLimited,
+            None,
+            None,
+            &summary,
         );
         return overloaded_503_response(&rt);
     };
@@ -169,23 +187,14 @@ pub(super) async fn handle_mcp_proxy_inner(
         Ok(b) => b,
         Err(resp) => {
             let summary = format!("{method} {norm_path} request body exceeds limit");
-            emit_workspace_pulse(
+            pulse.emit(
                 &state,
-                workspace_id,
-                used_token_id,
-                PulseParams {
-                    req_id: Some(req_id),
-                    source: pulse_source,
-                    endpoint_id: Some(profile.upstream_id.clone()),
-                    kind: StreamKind::GatewayPulse,
-                    severity: Severity::Warn,
-                    status: Some(StatusCode::PAYLOAD_TOO_LARGE.as_u16()),
-                    err_class: ErrorClass::PolicyBlocked,
-                    ttft_ms: None,
-                    total_ms: Some(started.elapsed().as_millis() as u64),
-                    bytes: None,
-                    summary: &summary,
-                },
+                Severity::Warn,
+                StatusCode::PAYLOAD_TOO_LARGE.as_u16(),
+                ErrorClass::PolicyBlocked,
+                None,
+                None,
+                &summary,
             );
             return resp;
         }
@@ -213,23 +222,14 @@ pub(super) async fn handle_mcp_proxy_inner(
         } => {
             let clean_reason = scrub_text(&rt, &reason);
             let summary = format!("{method} {norm_path} blocked: {clean_reason}");
-            emit_workspace_pulse(
+            pulse.emit(
                 &state,
-                workspace_id,
-                used_token_id,
-                PulseParams {
-                    req_id: Some(req_id),
-                    source: pulse_source,
-                    endpoint_id: Some(profile.upstream_id.clone()),
-                    kind: StreamKind::GatewayPulse,
-                    severity: Severity::Warn,
-                    status: Some(http_status),
-                    err_class,
-                    ttft_ms: None,
-                    total_ms: Some(started.elapsed().as_millis() as u64),
-                    bytes: None,
-                    summary: &summary,
-                },
+                Severity::Warn,
+                http_status,
+                err_class,
+                None,
+                None,
+                &summary,
             );
             rt.modules.vault_ref().redact_json(&mut jsonrpc_error);
             redact_json_value(&mut jsonrpc_error);
@@ -263,23 +263,14 @@ pub(super) async fn handle_mcp_proxy_inner(
         .cloned();
     let Some(upstream) = upstream_opt else {
         let summary = format!("unknown upstream_id '{}'", profile.upstream_id);
-        emit_workspace_pulse(
+        pulse.emit(
             &state,
-            workspace_id,
-            used_token_id,
-            PulseParams {
-                req_id: Some(req_id),
-                source: pulse_source,
-                endpoint_id: Some(profile.upstream_id.clone()),
-                kind: StreamKind::GatewayPulse,
-                severity: Severity::Critical,
-                status: Some(StatusCode::BAD_GATEWAY.as_u16()),
-                err_class: ErrorClass::UpstreamError,
-                ttft_ms: None,
-                total_ms: Some(started.elapsed().as_millis() as u64),
-                bytes: None,
-                summary: &summary,
-            },
+            Severity::Critical,
+            StatusCode::BAD_GATEWAY.as_u16(),
+            ErrorClass::UpstreamError,
+            None,
+            None,
+            &summary,
         );
         return api_err(
             &rt,
@@ -301,23 +292,14 @@ pub(super) async fn handle_mcp_proxy_inner(
         Ok(h) => h,
         Err(_) => {
             let summary = format!("upstream '{}' credentials unavailable", upstream.id);
-            emit_workspace_pulse(
+            pulse.emit(
                 &state,
-                workspace_id,
-                used_token_id,
-                PulseParams {
-                    req_id: Some(req_id),
-                    source: pulse_source,
-                    endpoint_id: Some(upstream.id.clone()),
-                    kind: StreamKind::GatewayPulse,
-                    severity: Severity::Critical,
-                    status: Some(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
-                    err_class: ErrorClass::AuthDenied,
-                    ttft_ms: None,
-                    total_ms: Some(started.elapsed().as_millis() as u64),
-                    bytes: None,
-                    summary: &summary,
-                },
+                Severity::Critical,
+                StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                ErrorClass::AuthDenied,
+                None,
+                None,
+                &summary,
             );
             return api_err(
                 &rt,
@@ -347,23 +329,14 @@ pub(super) async fn handle_mcp_proxy_inner(
         Ok(Ok(resp)) => resp,
         Ok(Err(_)) => {
             let summary = format!("{method} {norm_path} upstream unreachable");
-            emit_workspace_pulse(
+            pulse.emit(
                 &state,
-                workspace_id,
-                used_token_id,
-                PulseParams {
-                    req_id: Some(req_id),
-                    source: pulse_source,
-                    endpoint_id: Some(upstream.id.clone()),
-                    kind: StreamKind::GatewayPulse,
-                    severity: Severity::Critical,
-                    status: Some(StatusCode::BAD_GATEWAY.as_u16()),
-                    err_class: ErrorClass::UpstreamError,
-                    ttft_ms: None,
-                    total_ms: Some(started.elapsed().as_millis() as u64),
-                    bytes: None,
-                    summary: &summary,
-                },
+                Severity::Critical,
+                StatusCode::BAD_GATEWAY.as_u16(),
+                ErrorClass::UpstreamError,
+                None,
+                None,
+                &summary,
             );
             return api_err(
                 &rt,
@@ -375,23 +348,14 @@ pub(super) async fn handle_mcp_proxy_inner(
         }
         Err(_) => {
             let summary = format!("{method} {norm_path} upstream timed out");
-            emit_workspace_pulse(
+            pulse.emit(
                 &state,
-                workspace_id,
-                used_token_id,
-                PulseParams {
-                    req_id: Some(req_id),
-                    source: pulse_source,
-                    endpoint_id: Some(upstream.id.clone()),
-                    kind: StreamKind::GatewayPulse,
-                    severity: Severity::Critical,
-                    status: Some(StatusCode::GATEWAY_TIMEOUT.as_u16()),
-                    err_class: ErrorClass::UpstreamTimeout,
-                    ttft_ms: None,
-                    total_ms: Some(started.elapsed().as_millis() as u64),
-                    bytes: None,
-                    summary: &summary,
-                },
+                Severity::Critical,
+                StatusCode::GATEWAY_TIMEOUT.as_u16(),
+                ErrorClass::UpstreamTimeout,
+                None,
+                None,
+                &summary,
             );
             return api_err(
                 &rt,
@@ -403,7 +367,7 @@ pub(super) async fn handle_mcp_proxy_inner(
         }
     };
 
-    let ttft_ms = started.elapsed().as_millis() as u64;
+    let ttft_ms = pulse.started.elapsed().as_millis() as u64;
     let status =
         StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let content_type = upstream_resp
@@ -420,7 +384,6 @@ pub(super) async fn handle_mcp_proxy_inner(
         .map(|t| format!(" tool={t}"))
         .unwrap_or_default();
 
-    // 6A-unwrap. Unwrap single-frame `text/event-stream` into `application/json` when `unwrap_sse_json` is enabled.
     if is_sse && profile.unwrap_sse_json {
         let raw_sse = match read_non_stream_body_with_timeout(
             upstream_resp,
@@ -430,8 +393,20 @@ pub(super) async fn handle_mcp_proxy_inner(
         .await
         {
             Ok(b) => b,
-            Err(_) => {
+            Err(BodyReadError::ReadFailed) => {
                 drop(stream_guard);
+                let summary = format!(
+                    "{method} {norm_path} [sse-unwrap]{tool_suffix} upstream body read error"
+                );
+                pulse.emit(
+                    &state,
+                    Severity::Critical,
+                    StatusCode::BAD_GATEWAY.as_u16(),
+                    ErrorClass::UpstreamError,
+                    Some(ttft_ms),
+                    None,
+                    &summary,
+                );
                 return api_err(
                     &rt,
                     StatusCode::BAD_GATEWAY,
@@ -440,13 +415,80 @@ pub(super) async fn handle_mcp_proxy_inner(
                     "failed reading upstream SSE response for JSON unwrapping",
                 );
             }
+            Err(BodyReadError::Timeout) => {
+                drop(stream_guard);
+                let summary = format!(
+                    "{method} {norm_path} [sse-unwrap]{tool_suffix} upstream body read timed out"
+                );
+                pulse.emit(
+                    &state,
+                    Severity::Critical,
+                    StatusCode::GATEWAY_TIMEOUT.as_u16(),
+                    ErrorClass::UpstreamTimeout,
+                    Some(ttft_ms),
+                    None,
+                    &summary,
+                );
+                return api_err(
+                    &rt,
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "upstream_timeout",
+                    ErrorClass::UpstreamTimeout,
+                    "upstream SSE response body timed out",
+                );
+            }
         };
         drop(stream_guard);
-        if let Some(mut unwrapped) = unwrap_sse_json_frame(&raw_sse) {
-            rt.modules.vault_ref().redact_json(&mut unwrapped);
-            redact_json_value(&mut unwrapped);
-            return build_unwrapped_sse_json_response(status, out_headers, unwrapped);
+        if let Some(unwrapped) = unwrap_sse_json_frame(&raw_sse) {
+            let mut rewrite = rt
+                .modules
+                .ai_pipe()
+                .rewrite_mcp_response(&profile.id, unwrapped);
+            rt.modules.vault_ref().redact_json(&mut rewrite.body);
+            redact_json_value(&mut rewrite.body);
+            let truncated = rewrite.truncated;
+            let total_bytes = serde_json::to_vec(&rewrite.body)
+                .map(|buf| buf.len() as u64)
+                .unwrap_or(raw_sse.len() as u64);
+            let err_class = if truncated {
+                ErrorClass::Truncated
+            } else if status.as_u16() >= 400 {
+                ErrorClass::UpstreamError
+            } else {
+                ErrorClass::None
+            };
+            let summary = format!(
+                "{method} {norm_path} [sse-unwrap]{tool_suffix} -> {}",
+                status.as_u16()
+            );
+            pulse.emit(
+                &state,
+                if status.as_u16() >= 500 {
+                    Severity::Critical
+                } else if status.as_u16() >= 400 || truncated {
+                    Severity::Warn
+                } else {
+                    Severity::Ok
+                },
+                status.as_u16(),
+                err_class,
+                Some(ttft_ms),
+                Some(total_bytes),
+                &summary,
+            );
+            return build_unwrapped_sse_json_response(status, out_headers, rewrite.body);
         }
+        let summary =
+            format!("{method} {norm_path} [sse-unwrap]{tool_suffix} invalid SSE JSON frame");
+        pulse.emit(
+            &state,
+            Severity::Critical,
+            StatusCode::BAD_GATEWAY.as_u16(),
+            ErrorClass::UpstreamError,
+            Some(ttft_ms),
+            Some(raw_sse.len() as u64),
+            &summary,
+        );
         return api_err(
             &rt,
             StatusCode::BAD_GATEWAY,
@@ -464,13 +506,13 @@ pub(super) async fn handle_mcp_proxy_inner(
             upstream_resp,
             status,
             out_headers,
-            req_id,
-            source: pulse_source,
+            req_id: pulse.req_id,
+            source: pulse.source,
             endpoint_id: Some(upstream.id),
-            workspace_id,
-            used_token_id,
+            workspace_id: pulse.workspace_id,
+            used_token_id: pulse.used_token_id,
             summary_prefix: format!("{method} {norm_path} [sse]{tool_suffix}"),
-            started,
+            started: pulse.started,
             ttft_ms,
             mode: SseMode::McpRewrite {
                 rt,
@@ -492,23 +534,14 @@ pub(super) async fn handle_mcp_proxy_inner(
         Err(BodyReadError::ReadFailed) => {
             drop(stream_guard);
             let summary = format!("{method} {norm_path} upstream body read error");
-            emit_workspace_pulse(
+            pulse.emit(
                 &state,
-                workspace_id,
-                used_token_id,
-                PulseParams {
-                    req_id: Some(req_id),
-                    source: pulse_source,
-                    endpoint_id: Some(upstream.id),
-                    kind: StreamKind::GatewayPulse,
-                    severity: Severity::Critical,
-                    status: Some(StatusCode::BAD_GATEWAY.as_u16()),
-                    err_class: ErrorClass::UpstreamError,
-                    ttft_ms: Some(ttft_ms),
-                    total_ms: Some(started.elapsed().as_millis() as u64),
-                    bytes: None,
-                    summary: &summary,
-                },
+                Severity::Critical,
+                StatusCode::BAD_GATEWAY.as_u16(),
+                ErrorClass::UpstreamError,
+                Some(ttft_ms),
+                None,
+                &summary,
             );
             return api_err(
                 &rt,
@@ -521,23 +554,14 @@ pub(super) async fn handle_mcp_proxy_inner(
         Err(BodyReadError::Timeout) => {
             drop(stream_guard);
             let summary = format!("{method} {norm_path} upstream body read timed out");
-            emit_workspace_pulse(
+            pulse.emit(
                 &state,
-                workspace_id,
-                used_token_id,
-                PulseParams {
-                    req_id: Some(req_id),
-                    source: pulse_source,
-                    endpoint_id: Some(upstream.id),
-                    kind: StreamKind::GatewayPulse,
-                    severity: Severity::Critical,
-                    status: Some(StatusCode::GATEWAY_TIMEOUT.as_u16()),
-                    err_class: ErrorClass::UpstreamTimeout,
-                    ttft_ms: Some(ttft_ms),
-                    total_ms: Some(started.elapsed().as_millis() as u64),
-                    bytes: None,
-                    summary: &summary,
-                },
+                Severity::Critical,
+                StatusCode::GATEWAY_TIMEOUT.as_u16(),
+                ErrorClass::UpstreamTimeout,
+                Some(ttft_ms),
+                None,
+                &summary,
             );
             return api_err(
                 &rt,
@@ -575,29 +599,20 @@ pub(super) async fn handle_mcp_proxy_inner(
 
     drop(stream_guard);
     let summary = format!("{method} {norm_path}{tool_suffix} -> {}", status.as_u16());
-    emit_workspace_pulse(
+    pulse.emit(
         &state,
-        workspace_id,
-        used_token_id,
-        PulseParams {
-            req_id: Some(req_id),
-            source: pulse_source,
-            endpoint_id: Some(upstream.id),
-            kind: StreamKind::GatewayPulse,
-            severity: if status.as_u16() >= 500 {
-                Severity::Critical
-            } else if status.as_u16() >= 400 || truncated {
-                Severity::Warn
-            } else {
-                Severity::Ok
-            },
-            status: Some(status.as_u16()),
-            err_class,
-            ttft_ms: Some(ttft_ms),
-            total_ms: Some(started.elapsed().as_millis() as u64),
-            bytes: Some(total_bytes),
-            summary: &summary,
+        if status.as_u16() >= 500 {
+            Severity::Critical
+        } else if status.as_u16() >= 400 || truncated {
+            Severity::Warn
+        } else {
+            Severity::Ok
         },
+        status.as_u16(),
+        err_class,
+        Some(ttft_ms),
+        Some(total_bytes),
+        &summary,
     );
 
     let mut response = Response::new(Body::from(final_bytes));
@@ -631,4 +646,184 @@ fn build_mcp_cors_preflight_response(req_headers: &axum::http::HeaderMap) -> Res
     builder
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::NO_CONTENT.into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::Router;
+    use axum::http::{HeaderMap, StatusCode, header};
+    use axum::routing::post;
+    use cardo_core::config::CardoConfig;
+    use cardo_core::model::{ErrorClass, LogQuery};
+    use tokio::net::TcpListener;
+
+    async fn spawn_mock_sse_upstream() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let app = Router::new().route(
+            "/mcp",
+            post(|body: String| async move {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    header::CONTENT_TYPE,
+                    header::HeaderValue::from_static("text/event-stream"),
+                );
+                headers.insert(
+                    header::CONTENT_ENCODING,
+                    header::HeaderValue::from_static("identity"),
+                );
+                let payload = if body.contains("tools/list") {
+                    concat!(
+                        "event: message\n",
+                        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progress\":50}}\n\n",
+                        "event: message\n",
+                        "data: {\n",
+                        "data:   \"jsonrpc\": \"2.0\",\n",
+                        "data:   \"id\": 1,\n",
+                        "data:   \"result\": {\"tools\": [{\"name\": \"search_docs\"}, {\"name\": \"delete_record\"}]}\n",
+                        "data: }\n\n"
+                    )
+                    .to_string()
+                } else if body.contains("big_tool") {
+                    let filler = "x".repeat(400);
+                    let body_json = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "result": {
+                            "content": [{"type": "text", "text": filler}]
+                        }
+                    });
+                    format!("event: message\ndata: {body_json}\n\n")
+                } else {
+                    "data: [DONE]\n\n".to_string()
+                };
+                (StatusCode::OK, headers, payload)
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+        let addr = listener.local_addr().expect("mock addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn unwrap_sse_json_enforces_rewrite_budget_and_emits_pulses() {
+        let (upstream_addr, upstream_handle) = spawn_mock_sse_upstream().await;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let yaml = format!(
+            r#"
+server:
+  data_dir: "{data_dir}"
+ai_pipe:
+  upstreams:
+    - id: "mock-sse"
+      url: "http://{upstream_addr}/mcp"
+      auth_mode: "none"
+  mcp_profiles:
+    - id: "sse-unwrap-prof"
+      path: "/mcp/sse-unwrap"
+      upstream_id: "mock-sse"
+      auth_scheme: "anonymous"
+      read_only: true
+      deny_tools: ["delete_record"]
+      max_response_bytes: 160
+      unwrap_sse_json: true
+"#,
+            data_dir = tmp.path().display(),
+            upstream_addr = upstream_addr
+        );
+        let cfg = CardoConfig::load_from_yaml_str(&yaml).expect("valid config");
+        let (addr, state, shutdown_tx) = crate::spawn_test_server(cfg, None, None)
+            .await
+            .expect("spawn server");
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("reqwest client");
+        let url = format!("http://{addr}/mcp/sse-unwrap");
+
+        let list_resp = client
+            .post(&url)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            }))
+            .send()
+            .await
+            .expect("list send");
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        assert_eq!(
+            list_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/json")
+        );
+        assert!(list_resp.headers().get(header::CONTENT_ENCODING).is_none());
+        let list_body: serde_json::Value = list_resp.json().await.expect("list json");
+        let tools = list_body["result"]["tools"]
+            .as_array()
+            .expect("tools array");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "search_docs");
+
+        let big_resp = client
+            .post(&url)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "big_tool", "arguments": {}}
+            }))
+            .send()
+            .await
+            .expect("big send");
+        assert_eq!(big_resp.status(), StatusCode::OK);
+
+        let invalid_resp = client
+            .post(&url)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "ping"
+            }))
+            .send()
+            .await
+            .expect("invalid send");
+        assert_eq!(invalid_resp.status(), StatusCode::BAD_GATEWAY);
+
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        let logs = state
+            .store
+            .query_logs(
+                &LogQuery {
+                    source: Some("ai_pipe:sse-unwrap-prof".to_string()),
+                    ..LogQuery::default()
+                },
+                20,
+            )
+            .expect("query logs");
+        assert!(logs.entries.len() >= 3);
+        assert!(
+            logs.entries
+                .iter()
+                .any(|e| e.status == Some(200) && e.err_class == ErrorClass::None)
+        );
+        assert!(
+            logs.entries
+                .iter()
+                .any(|e| e.status == Some(200) && e.err_class == ErrorClass::Truncated)
+        );
+        assert!(
+            logs.entries
+                .iter()
+                .any(|e| e.status == Some(502) && e.err_class == ErrorClass::UpstreamError)
+        );
+
+        let _ = shutdown_tx.send(());
+        upstream_handle.abort();
+    }
 }
