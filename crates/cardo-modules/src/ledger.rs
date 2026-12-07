@@ -196,16 +196,33 @@ async fn tail_file_lines(
     max_bytes: u64,
     max_lines: usize,
 ) -> Result<(Vec<String>, Option<SystemTime>)> {
+    let pre_meta = tokio::fs::metadata(path).await?;
+    let pre_modified = pre_meta.modified().ok();
+    if !pre_meta.is_file() {
+        return Ok((Vec::new(), pre_modified));
+    }
     let mut file = File::open(path).await?;
     let meta = file.metadata().await?;
-    let len = meta.len();
     let modified = meta.modified().ok();
-    if len > max_bytes {
+    if !meta.is_file() {
+        return Ok((Vec::new(), modified));
+    }
+    let len = meta.len();
+    let truncated_head = len > max_bytes;
+    if truncated_head {
         file.seek(SeekFrom::Start(len - max_bytes)).await?;
     }
     let mut buf = Vec::new();
-    file.read_to_end(&mut buf).await?;
-    let text = String::from_utf8_lossy(&buf);
+    file.take(max_bytes).read_to_end(&mut buf).await?;
+    let slice = if truncated_head {
+        match buf.iter().position(|&b| b == b'\n') {
+            Some(pos) => buf.get(pos + 1..).unwrap_or(&[]),
+            None => &[],
+        }
+    } else {
+        buf.as_slice()
+    };
+    let text = String::from_utf8_lossy(slice);
     let mut lines: Vec<String> = text
         .lines()
         .map(str::trim_end)
@@ -687,5 +704,49 @@ mod tests {
             .await
             .unwrap();
         assert!(zero.entries.len() <= 4);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tail_file_lines_bounds_read_discards_split_utf8_and_skips_non_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let (dir_lines, _) = tail_file_lines(dir.path(), TAIL_READ_BYTES, 50)
+            .await
+            .unwrap();
+        assert!(dir_lines.is_empty());
+
+        let log_path = dir.path().join("utf8-large.log");
+        let unit_line = "INFO 节点同步完成-🔥-status=ok\n";
+        let mut content = String::with_capacity(200 * 1024);
+        let mut idx = 0usize;
+        while content.len() < 160 * 1024 {
+            content.push_str(&format!("line-{idx:05}: {unit_line}"));
+            idx += 1;
+        }
+        std::fs::write(&log_path, content.as_bytes()).unwrap();
+        assert!(content.len() as u64 > TAIL_READ_BYTES);
+
+        let max_bytes = TAIL_READ_BYTES - 1;
+        let (lines, modified) = tail_file_lines(&log_path, max_bytes, 10_000).await.unwrap();
+        assert!(modified.is_some());
+        assert!(!lines.is_empty());
+        let total_bytes: usize = lines.iter().map(|l| l.len() + 1).sum();
+        assert!(total_bytes as u64 <= max_bytes);
+        for line in &lines {
+            assert!(
+                !line.contains('\u{FFFD}'),
+                "corrupted UTF-8 replacement char in line: {line}"
+            );
+            assert!(
+                line.starts_with("line-"),
+                "partial leading line was not discarded: {line}"
+            );
+        }
+        assert!(
+            lines
+                .last()
+                .unwrap()
+                .starts_with(&format!("line-{:05}:", idx - 1))
+        );
     }
 }
