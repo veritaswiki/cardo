@@ -1,5 +1,4 @@
-//! First-citizen `ClavisSecretProvider` targeting real Clavis edge `/api/v1/gateway/*` routes.
-
+use super::clavis_oidc::{read_json_bounded, validate_endpoint_url};
 use super::{MAX_SECRET_TTL_SECS, SecretProvider, SecretResolutionOutcome, clamp_ttl_secs};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -47,10 +46,26 @@ pub struct ClavisSecretProvider {
     cache: Mutex<BTreeMap<String, LeaseCacheEntry>>,
 }
 
+fn validate_approval_id(approval_id: &str) -> Result<()> {
+    if approval_id.is_empty()
+        || approval_id.len() > 128
+        || !approval_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        bail!("invalid clavis approval_id");
+    }
+    Ok(())
+}
+
 impl ClavisSecretProvider {
     pub fn new(cfg: ClavisSecretConfig) -> Result<Self> {
+        let _ = validate_endpoint_url(&cfg.base_url)?;
         let timeout = Duration::from_secs(cfg.timeout_secs.clamp(1, 30));
-        let client = reqwest::Client::builder().timeout(timeout).build()?;
+        let client = reqwest::Client::builder()
+            .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
         Ok(Self {
             cfg,
             client,
@@ -63,6 +78,7 @@ impl ClavisSecretProvider {
     }
 
     pub async fn check_approval_status(&self, approval_id: &str) -> Result<String> {
+        validate_approval_id(approval_id)?;
         let url = self.endpoint(&format!("/api/v1/gateway/approvals/{approval_id}/status"));
         let resp = self
             .client
@@ -77,10 +93,8 @@ impl ClavisSecretProvider {
                 resp.status().as_u16()
             );
         }
-        let body: serde_json::Value = resp
-            .json()
-            .await
-            .map_err(|_| anyhow::anyhow!("invalid JSON from clavis approval status"))?;
+        let body: serde_json::Value =
+            read_json_bounded(resp, "invalid JSON from clavis approval status").await?;
         Ok(body
             .get("status")
             .and_then(serde_json::Value::as_str)
@@ -178,10 +192,8 @@ impl SecretProvider for ClavisSecretProvider {
 
         let status_code = resp.status();
         if status_code.as_u16() == 202 {
-            let body: LeaseResponse = resp
-                .json()
-                .await
-                .map_err(|_| anyhow::anyhow!("invalid 202 pending_approval body from clavis"))?;
+            let body: LeaseResponse =
+                read_json_bounded(resp, "invalid 202 pending_approval body from clavis").await?;
             let approval_id = body
                 .approval_id
                 .filter(|s| !s.trim().is_empty())
@@ -204,10 +216,8 @@ impl SecretProvider for ClavisSecretProvider {
             bail!("clavis gateway returned HTTP {}", status_code.as_u16());
         }
 
-        let body: LeaseResponse = resp
-            .json()
-            .await
-            .map_err(|_| anyhow::anyhow!("invalid JSON response from clavis gateway"))?;
+        let body: LeaseResponse =
+            read_json_bounded(resp, "invalid JSON response from clavis gateway").await?;
         let raw_secret = body
             .secret
             .or(body.value)
