@@ -1,11 +1,3 @@
-//! Yang-plane lock-free data proxy for:
-//! - Virtual MCP Streamable HTTP / SSE profiles (`proxy/mcp.rs`) — global & workspace-scoped
-//! - Logical Model Northbound routes (`/v1/models`, `/v1/chat/completions`, `/v1/responses`) (`proxy/models.rs`) — global & workspace-scoped
-//!
-//! Architectural invariant: ZERO SQLite calls and ZERO subprocess spawns on this path.
-//! Single-operator routing and PAT validation run strictly lock-free against `ArcSwap<RuntimeState>` and `ArcSwap<OperatorTokenTable>`.
-//! Pulses are emitted via bounded `try_send`; backpressure increments `dropped_events`.
-
 pub mod mcp;
 mod models;
 
@@ -30,6 +22,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 pub(super) const MAX_NON_STREAM_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 pub(super) const SSE_CHANNEL_CAPACITY: usize = 32;
+pub const MAX_SSE_FRAME_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 pub(super) const DROP_REQUEST_HEADERS: &[&str] = &[
     "authorization",
@@ -65,11 +58,6 @@ pub(super) enum PatScopeKind {
     Models,
 }
 
-/// Lock-free single-operator PAT authentication against `ArcSwap<OperatorTokenTable>`.
-/// - Returns `Ok(None)` if no `cardo_pat_` bearer token is presented.
-/// - Returns `Ok(Some(token))` on valid authorized PAT.
-/// - Returns `Err(Response)` (`401`/`403`) on invalid, expired, revoked, wrong-scope,
-///   or disallowed-route PAT.
 pub(super) fn authenticate_operator_pat(
     state: &KernelState,
     rt: &RuntimeState,
@@ -131,7 +119,6 @@ pub(super) fn select_upstream_client<'a>(
     (rt.outbound_clients.select(lane, disable_keepalive), lane)
 }
 
-/// Allocation-free ASCII case-insensitive substring match for MIME content-type checks.
 #[inline]
 pub(super) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
     let h = haystack.as_bytes();
@@ -145,7 +132,6 @@ pub(super) fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
     h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
 }
 
-/// Allocation-free ASCII case-insensitive prefix match for MIME content-type checks.
 #[inline]
 pub(super) fn starts_with_ascii_ci(haystack: &str, prefix_lower: &str) -> bool {
     haystack
@@ -157,7 +143,6 @@ pub(super) fn starts_with_ascii_ci(haystack: &str, prefix_lower: &str) -> bool {
 pub(super) fn copy_safe_response_headers(src: &HeaderMap) -> HeaderMap {
     let mut out = HeaderMap::with_capacity(src.len());
     for (name, val) in src {
-        // `http::HeaderName::as_str()` is guaranteed lowercase ASCII.
         if DROP_RESPONSE_HEADERS.contains(&name.as_str()) {
             continue;
         }
@@ -227,12 +212,6 @@ pub(super) struct SseStreamSpec {
     pub force_sse_headers: bool,
 }
 
-/// Shared SSE streaming responder for both MCP and `/v1/*` routes:
-/// - Keeps `ActiveStreamGuard` alive for the full stream lifetime
-/// - Uses `tokio::select! { biased; _ = tx.closed() => ..., shutdown_rx.changed() => ..., resp.chunk() => ... }`
-///   with upfront `borrow_and_update()` check so client disconnects and server shutdown
-///   immediately release `ActiveStreamGuard` without leaking `active_streams`
-/// - Emits a final `GatewayPulse` tagged with `workspace_id` capturing truncation or mid-stream upstream errors
 pub(super) fn stream_sse_response(spec: SseStreamSpec) -> Response {
     let mut out_headers = spec.out_headers;
     if spec.force_sse_headers {
@@ -285,6 +264,13 @@ pub(super) fn stream_sse_response(spec: SseStreamSpec) -> Response {
                                     }
                                 }
                                 SseMode::McpRewrite { rt, profile_id } => {
+                                    if buffer.len().saturating_add(chunk.len())
+                                        > MAX_SSE_FRAME_BUFFER_BYTES
+                                    {
+                                        buffer.clear();
+                                        upstream_stream_err = true;
+                                        break;
+                                    }
                                     buffer.extend_from_slice(&chunk);
                                     while let Some((frame_end, delim_len)) = mcp::find_sse_frame_end(&buffer) {
                                         let frame_bytes: Vec<u8> = buffer.drain(..frame_end + delim_len).collect();
