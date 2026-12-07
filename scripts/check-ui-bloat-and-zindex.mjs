@@ -54,7 +54,7 @@ function usage() {
 Options:
   --repo <path>              Scan repository path (repeatable; supports name=path)
   --name <label>             Label when passing a single --repo
-  --five-ui                  Scan the 5 VeritasWiki UI repos (lectio/animus/cardo/clavis/norma)
+  --five-ui                  Scan the VeritasWiki public UI repos (lectio/animus/cardo/clavis)
   --workspaces-root <path>   Base root for --five-ui (default: current working directory)
   --json                     Output machine-readable JSON
   --show-details             Include up to 15 sample violations per repo in text output
@@ -136,7 +136,6 @@ function parseArgs(argv) {
       { name: "animus", dir: path.join(root, "animus") },
       { name: "cardo", dir: path.join(root, "cardo") },
       { name: "clavis", dir: path.join(root, "clavis") },
-      { name: "norma", dir: path.join(root, "norma") },
     );
   }
   for (const spec of opts.repos) {

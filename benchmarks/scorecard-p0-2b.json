@@ -73,10 +73,10 @@
       "unauthenticated_status": 401
     },
     {
-      "id": "amp-norma",
-      "path": "/mcp/norma",
+      "id": "amp-memory",
+      "path": "/mcp/memory",
       "auth_scheme": "amp_jwt",
-      "required_scopes": ["mcp:norma"],
+      "required_scopes": ["mcp:memory"],
       "unwrap_sse_json": false,
       "cors_options_status": 204,
       "unauthenticated_status": 401
@@ -109,10 +109,10 @@
       "unauthenticated_status": 401
     },
     {
-      "id": "gemini-norma",
-      "path": "/gemini/norma/mcp",
+      "id": "gemini-memory",
+      "path": "/gemini/memory/mcp",
       "auth_scheme": "static_bearer",
-      "required_scopes": ["mcp:norma"],
+      "required_scopes": ["mcp:memory"],
       "unwrap_sse_json": true,
       "cors_options_status": 204,
       "unauthenticated_status": 401
@@ -158,7 +158,7 @@
     },
     {
       "id": "V5_AMP_JWT_RS256",
-      "description": "Unscoped valid RS256 AmpJwt returns 200 across /mcp, /mcp/nmem, /mcp/ov, /mcp/norma; tampered signature or wrong aud returns 401; explicit mismatched scope claim returns 403 insufficient_scope",
+      "description": "Unscoped valid RS256 AmpJwt returns 200 across /mcp, /mcp/nmem, /mcp/ov, /mcp/memory; tampered signature or wrong aud returns 401; explicit mismatched scope claim returns 403 insufficient_scope",
       "valid_unscoped_status": 200,
       "tampered_sig_status": 401,
       "wrong_aud_status": 401,

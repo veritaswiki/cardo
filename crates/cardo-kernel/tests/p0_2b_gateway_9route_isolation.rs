@@ -40,11 +40,11 @@ const ALL_NINE_ROUTES: [&str; 9] = [
     "/mcp",
     "/mcp/nmem",
     "/mcp/ov",
-    "/mcp/norma",
+    "/mcp/memory",
     "/gemini/nmem/mcp",
     "/agy/nmem/mcp",
     "/gemini/patch-verify/mcp",
-    "/gemini/norma/mcp",
+    "/gemini/memory/mcp",
     "/mcp/oauth",
 ];
 
@@ -248,7 +248,7 @@ struct BenchTokens {
     nmem: String,
     agy: String,
     patch_verify: String,
-    norma: String,
+    memory: String,
 }
 
 fn mk_prof(
@@ -295,7 +295,7 @@ fn build_nine_route_config(
     let (nmem, nmem_ref) = write_runtime_secret(tmp, "nmem", "nmem")?;
     let (agy, agy_ref) = write_runtime_secret(tmp, "agy", "agy")?;
     let (patch_verify, patch_ref) = write_runtime_secret(tmp, "patch-verify", "pv")?;
-    let (norma, norma_ref) = write_runtime_secret(tmp, "norma", "nrm")?;
+    let (memory, memory_ref) = write_runtime_secret(tmp, "memory", "mem")?;
 
     use AuthSchemeRequirement as A;
     let cfg = CardoConfig {
@@ -336,7 +336,7 @@ fn build_nine_route_config(
                 ("client-nmem", nmem_ref, "mcp:nmem"),
                 ("client-agy", agy_ref, "agy"),
                 ("client-patch-verify", patch_ref, "patch:verify"),
-                ("client-norma", norma_ref, "mcp:norma"),
+                ("client-memory", memory_ref, "mcp:memory"),
             ]
             .into_iter()
             .map(|(id, token_ref, scope)| StaticBearerClient {
@@ -363,7 +363,14 @@ fn build_nine_route_config(
                 mk_prof("amp-mcp", "/mcp", A::AmpJwt, "mcp:tools", true, false),
                 mk_prof("amp-nmem", "/mcp/nmem", A::AmpJwt, "mcp:nmem", true, false),
                 mk_prof("amp-ov", "/mcp/ov", A::AmpJwt, "mcp:ov", true, false),
-                mk_prof("amp-nrm", "/mcp/norma", A::AmpJwt, "mcp:norma", true, false),
+                mk_prof(
+                    "amp-mem",
+                    "/mcp/memory",
+                    A::AmpJwt,
+                    "mcp:memory",
+                    true,
+                    false,
+                ),
                 mk_prof(
                     "g-nmem",
                     "/gemini/nmem/mcp",
@@ -389,10 +396,10 @@ fn build_nine_route_config(
                     true,
                 ),
                 mk_prof(
-                    "g-nrm",
-                    "/gemini/norma/mcp",
+                    "g-mem",
+                    "/gemini/memory/mcp",
                     A::StaticBearer,
-                    "mcp:norma",
+                    "mcp:memory",
                     true,
                     true,
                 ),
@@ -416,7 +423,7 @@ fn build_nine_route_config(
             nmem,
             agy,
             patch_verify,
-            norma,
+            memory,
         },
     ))
 }
@@ -499,10 +506,10 @@ async fn p0_2b_nine_route_gateway_isolation_and_protocol_bench() -> Result<()> {
         .await?;
     assert_eq!(pv_cross.status(), StatusCode::FORBIDDEN);
     assert!(pv_cross.text().await?.contains("insufficient_scope"));
-    let norma_ok = cli
-        .post("/gemini/norma/mcp", Some(&tokens.norma), &ping)
+    let memory_ok = cli
+        .post("/gemini/memory/mcp", Some(&tokens.memory), &ping)
         .await?;
-    assert_eq!(norma_ok.status(), StatusCode::OK);
+    assert_eq!(memory_ok.status(), StatusCode::OK);
 
     // 3. Single-frame SSE -> JSON unwrapping on /gemini/nmem/mcp & /agy/nmem/mcp.
     for (route, tok) in [
@@ -594,7 +601,7 @@ async fn p0_2b_nine_route_gateway_isolation_and_protocol_bench() -> Result<()> {
             "iat": now.saturating_sub(5), "exp": now + 300, "token_use": "mcp"
         }))
         .await?;
-    for amp_route in ["/mcp", "/mcp/nmem", "/mcp/ov", "/mcp/norma"] {
+    for amp_route in ["/mcp", "/mcp/nmem", "/mcp/ov", "/mcp/memory"] {
         let resp = cli.post(amp_route, Some(&valid_jwt), &ping).await?;
         assert_eq!(resp.status(), StatusCode::OK, "AmpJwt on {amp_route}");
     }

@@ -349,7 +349,7 @@ mod tests {
             OutboundLane::LoopbackOrLan
         );
         assert_eq!(
-            classify_outbound_lane("http://[::1]:19420/api", &cfg),
+            classify_outbound_lane("http://[::1]:19400/api", &cfg),
             OutboundLane::LoopbackOrLan
         );
         assert_eq!(

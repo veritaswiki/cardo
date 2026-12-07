@@ -488,8 +488,8 @@ describe("Cardo UI engineering guardrails", () => {
     }
   });
 
-  it("forbids banned domain references, raw credential patterns, and leaked emails across web/src, web/test & index.html", () => {
-    const bannedDomainRe = new RegExp(["norma", "wiki"].join("\\."), "i");
+  it("forbids private tailnet hostnames, raw credential patterns, and leaked emails across web/src, web/test & index.html", () => {
+    const privateHostRe = new RegExp(["\\b[a-z0-9-]+", "ts", "net\\b"].join("\\."), "i");
     const secretPatternRe = new RegExp(
       [
         ["ghp_", "[A-Za-z0-9]{20,}"].join(""),
@@ -505,7 +505,7 @@ describe("Cardo UI engineering guardrails", () => {
       const content = fs.readFileSync(file, "utf8");
       const rel = path.relative(WEB_ROOT, file);
 
-      expect(bannedDomainRe.test(content), `Banned domain in ${rel}`).toBe(false);
+      expect(privateHostRe.test(content), `Private tailnet hostname in ${rel}`).toBe(false);
       expect(secretPatternRe.test(content), `Secret-like literal in ${rel}`).toBe(
         false,
       );

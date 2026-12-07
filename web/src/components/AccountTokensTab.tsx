@@ -131,7 +131,7 @@ export function AccountTokensTab({
             </div>
           </Field>
           <Field id="cardo-tok-routes" label="Allowed routes (optional, comma-separated)">
-            <input id="cardo-tok-routes" type="text" class="control-input mono" placeholder="/mcp/norma/ro, /v1/models" value={tokRoutes} onInput={onVal(setTokRoutes)} />
+            <input id="cardo-tok-routes" type="text" class="control-input mono" placeholder="/mcp/memory/ro, /v1/models" value={tokRoutes} onInput={onVal(setTokRoutes)} />
           </Field>
           <div class="account-form-actions">
             <button type="submit" class="btn btn-primary btn-sm" disabled={busy}>

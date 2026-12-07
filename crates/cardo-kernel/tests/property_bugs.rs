@@ -70,8 +70,8 @@ fn property_principal_satisfies_profile_scopes_strict_fail_closed_over_1200_case
     let scope_pool = [
         "nmem:read",
         "nmem:write",
-        "norma:read",
-        "norma:write",
+        "memory:read",
+        "memory:write",
         "patch:submit",
     ];
 

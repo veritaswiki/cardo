@@ -15,7 +15,7 @@ Cardo is a single-operator Rust microkernel that unifies personal network routin
 - **Single-Operator Microkernel (`cardo-kernel`)**: Splits hot-path traffic (`Yang` plane: lock-free `ArcSwap<RuntimeState>` and `ArcSwap<OperatorTokenTable>`) from storage, probing, and self-updates (`Yin` plane: SQLite WAL 256-row batching, 3-tier `read`/`plan`/`apply` Control MCP, and idle `bsdiff40` + Ed25519 self-updater). Bounded async pulse channels guarantee Yin work never blocks Yang traffic.
 - **`AiPipe` 9-Route MCP & Model Gateway**: Routes `/mcp*`, `/gemini/*/mcp`, `/agy/*/mcp`, `/mcp/oauth`, and `/v1/*` with fail-closed `AmpJwt` (RS256/JWKS), `OAuth21` (PKCE/DCR/RFC 8707), and `StaticBearer` + `required_scope` enforcement (`403 insufficient_scope`), single-frame `unwrap_sse_json` (`text/event-stream` → `application/json`), uniform `OPTIONS` CORS preflight (`204`), and Prompt-Cache byte-order preservation.
 - **Hot-Swappable `SecretProvider` / `IdentityProvider` SPI (`cardo-modules/spi`)**: Defaults to `Clavis /api/v1/gateway/*` (with OIDC and HTTP `202` WebAuthn approval hold) alongside pluggable `op://`, `bw://`, and `0600`-enforced `env:` / `file:` vault references.
-- **Loosely Coupled External Integrations**: Connects to `Norma`, `Nowledge Mem`, `Patch-Verify`, and standard MCP/HTTP upstreams strictly over typed profiles with zero core-kernel coupling, and runs on Linux (`x86_64`), macOS (`aarch64`/`x86_64`), and Android (`aarch64` Plan-2 zero-`VpnService` loopback).
+- **Loosely Coupled External Integrations**: Connects to `Nowledge Mem`, `Patch-Verify`, and standard MCP/HTTP memory or tool upstreams strictly over typed profiles with zero core-kernel coupling, and runs on Linux (`x86_64`), macOS (`aarch64`/`x86_64`), and Android (`aarch64` Plan-2 zero-`VpnService` loopback).
 
 ## Measured Boundaries & Benchmark Summary
 
@@ -53,7 +53,7 @@ node scripts/check-governance.mjs
 | **Cloudflare** | Public edge (Tunnel / Access / DNS) | Cooperates via edge ingress; Cardo does not replicate the Cloudflare control plane |
 | **Magpie** | Southbound model pool & subscription engine | Strictly independent (never touch Magpie `agy` plugins); Cardo enforces northbound aliases and effort caps |
 | **Clavis** | Identity provider, vault & WebAuthn approvals | Cardo does not store raw passwords; consumes `Clavis /api/v1/gateway/*` via hot-swappable SPI |
-| **Nowledge Mem / Norma** | AI memory sources of truth | Zero core-kernel coupling; attached optionally via standard `AiPipe` / `Portal` MCP/HTTP profiles |
+| **Nowledge Mem / External Memory MCPs** | AI memory sources of truth | Zero core-kernel coupling; attached optionally via standard `AiPipe` / `Portal` MCP/HTTP profiles |
 | **Lectio / Animus** | Upper-layer apps & agent harnesses | Consume Cardo as a single authenticated network, model, and MCP gateway |
 
 ## Docs Index
