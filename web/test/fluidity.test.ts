@@ -1,7 +1,12 @@
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { beforeEach, describe, expect, it } from "vitest";
 import {
   filterPaletteCommands,
   isEditableTarget,
+  resolveFocusTrapTarget,
+  stepActivePaletteIndex,
   type PaletteItem,
 } from "../src/components/CommandPalette.tsx";
 import {
@@ -239,5 +244,72 @@ describe("CommandPalette filtering and global hotkey editability guard", () => {
     ).toBe(true);
     expect(isEditableTarget({ tagName: "BUTTON" } as unknown as EventTarget)).toBe(false);
     expect(isEditableTarget(null)).toBe(false);
+  });
+
+  it("steps active palette index across disabled items with forward and reverse wraparound", () => {
+    const noop = () => {};
+    const mixed: PaletteItem[] = [
+      { id: "a", group: "Navigate", label: "Hub", onSelect: noop },
+      { id: "b", group: "Services", label: "Offline", disabled: true, onSelect: noop },
+      { id: "c", group: "Navigate", label: "Logs", onSelect: noop },
+      { id: "d", group: "Services", label: "Disabled End", disabled: true, onSelect: noop },
+    ];
+
+    expect(stepActivePaletteIndex(mixed, 0, 1)).toBe(2);
+    expect(stepActivePaletteIndex(mixed, 2, 1)).toBe(0);
+    expect(stepActivePaletteIndex(mixed, 0, -1)).toBe(2);
+    expect(stepActivePaletteIndex(mixed, 2, -1)).toBe(0);
+    expect(stepActivePaletteIndex(mixed, -1, 1)).toBe(0);
+    expect(stepActivePaletteIndex(mixed, -1, -1)).toBe(2);
+    expect(stepActivePaletteIndex(mixed, 99, 1)).toBe(0);
+    expect(stepActivePaletteIndex(mixed, 99, -1)).toBe(2);
+
+    const singleEnabled: PaletteItem[] = [
+      { id: "d1", group: "Actions", label: "Disabled 1", disabled: true, onSelect: noop },
+      { id: "e1", group: "Actions", label: "Enabled", onSelect: noop },
+      { id: "d2", group: "Actions", label: "Disabled 2", disabled: true, onSelect: noop },
+    ];
+    expect(stepActivePaletteIndex(singleEnabled, 1, 1)).toBe(1);
+    expect(stepActivePaletteIndex(singleEnabled, 1, -1)).toBe(1);
+
+    const allDisabled: PaletteItem[] = [
+      { id: "x", group: "Actions", label: "X", disabled: true, onSelect: noop },
+      { id: "y", group: "Actions", label: "Y", disabled: true, onSelect: noop },
+    ];
+    expect(stepActivePaletteIndex(allDisabled, 0, 1)).toBe(-1);
+    expect(stepActivePaletteIndex(allDisabled, 0, -1)).toBe(-1);
+    expect(stepActivePaletteIndex([], 0, 1)).toBe(-1);
+    expect(stepActivePaletteIndex([], 0, -1)).toBe(-1);
+  });
+
+  it("traps Tab and Shift+Tab focus cleanly inside modal dialog boundaries", () => {
+    expect(resolveFocusTrapTarget(0, -1, false, false, false)).toBe("dialog");
+    expect(resolveFocusTrapTarget(0, -1, true, true, true)).toBe("dialog");
+
+    expect(resolveFocusTrapTarget(3, 2, true, false, false)).toBe("first");
+    expect(resolveFocusTrapTarget(3, 1, true, false, false)).toBeNull();
+    expect(resolveFocusTrapTarget(3, -1, false, false, false)).toBe("first");
+
+    expect(resolveFocusTrapTarget(3, 0, true, false, true)).toBe("last");
+    expect(resolveFocusTrapTarget(3, -1, true, true, true)).toBe("last");
+    expect(resolveFocusTrapTarget(3, 1, true, false, true)).toBeNull();
+    expect(resolveFocusTrapTarget(3, -1, false, false, true)).toBe("last");
+  });
+
+  it("wires window Escape/Tab keydown listener and combobox aria-activedescendant in CommandPalette", () => {
+    const palettePath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../src/components/CommandPalette.tsx",
+    );
+    const src = fs.readFileSync(palettePath, "utf8");
+    expect(src).toContain('window.addEventListener("keydown", onWindowKeyDown)');
+    expect(src).toContain('window.removeEventListener("keydown", onWindowKeyDown)');
+    expect(src).toContain('role="combobox"');
+    expect(src).toContain('aria-expanded="true"');
+    expect(src).toContain("aria-controls={PALETTE_LISTBOX_ID}");
+    expect(src).toContain("aria-activedescendant={activeDescendantId}");
+    expect(src).toContain("id={`cardo-palette-opt-${idx}`}");
+    expect(src).toContain("aria-disabled={item.disabled || undefined}");
+    expect(src).toContain("tabIndex={-1}");
   });
 });
