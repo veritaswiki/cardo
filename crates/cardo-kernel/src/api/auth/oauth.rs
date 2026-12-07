@@ -27,6 +27,125 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
+const MAX_OAUTH_UPSTREAM_BODY_BYTES: usize = 256 * 1024;
+
+enum OAuthBodyReadError {
+    TooLarge,
+    Transport,
+}
+
+async fn read_oauth_response_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> std::result::Result<Vec<u8>, OAuthBodyReadError> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(OAuthBodyReadError::TooLarge);
+    }
+    let initial_cap = resp
+        .content_length()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(0, |n| n.min(max_bytes));
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| OAuthBodyReadError::Transport)?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(OAuthBodyReadError::TooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_oauth_body_or_fail<'a>(
+    resp: reqwest::Response,
+    too_large_code: &'a str,
+    transport_code: &'a str,
+    label: &str,
+) -> std::result::Result<Vec<u8>, (&'a str, String)> {
+    match read_oauth_response_bounded(resp, MAX_OAUTH_UPSTREAM_BODY_BYTES).await {
+        Ok(bytes) => Ok(bytes),
+        Err(OAuthBodyReadError::TooLarge) => Err((
+            too_large_code,
+            format!("{label} response exceeded size limit"),
+        )),
+        Err(OAuthBodyReadError::Transport) => Err((
+            transport_code,
+            format!("failed reading {label} response body"),
+        )),
+    }
+}
+
+fn extract_oidc_profile(userinfo_json: &serde_json::Value) -> Option<NormalizedOAuthProfile> {
+    let sub = json_string_or_int(userinfo_json.get("sub"))?;
+    let email = json_string_or_int(userinfo_json.get("email"));
+    let email_verified = userinfo_json
+        .get("email_verified")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let login = json_string_or_int(userinfo_json.get("preferred_username"))
+        .or_else(|| json_string_or_int(userinfo_json.get("nickname")));
+    let display_name = json_string_or_int(userinfo_json.get("name"));
+    let avatar_url = json_string_or_int(userinfo_json.get("picture"));
+    Some(NormalizedOAuthProfile {
+        sub,
+        email,
+        email_verified,
+        login,
+        display_name,
+        avatar_url,
+    })
+}
+
+fn extract_github_profile(
+    userinfo_json: &serde_json::Value,
+    emails_items: Option<&[serde_json::Value]>,
+) -> Option<NormalizedOAuthProfile> {
+    let sub = json_string_or_int(userinfo_json.get("id"))?;
+    let login = json_string_or_int(userinfo_json.get("login"));
+    let display_name = json_string_or_int(userinfo_json.get("name")).or_else(|| login.clone());
+    let avatar_url = json_string_or_int(userinfo_json.get("avatar_url"));
+    let mut email = json_string_or_int(userinfo_json.get("email"));
+    let mut email_verified = false;
+
+    if let Some(items) = emails_items {
+        let is_true =
+            |v: Option<&serde_json::Value>| v.and_then(serde_json::Value::as_bool) == Some(true);
+        let pick = email
+            .as_deref()
+            .and_then(|pub_em| {
+                items.iter().find(|it| {
+                    is_true(it.get("verified"))
+                        && json_string_or_int(it.get("email"))
+                            .is_some_and(|e| e.eq_ignore_ascii_case(pub_em))
+                })
+            })
+            .or_else(|| {
+                items
+                    .iter()
+                    .find(|it| is_true(it.get("primary")) && is_true(it.get("verified")))
+            })
+            .or_else(|| items.iter().find(|it| is_true(it.get("verified"))));
+        if let Some(em) = pick.and_then(|f| json_string_or_int(f.get("email"))) {
+            email = Some(em);
+            email_verified = true;
+        }
+    }
+
+    Some(NormalizedOAuthProfile {
+        sub,
+        email,
+        email_verified,
+        login,
+        display_name,
+        avatar_url,
+    })
+}
+
 pub(in crate::api) async fn api_auth_oauth_start_handler(
     State(state): State<Arc<KernelState>>,
     Path(provider_id): Path<String>,
@@ -125,29 +244,30 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
 ) -> Response {
     let rt = state.runtime.load();
     let clear_state_cookie = build_oauth_state_cookie_header(&rt, &headers, "", 0);
+    let fail = |status, code, class, msg: &str| {
+        let mut resp = api_err(&rt, status, code, class, msg);
+        append_set_cookie(&mut resp, &clear_state_cookie);
+        resp
+    };
+    let bad_req =
+        |code, msg: &str| fail(StatusCode::BAD_REQUEST, code, ErrorClass::AuthDenied, msg);
 
     if !rt.config.identity.accounts.enabled {
-        let mut resp = api_err(
-            &rt,
+        return fail(
             StatusCode::FORBIDDEN,
             "accounts_disabled",
             ErrorClass::AuthDenied,
             "account authentication is disabled",
         );
-        append_set_cookie(&mut resp, &clear_state_cookie);
-        return resp;
     }
 
     let Some(provider) = find_oauth_provider(&rt, &provider_id).cloned() else {
-        let mut resp = api_err(
-            &rt,
+        return fail(
             StatusCode::NOT_FOUND,
             "oauth_provider_not_found",
             ErrorClass::None,
             "unknown OAuth provider",
         );
-        append_set_cookie(&mut resp, &clear_state_cookie);
-        return resp;
     };
 
     if let Some(idp_err) = query
@@ -173,39 +293,15 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     else {
-        let mut resp = api_err(
-            &rt,
-            StatusCode::BAD_REQUEST,
-            "invalid_oauth_state",
-            ErrorClass::AuthDenied,
-            "missing OAuth state parameter",
-        );
-        append_set_cookie(&mut resp, &clear_state_cookie);
-        return resp;
+        return bad_req("invalid_oauth_state", "missing OAuth state parameter");
     };
 
     let Some(cookie_state) = extract_cookie_value(&headers, OAUTH_STATE_COOKIE_NAME) else {
-        let mut resp = api_err(
-            &rt,
-            StatusCode::BAD_REQUEST,
-            "invalid_oauth_state",
-            ErrorClass::AuthDenied,
-            "missing OAuth state cookie",
-        );
-        append_set_cookie(&mut resp, &clear_state_cookie);
-        return resp;
+        return bad_req("invalid_oauth_state", "missing OAuth state cookie");
     };
 
     if !constant_time_str_eq(query_state, &cookie_state) {
-        let mut resp = api_err(
-            &rt,
-            StatusCode::BAD_REQUEST,
-            "invalid_oauth_state",
-            ErrorClass::AuthDenied,
-            "OAuth state cookie mismatch",
-        );
-        append_set_cookie(&mut resp, &clear_state_cookie);
-        return resp;
+        return bad_req("invalid_oauth_state", "OAuth state cookie mismatch");
     }
 
     let st_db = query_state.to_string();
@@ -216,26 +312,18 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
     {
         Ok(Some(row)) => row,
         Ok(None) => {
-            let mut resp = api_err(
-                &rt,
-                StatusCode::BAD_REQUEST,
+            return bad_req(
                 "invalid_oauth_state",
-                ErrorClass::AuthDenied,
                 "OAuth state is invalid, expired, or already used",
             );
-            append_set_cookie(&mut resp, &clear_state_cookie);
-            return resp;
         }
         Err(err) => {
-            let mut resp = api_err(
-                &rt,
+            return fail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "oauth_state_lookup_failed",
                 ErrorClass::Internal,
-                err.to_string(),
+                &err.to_string(),
             );
-            append_set_cookie(&mut resp, &clear_state_cookie);
-            return resp;
         }
     };
 
@@ -244,44 +332,35 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
     else {
-        let mut resp = api_err(
-            &rt,
+        return fail(
             StatusCode::BAD_REQUEST,
             "missing_oauth_code",
             ErrorClass::AuthDenied,
             "missing OAuth authorization code",
         );
-        append_set_cookie(&mut resp, &clear_state_cookie);
-        return resp;
     };
 
     let (Some(token_url), Some(userinfo_url)) = (
         provider.resolved_token_url(),
         provider.resolved_userinfo_url(),
     ) else {
-        let mut resp = api_err(
-            &rt,
+        return fail(
             StatusCode::INTERNAL_SERVER_ERROR,
             "oauth_provider_misconfigured",
             ErrorClass::ConfigInvalid,
             "OAuth provider missing token_url or userinfo_url",
         );
-        append_set_cookie(&mut resp, &clear_state_cookie);
-        return resp;
     };
 
     let client_secret = match resolve_secret_value(&rt, &provider.client_secret_ref) {
         Ok(s) => s,
         Err(_) => {
-            let mut resp = api_err(
-                &rt,
+            return fail(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "oauth_secret_unavailable",
                 ErrorClass::AuthDenied,
                 "OAuth client secret unavailable from vault_ref",
             );
-            append_set_cookie(&mut resp, &clear_state_cookie);
-            return resp;
         }
     };
 
@@ -312,15 +391,12 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
     ) {
         Ok(c) => c,
         Err(err) => {
-            let mut resp = api_err(
-                &rt,
+            return fail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "oauth_http_client_failed",
                 ErrorClass::Internal,
-                err.to_string(),
+                &err.to_string(),
             );
-            append_set_cookie(&mut resp, &clear_state_cookie);
-            return resp;
         }
     };
 
@@ -328,6 +404,14 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
     let callback_url = format!("{public_base}/api/auth/oauth/{}/callback", provider.id);
 
     // 1. Exchange authorization code for access_token
+    let bad_gw = |code, msg: &str| {
+        fail(
+            StatusCode::BAD_GATEWAY,
+            code,
+            ErrorClass::UpstreamError,
+            msg,
+        )
+    };
     let form_params = [
         ("grant_type", "authorization_code"),
         ("code", code),
@@ -345,34 +429,35 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
     {
         Ok(r) => r,
         Err(err) => {
-            let mut resp = api_err(
-                &rt,
-                StatusCode::BAD_GATEWAY,
+            return bad_gw(
                 "oauth_token_exchange_failed",
-                ErrorClass::UpstreamError,
-                format!("OAuth token endpoint unreachable: {}", err.without_url()),
+                &format!("OAuth token endpoint unreachable: {}", err.without_url()),
             );
-            append_set_cookie(&mut resp, &clear_state_cookie);
-            return resp;
         }
     };
 
     let token_status = token_resp.status();
-    let token_text = token_resp.text().await.unwrap_or_default();
     if !token_status.is_success() {
-        let mut resp = api_err(
-            &rt,
-            StatusCode::BAD_GATEWAY,
+        return bad_gw(
             "oauth_token_exchange_failed",
-            ErrorClass::UpstreamError,
-            format!(
+            &format!(
                 "OAuth token exchange failed with HTTP {}",
                 token_status.as_u16()
             ),
         );
-        append_set_cookie(&mut resp, &clear_state_cookie);
-        return resp;
     }
+    let token_bytes = match read_oauth_body_or_fail(
+        token_resp,
+        "oauth_token_response_too_large",
+        "oauth_token_exchange_failed",
+        "OAuth token",
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err((c, m)) => return bad_gw(c, &m),
+    };
+    let token_text = String::from_utf8_lossy(&token_bytes);
 
     let access_token = serde_json::from_str::<serde_json::Value>(&token_text)
         .ok()
@@ -393,15 +478,10 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
         });
 
     let Some(access_token) = access_token.filter(|s| !s.trim().is_empty()) else {
-        let mut resp = api_err(
-            &rt,
-            StatusCode::BAD_GATEWAY,
+        return bad_gw(
             "oauth_missing_access_token",
-            ErrorClass::UpstreamError,
             "OAuth token response did not contain an access_token",
         );
-        append_set_cookie(&mut resp, &clear_state_cookie);
-        return resp;
     };
 
     // 2. Fetch userinfo profile (+ GitHub `/user/emails` fallback)
@@ -414,140 +494,77 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
     {
         Ok(r) => r,
         Err(err) => {
-            let mut resp = api_err(
-                &rt,
-                StatusCode::BAD_GATEWAY,
+            return bad_gw(
                 "oauth_userinfo_failed",
-                ErrorClass::UpstreamError,
-                format!("OAuth userinfo endpoint unreachable: {}", err.without_url()),
+                &format!("OAuth userinfo endpoint unreachable: {}", err.without_url()),
             );
-            append_set_cookie(&mut resp, &clear_state_cookie);
-            return resp;
         }
     };
     if !userinfo_resp.status().is_success() {
-        let mut resp = api_err(
-            &rt,
-            StatusCode::BAD_GATEWAY,
+        return bad_gw(
             "oauth_userinfo_failed",
-            ErrorClass::UpstreamError,
-            format!(
+            &format!(
                 "OAuth userinfo failed with HTTP {}",
                 userinfo_resp.status().as_u16()
             ),
         );
-        append_set_cookie(&mut resp, &clear_state_cookie);
-        return resp;
     }
 
-    let userinfo_json: serde_json::Value = match userinfo_resp.json().await {
-        Ok(v) => v,
-        Err(_) => {
-            let mut resp = api_err(
-                &rt,
-                StatusCode::BAD_GATEWAY,
-                "oauth_userinfo_invalid",
-                ErrorClass::UpstreamError,
-                "OAuth userinfo returned invalid JSON",
-            );
-            append_set_cookie(&mut resp, &clear_state_cookie);
-            return resp;
-        }
+    let userinfo_bytes = match read_oauth_body_or_fail(
+        userinfo_resp,
+        "oauth_userinfo_too_large",
+        "oauth_userinfo_failed",
+        "OAuth userinfo",
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err((c, m)) => return bad_gw(c, &m),
+    };
+
+    let Ok(userinfo_json) = serde_json::from_slice::<serde_json::Value>(&userinfo_bytes) else {
+        return bad_gw(
+            "oauth_userinfo_invalid",
+            "OAuth userinfo returned invalid JSON",
+        );
     };
 
     let profile = match provider.kind {
         ExternalOAuthKind::Google | ExternalOAuthKind::Oidc => {
-            let Some(sub) = json_string_or_int(userinfo_json.get("sub")) else {
-                let mut resp = api_err(
-                    &rt,
-                    StatusCode::BAD_GATEWAY,
+            let Some(profile) = extract_oidc_profile(&userinfo_json) else {
+                return bad_gw(
                     "oauth_missing_sub",
-                    ErrorClass::UpstreamError,
                     "OIDC/Google userinfo missing 'sub' claim",
                 );
-                append_set_cookie(&mut resp, &clear_state_cookie);
-                return resp;
             };
-            let email = json_string_or_int(userinfo_json.get("email"));
-            let email_verified = userinfo_json
-                .get("email_verified")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(true);
-            let login = json_string_or_int(userinfo_json.get("preferred_username"))
-                .or_else(|| json_string_or_int(userinfo_json.get("nickname")));
-            let display_name = json_string_or_int(userinfo_json.get("name"));
-            let avatar_url = json_string_or_int(userinfo_json.get("picture"));
-            NormalizedOAuthProfile {
-                sub,
-                email,
-                email_verified,
-                login,
-                display_name,
-                avatar_url,
-            }
+            profile
         }
         ExternalOAuthKind::Github => {
-            let Some(sub) = json_string_or_int(userinfo_json.get("id")) else {
-                let mut resp = api_err(
-                    &rt,
-                    StatusCode::BAD_GATEWAY,
-                    "oauth_missing_sub",
-                    ErrorClass::UpstreamError,
-                    "GitHub userinfo missing 'id' field",
-                );
-                append_set_cookie(&mut resp, &clear_state_cookie);
-                return resp;
+            if json_string_or_int(userinfo_json.get("id")).is_none() {
+                return bad_gw("oauth_missing_sub", "GitHub userinfo missing 'id' field");
+            }
+            let emails_url = format!("{}/emails", userinfo_url.trim_end_matches('/'));
+            let emails_items = if let Ok(emails_resp) = http_client
+                .get(&emails_url)
+                .header(header::ACCEPT, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+                .send()
+                .await
+                && emails_resp.status().is_success()
+                && let Ok(bytes) =
+                    read_oauth_response_bounded(emails_resp, MAX_OAUTH_UPSTREAM_BODY_BYTES).await
+                && let Ok(serde_json::Value::Array(items)) =
+                    serde_json::from_slice::<serde_json::Value>(&bytes)
+            {
+                Some(items)
+            } else {
+                None
             };
-            let login = json_string_or_int(userinfo_json.get("login"));
-            let display_name =
-                json_string_or_int(userinfo_json.get("name")).or_else(|| login.clone());
-            let avatar_url = json_string_or_int(userinfo_json.get("avatar_url"));
-            let mut email = json_string_or_int(userinfo_json.get("email"));
-            let mut email_verified = email.is_some();
-
-            // GitHub `/user/emails` fallback when public profile email is hidden.
-            if email.is_none() {
-                let emails_url = format!("{}/emails", userinfo_url.trim_end_matches('/'));
-                if let Ok(emails_resp) = http_client
-                    .get(&emails_url)
-                    .header(header::ACCEPT, "application/json")
-                    .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
-                    .send()
-                    .await
-                    && emails_resp.status().is_success()
-                    && let Ok(serde_json::Value::Array(items)) =
-                        emails_resp.json::<serde_json::Value>().await
-                {
-                    let pick = items
-                        .iter()
-                        .find(|item| {
-                            item.get("primary").and_then(serde_json::Value::as_bool) == Some(true)
-                                && item.get("verified").and_then(serde_json::Value::as_bool)
-                                    == Some(true)
-                        })
-                        .or_else(|| {
-                            items.iter().find(|item| {
-                                item.get("verified").and_then(serde_json::Value::as_bool)
-                                    == Some(true)
-                            })
-                        });
-                    if let Some(found) = pick
-                        && let Some(em) = json_string_or_int(found.get("email"))
-                    {
-                        email = Some(em);
-                        email_verified = true;
-                    }
-                }
-            }
-
-            NormalizedOAuthProfile {
-                sub,
-                email,
-                email_verified,
-                login,
-                display_name,
-                avatar_url,
-            }
+            let Some(profile) = extract_github_profile(&userinfo_json, emails_items.as_deref())
+            else {
+                return bad_gw("oauth_missing_sub", "GitHub userinfo missing 'id' field");
+            };
+            profile
         }
     };
 
@@ -587,15 +604,12 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
             return resp;
         }
         Err(err) => {
-            let mut resp = api_err(
-                &rt,
+            return fail(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "oauth_upsert_failed",
                 ErrorClass::Internal,
-                err.to_string(),
+                &err.to_string(),
             );
-            append_set_cookie(&mut resp, &clear_state_cookie);
-            return resp;
         }
     };
 
@@ -631,4 +645,141 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
     append_set_cookie(&mut resp, &session_cookie);
     append_set_cookie(&mut resp, &clear_state_cookie);
     resp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn oidc_profile_email_verified_is_fail_closed() {
+        let missing = json!({
+            "sub": "oidc-1",
+            "email": "admin@example.com",
+            "preferred_username": "admin"
+        });
+        let p_missing = extract_oidc_profile(&missing).expect("profile");
+        assert!(!p_missing.email_verified);
+        assert_eq!(p_missing.email.as_deref(), Some("admin@example.com"));
+
+        let str_true = json!({
+            "sub": "oidc-2",
+            "email": "admin@example.com",
+            "email_verified": "true"
+        });
+        assert!(
+            !extract_oidc_profile(&str_true)
+                .expect("profile")
+                .email_verified
+        );
+
+        let bool_false = json!({
+            "sub": "oidc-3",
+            "email": "admin@example.com",
+            "email_verified": false
+        });
+        assert!(
+            !extract_oidc_profile(&bool_false)
+                .expect("profile")
+                .email_verified
+        );
+
+        let num_one = json!({
+            "sub": "oidc-4",
+            "email": "admin@example.com",
+            "email_verified": 1
+        });
+        assert!(
+            !extract_oidc_profile(&num_one)
+                .expect("profile")
+                .email_verified
+        );
+
+        let bool_true = json!({
+            "sub": "oidc-5",
+            "email": "admin@example.com",
+            "email_verified": true
+        });
+        assert!(
+            extract_oidc_profile(&bool_true)
+                .expect("profile")
+                .email_verified
+        );
+
+        let missing_sub = json!({ "email": "admin@example.com", "email_verified": true });
+        assert!(extract_oidc_profile(&missing_sub).is_none());
+    }
+
+    #[test]
+    fn github_profile_requires_verified_emails_record() {
+        let user = json!({
+            "id": 42,
+            "login": "octocat",
+            "email": "admin@example.com"
+        });
+
+        let no_emails = extract_github_profile(&user, None).expect("profile");
+        assert_eq!(no_emails.email.as_deref(), Some("admin@example.com"));
+        assert!(!no_emails.email_verified);
+
+        let unverified = vec![json!({
+            "email": "admin@example.com",
+            "primary": true,
+            "verified": false
+        })];
+        let p_unverified = extract_github_profile(&user, Some(&unverified)).expect("profile");
+        assert_eq!(p_unverified.email.as_deref(), Some("admin@example.com"));
+        assert!(!p_unverified.email_verified);
+
+        let verified_public = vec![
+            json!({
+                "email": "primary@example.com",
+                "primary": true,
+                "verified": true
+            }),
+            json!({
+                "email": "ADMIN@example.com",
+                "primary": false,
+                "verified": true
+            }),
+        ];
+        let p_verified_pub =
+            extract_github_profile(&user, Some(&verified_public)).expect("profile");
+        assert_eq!(p_verified_pub.email.as_deref(), Some("ADMIN@example.com"));
+        assert!(p_verified_pub.email_verified);
+
+        let fallback_primary = vec![
+            json!({
+                "email": "admin@example.com",
+                "primary": false,
+                "verified": false
+            }),
+            json!({
+                "email": "verified-primary@example.com",
+                "primary": true,
+                "verified": true
+            }),
+        ];
+        let p_fallback = extract_github_profile(&user, Some(&fallback_primary)).expect("profile");
+        assert_eq!(
+            p_fallback.email.as_deref(),
+            Some("verified-primary@example.com")
+        );
+        assert!(p_fallback.email_verified);
+
+        let hidden_email_user = json!({
+            "id": 43,
+            "login": "hidden"
+        });
+        let verified_secondary = vec![json!({
+            "email": "sec@example.com",
+            "primary": false,
+            "verified": true
+        })];
+        let p_hidden =
+            extract_github_profile(&hidden_email_user, Some(&verified_secondary)).expect("profile");
+        assert_eq!(p_hidden.email.as_deref(), Some("sec@example.com"));
+        assert!(p_hidden.email_verified);
+    }
 }
