@@ -21,6 +21,7 @@ node scripts/check-governance.mjs                         # static zero-leak & b
 - **UTF-8 & slice safety**: avoid direct range slicing on untrusted/UTF-8 text; use `.get(..)` or char-boundary helpers (`// SLICE-SAFE:` only when proven).
 - **Async executor hygiene**: never call `std::sync::{Mutex,RwLock}`, `std::thread::sleep`, or `std::fs::*` in async paths; use `tokio::fs`, `arc-swap` / `tokio::sync`, or `spawn_blocking` (`// ASYNC-SYNC-OK:` only for documented sync helpers/Drop).
 - **Zeroize hygiene**: never hand-roll `ptr::write_bytes` or bypass `Drop` (`mem::forget`/`ManuallyDrop::new`/`Box::leak`) in secret-bearing modules.
+- **Zero prose comments**: production code must contain zero human prose comments (`//`, `///`, `//!`, `/* */`, `#`); rely on self-explanatory naming, types, and structure, keeping ONLY machine-parsed compiler/L1 directives (`// SAFETY:`, `// INVARIANT:`, `// SLICE-SAFE:`, `// ASYNC-SYNC-OK:`, `@ts-*`, `SPDX`). Track `total_loc` and non-comment `code_sloc` separately during code-reduction accounting.
 
 ## Core Security & Architecture Invariants
 
