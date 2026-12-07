@@ -305,9 +305,9 @@ update:
 # Uncomment and merge into `identity` + `ai_pipe` when migrating :18080 -> :18088:
 # CUTOVER_TEMPLATE_START
 #   upstreams_extra:
-#     - id: "norma-local"
+#     - id: "memory-local"
 #       kind: "mcp_upstream"
-#       url: "http://127.0.0.1:19420/mcp"
+#       url: "http://127.0.0.1:19400/mcp"
 #       auth_mode: "strip"
 #       disable_keepalive: true
 #       timeout_secs: 60
@@ -338,12 +338,12 @@ update:
 #       auth_scheme: "oauth21"
 #       read_only: false
 #       scopes: ["mcp:tools", "mcp:nmem"]
-#     - id: "mcp-norma"
-#       path: "/mcp/norma"
-#       upstream_id: "norma-local"
+#     - id: "mcp-memory"
+#       path: "/mcp/memory"
+#       upstream_id: "memory-local"
 #       auth_scheme: "oauth21"
 #       read_only: false
-#       scopes: ["mcp:tools", "mcp:norma"]
+#       scopes: ["mcp:tools", "mcp:memory"]
 #     - id: "gemini-nmem"
 #       path: "/gemini/nmem/mcp"
 #       upstream_id: "nmem-local"
@@ -383,10 +383,10 @@ update:
 #       auth_scheme: "amp_jwt"
 #       read_only: false
 #       scopes: ["mcp:tools", "mcp:nmem"]
-#     - id: "compat-norma-mcp"
-#       path: "/norma/mcp"
-#       upstream_id: "norma-local"
+#     - id: "compat-memory-mcp"
+#       path: "/memory/mcp"
+#       upstream_id: "memory-local"
 #       auth_scheme: "amp_jwt"
 #       read_only: false
-#       scopes: ["mcp:tools", "mcp:norma"]
+#       scopes: ["mcp:tools", "mcp:memory"]
 # CUTOVER_TEMPLATE_END

@@ -2532,9 +2532,9 @@ async fn single_operator_accounts_scoped_pat_yang_proxy_and_legacy_404_fail_clos
         id: "ops".to_string(),
         title: "Operator Services".to_string(),
         services: vec![PortalServiceConfig {
-            id: "norma-svc".to_string(),
-            name: "Norma Kernel".to_string(),
-            local_url: Some("http://127.0.0.1:19420".to_string()),
+            id: "memory-svc".to_string(),
+            name: "Memory Service".to_string(),
+            local_url: Some("http://127.0.0.1:19400".to_string()),
             tailnet_url: None,
             public_url: None,
             health_url: None,

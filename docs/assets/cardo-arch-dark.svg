@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 680" width="1200" height="680" role="img" aria-labelledby="title-dark desc-dark">
   <title id="title-dark">Cardo Microkernel Architecture (dark theme)</title>
-  <desc id="desc-dark">Single-operator Yang/Yin dual-plane microkernel with lock-free ArcSwap runtime state and OperatorTokenTable, AiPipe 9-route MCP and Model gateway, hot-swappable Clavis and vault SPI, and loosely coupled Norma/NMEM/Patch-Verify upstreams.</desc>
+  <desc id="desc-dark">Single-operator Yang/Yin dual-plane microkernel with lock-free ArcSwap runtime state and OperatorTokenTable, AiPipe 9-route MCP and Model gateway, hot-swappable Clavis and vault SPI, and loosely coupled Memory/NMEM/Patch-Verify upstreams.</desc>
   <defs>
     <marker id="arrow-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#8B9590" />
@@ -127,7 +127,7 @@
   <rect x="924" y="102" width="244" height="126" rx="6" fill="#121614" stroke="#262D29" stroke-width="1.2" />
   <rect x="1164" y="102" width="4" height="126" rx="2" fill="#60A5FA" />
   <text x="940" y="126" class="sans card-title">Memory MCP Upstreams</text>
-  <text x="940" y="148" class="mono code">Norma (Loose MCP/HTTP)</text>
+  <text x="940" y="148" class="mono code">Memory MCP (Loose HTTP)</text>
   <text x="940" y="168" class="mono code">Nowledge Mem (NMEM)</text>
   <text x="940" y="188" class="mono code">Generic MCP/HTTP</text>
   <text x="940" y="208" class="sans body">Zero Core Kernel Coupling</text>

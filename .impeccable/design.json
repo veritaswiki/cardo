@@ -373,12 +373,6 @@
         "dark": "#34D399",
         "onDark": "#041A0F",
         "defaultLightTheme": "crisp-white"
-      },
-      "norma": {
-        "light": "#B84312",
-        "dark": "#F6833B",
-        "onDark": "#0B0D0C",
-        "defaultLightTheme": "crisp-white"
       }
     }
   },

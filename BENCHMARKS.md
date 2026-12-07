@@ -42,11 +42,11 @@ Executed by [`crates/cardo-kernel/tests/p0_2b_gateway_9route_isolation.rs`](crat
 | `/mcp` | `AmpJwt` (RS256) | `mcp:tools` | `false` | `204` | `401` | PASS |
 | `/mcp/nmem` | `AmpJwt` (RS256) | `mcp:nmem` | `false` | `204` | `401` | PASS |
 | `/mcp/ov` | `AmpJwt` (RS256) | `mcp:ov` | `false` | `204` | `401` | PASS |
-| `/mcp/norma` | `AmpJwt` (RS256) | `mcp:norma` | `false` | `204` | `401` | PASS |
+| `/mcp/memory` | `AmpJwt` (RS256) | `mcp:memory` | `false` | `204` | `401` | PASS |
 | `/gemini/nmem/mcp` | `StaticBearer` | `mcp:nmem` | `true` | `204` | `401` | PASS |
 | `/agy/nmem/mcp` | `StaticBearer` | `agy` | `true` | `204` | `401` | PASS |
 | `/gemini/patch-verify/mcp` | `StaticBearer` | `patch:verify` | `true` | `204` | `401` | PASS |
-| `/gemini/norma/mcp` | `StaticBearer` | `mcp:norma` | `true` | `204` | `401` | PASS |
+| `/gemini/memory/mcp` | `StaticBearer` | `mcp:memory` | `true` | `204` | `401` | PASS |
 | `/mcp/oauth` | `OAuth21` | `mcp:tools` | `false` | `204` | `401` | PASS |
 
 Adversarial vectors verified in `P0-2b`:
