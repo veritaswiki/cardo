@@ -1,12 +1,9 @@
-//! Incremental rotation-safe allowlisted file and journald log tailer with
-//! mandatory `cardo_core::redact::redact_text` redaction before signing.
-
 use anyhow::{Result, bail};
 use cardo_core::exec::run_cmd;
 use cardo_core::model::{ProbeLogRecord, Severity};
 use cardo_core::redact::redact_text;
 use cardo_core::telemetry::is_valid_unit_name;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tokio::fs::File;
@@ -14,6 +11,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
 const MAX_TAIL_BYTES_PER_TICK: usize = 64 * 1024;
 const MAX_LINES_PER_FILE_PER_TICK: usize = 200;
+const MAX_STAGED_LOG_RECORDS: usize = 1_000;
 
 #[derive(Debug, Clone)]
 pub struct LogFileSpec {
@@ -22,7 +20,6 @@ pub struct LogFileSpec {
 }
 
 impl LogFileSpec {
-    /// Parses either `service:/path/to/file.log` or `/path/to/file.log`.
     pub fn parse(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -49,16 +46,34 @@ impl LogFileSpec {
     }
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct FileCursor {
     offset: u64,
     inode: Option<u64>,
 }
 
 #[derive(Debug, Default)]
+pub(crate) struct StageReceipt {
+    file_cursors: HashMap<PathBuf, FileCursor>,
+    next_journal_ts: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct StagedLogBatch {
+    pub(crate) records: Vec<ProbeLogRecord>,
+    pub(crate) receipt: StageReceipt,
+}
+
+impl StagedLogBatch {
+    pub(crate) fn into_parts(self) -> (Vec<ProbeLogRecord>, StageReceipt) {
+        (self.records, self.receipt)
+    }
+}
+
+#[derive(Debug, Default)]
 pub struct IncrementalLogTailer {
     cursors: HashMap<PathBuf, FileCursor>,
-    last_journal_ts: Option<chrono::DateTime<Utc>>,
+    last_journal_ts: Option<DateTime<Utc>>,
 }
 
 impl IncrementalLogTailer {
@@ -66,13 +81,24 @@ impl IncrementalLogTailer {
         Self::default()
     }
 
-    /// Reads newly appended lines from each allowlisted log file, handles log
-    /// rotation/truncation, and ALWAYS runs `cardo_core::redact::redact_text`
-    /// on every record before returning.
-    pub async fn poll_files(&mut self, specs: &[LogFileSpec]) -> Vec<ProbeLogRecord> {
+    pub(crate) async fn poll_staged(
+        &self,
+        specs: &[LogFileSpec],
+        units: &[String],
+    ) -> StagedLogBatch {
         let mut records = Vec::new();
+        let mut file_cursors = HashMap::new();
+
         for spec in specs {
-            if let Ok(lines) = self.read_new_lines(&spec.path).await {
+            let remaining = MAX_STAGED_LOG_RECORDS.saturating_sub(records.len());
+            if remaining == 0 {
+                break;
+            }
+            let max_lines = MAX_LINES_PER_FILE_PER_TICK.min(remaining);
+            if let Ok((lines, next_cursor)) =
+                self.read_new_lines_staged(&spec.path, max_lines).await
+            {
+                file_cursors.insert(spec.path.clone(), next_cursor);
                 for line in lines {
                     let clean = redact_text(&line);
                     let severity = Severity::infer_from_log_line(&clean);
@@ -85,10 +111,47 @@ impl IncrementalLogTailer {
                 }
             }
         }
+
+        let remaining = MAX_STAGED_LOG_RECORDS.saturating_sub(records.len());
+        let (unit_records, next_journal_ts) =
+            self.poll_systemd_units_staged(units, remaining).await;
+        records.extend(unit_records);
+
+        StagedLogBatch {
+            records,
+            receipt: StageReceipt {
+                file_cursors,
+                next_journal_ts,
+            },
+        }
+    }
+
+    pub(crate) fn commit_stage(&mut self, receipt: StageReceipt) {
+        for (path, cursor) in receipt.file_cursors {
+            self.cursors.insert(path, cursor);
+        }
+        if let Some(ts) = receipt.next_journal_ts {
+            self.last_journal_ts = Some(ts);
+        }
+    }
+
+    pub async fn poll_files(&mut self, specs: &[LogFileSpec]) -> Vec<ProbeLogRecord> {
+        let (records, receipt) = self.poll_staged(specs, &[]).await.into_parts();
+        self.commit_stage(receipt);
         records
     }
 
-    async fn read_new_lines(&mut self, path: &Path) -> Result<Vec<String>> {
+    pub async fn poll_systemd_units(&mut self, units: &[String]) -> Vec<ProbeLogRecord> {
+        let (records, receipt) = self.poll_staged(&[], units).await.into_parts();
+        self.commit_stage(receipt);
+        records
+    }
+
+    async fn read_new_lines_staged(
+        &self,
+        path: &Path,
+        max_lines: usize,
+    ) -> Result<(Vec<String>, FileCursor)> {
         let meta = tokio::fs::metadata(path).await?;
         let file_len = meta.len();
         #[cfg(unix)]
@@ -99,13 +162,13 @@ impl IncrementalLogTailer {
         #[cfg(not(unix))]
         let inode = None;
 
-        let cursor = self.cursors.entry(path.to_path_buf()).or_default();
+        let mut cursor = self.cursors.get(path).copied().unwrap_or_default();
         if cursor.inode != inode || file_len < cursor.offset {
             cursor.offset = 0;
             cursor.inode = inode;
         }
-        if file_len == cursor.offset {
-            return Ok(Vec::new());
+        if file_len == cursor.offset || max_lines == 0 {
+            return Ok((Vec::new(), cursor));
         }
 
         let to_read = (file_len - cursor.offset).min(MAX_TAIL_BYTES_PER_TICK as u64) as usize;
@@ -125,13 +188,10 @@ impl IncrementalLogTailer {
         }
         buf.truncate(total_read);
 
-        // Advance cursor strictly on `\n` boundaries and cap at MAX_LINES_PER_FILE_PER_TICK
-        // so burst writes (>200 lines) and multi-byte UTF-8 characters at 64 KiB are never
-        // dropped or split across ticks.
         let mut lines = Vec::new();
         let mut pos = 0usize;
         let mut consumed = 0usize;
-        while pos < buf.len() && lines.len() < MAX_LINES_PER_FILE_PER_TICK {
+        while pos < buf.len() && lines.len() < max_lines {
             let Some(remaining) = buf.get(pos..) else {
                 break;
             };
@@ -151,8 +211,6 @@ impl IncrementalLogTailer {
             consumed = pos;
         }
 
-        // Prevent permanent stall if an unbounded >64 KiB line lacks `\n`:
-        // stop on a valid UTF-8 boundary so multi-byte characters are never split.
         if consumed == 0 && buf.len() == MAX_TAIL_BYTES_PER_TICK {
             let valid_len = utf8_floor_boundary(&buf);
             if let Some(prefix) = buf.get(..valid_len)
@@ -168,21 +226,25 @@ impl IncrementalLogTailer {
         }
 
         cursor.offset = cursor.offset.saturating_add(consumed as u64);
-        Ok(lines)
+        Ok((lines, cursor))
     }
 
-    /// Reads recent lines from allowlisted systemd units via safe `run_cmd("journalctl", ...)`
-    /// and ALWAYS redacts before returning.
-    pub async fn poll_systemd_units(&mut self, units: &[String]) -> Vec<ProbeLogRecord> {
+    async fn poll_systemd_units_staged(
+        &self,
+        units: &[String],
+        max_records: usize,
+    ) -> (Vec<ProbeLogRecord>, Option<DateTime<Utc>>) {
         let mut records = Vec::new();
-        if units.is_empty() {
-            return records;
+        if units.is_empty() || max_records == 0 {
+            return (records, None);
         }
         let since_str = self
             .last_journal_ts
             .map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
             .unwrap_or_else(|| "5 minutes ago".to_string());
-        self.last_journal_ts = Some(Utc::now());
+        let poll_started_at = Utc::now();
+        let mut any_succeeded = false;
+        let mut truncated = false;
 
         for unit in units {
             if !is_valid_unit_name(unit) {
@@ -205,7 +267,12 @@ impl IncrementalLogTailer {
             if out.status_code != 0 {
                 continue;
             }
+            any_succeeded = true;
             for line in out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                if records.len() >= max_records {
+                    truncated = true;
+                    break;
+                }
                 let clean = redact_text(line);
                 records.push(ProbeLogRecord {
                     ts: Utc::now(),
@@ -214,8 +281,17 @@ impl IncrementalLogTailer {
                     message: clean,
                 });
             }
+            if truncated {
+                break;
+            }
         }
-        records
+
+        let next_ts = if any_succeeded && !truncated {
+            Some(poll_started_at)
+        } else {
+            None
+        };
+        (records, next_ts)
     }
 }
 
@@ -258,6 +334,7 @@ fn utf8_floor_boundary(buf: &[u8]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[tokio::test]
     async fn incremental_tailer_redacts_secrets_and_handles_rotation() {
@@ -282,21 +359,17 @@ mod tests {
         assert!(!batch1[2].message.contains(&leaked));
         assert!(batch1[2].message.contains("[REDACTED_TOKEN]"));
 
-        // No new bytes -> empty batch
         assert!(tailer.poll_files(&specs).await.is_empty());
 
-        // Append line -> incremental read only gets new line
         let mut f = std::fs::OpenOptions::new()
             .append(true)
             .open(&log_path)
             .unwrap();
-        use std::io::Write;
         writeln!(f, "FATAL crash detected").unwrap();
         let batch2 = tailer.poll_files(&specs).await;
         assert_eq!(batch2.len(), 1);
         assert_eq!(batch2[0].severity, Severity::Critical);
 
-        // Simulate truncation / rotation
         std::fs::write(&log_path, "INFO rotated\n").unwrap();
         let batch3 = tailer.poll_files(&specs).await;
         assert_eq!(batch3.len(), 1);
@@ -308,7 +381,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let log_path = tmp.path().join("burst.log");
 
-        // 1. Write 350 newline-terminated lines in a single burst (>200 per-tick cap).
         let mut content = String::new();
         for i in 1..=350 {
             content.push_str(&format!("INFO burst-line-{i:04}\n"));
@@ -331,7 +403,6 @@ mod tests {
             assert_eq!(msg, &format!("INFO burst-line-{:04}", idx + 1));
         }
 
-        // 2. Multi-byte UTF-8 line straddling the 64 KiB read chunk boundary must not split or corrupt.
         let utf8_path = tmp.path().join("utf8-boundary.log");
         let filler = "INFO ".to_string() + &"a".repeat(MAX_TAIL_BYTES_PER_TICK - 10) + "\n";
         let multi = "INFO 中文UTF8边界测试\n";
@@ -347,8 +418,6 @@ mod tests {
         assert_eq!(combined.len(), 2);
         assert_eq!(combined[1], "INFO 中文UTF8边界测试");
 
-        // 3. Unbounded >64 KiB single line without `\n` splitting inside a 3-byte UTF-8 char
-        //    must advance cleanly on a UTF-8 char boundary without U+FFFD corruption or stall.
         let long_path = tmp.path().join("unbounded-utf8.log");
         let prefix = "x".repeat(MAX_TAIL_BYTES_PER_TICK - 1);
         let tail_word = "界尾\n";
@@ -364,5 +433,118 @@ mod tests {
         assert!(l3.is_empty());
         assert!(!l1[0].message.contains('\u{FFFD}'));
         assert_eq!(l2[0].message, "界尾");
+
+        let emoji_path = tmp.path().join("unbounded-emoji.log");
+        let emoji_prefix = "e".repeat(MAX_TAIL_BYTES_PER_TICK - 2);
+        let emoji_tail = "🦀🚀\n";
+        std::fs::write(&emoji_path, format!("{emoji_prefix}{emoji_tail}")).unwrap();
+
+        let emoji_specs =
+            vec![LogFileSpec::parse(&format!("emoji:{}", emoji_path.display())).unwrap()];
+        let e1 = tailer.poll_files(&emoji_specs).await;
+        let e2 = tailer.poll_files(&emoji_specs).await;
+        let e3 = tailer.poll_files(&emoji_specs).await;
+        assert_eq!(e1.len(), 1);
+        assert_eq!(e2.len(), 1);
+        assert!(e3.is_empty());
+        assert!(!e1[0].message.contains('\u{FFFD}'));
+        assert_eq!(e2[0].message, "🦀🚀");
+    }
+
+    #[tokio::test]
+    async fn staged_poll_preserves_cursors_until_commit_and_retries_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("app.log");
+        std::fs::write(&log_path, "INFO line-1\nWARN line-2\n").unwrap();
+
+        let specs = vec![LogFileSpec::parse(&format!("app:{}", log_path.display())).unwrap()];
+        let mut tailer = IncrementalLogTailer::new();
+
+        let stage1 = tailer.poll_staged(&specs, &[]).await;
+        assert_eq!(stage1.records.len(), 2);
+        assert_eq!(stage1.records[0].message, "INFO line-1");
+        assert_eq!(stage1.records[1].message, "WARN line-2");
+        drop(stage1);
+
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&log_path)
+            .unwrap();
+        writeln!(f, "ERROR line-3").unwrap();
+
+        let (records2, receipt2) = tailer.poll_staged(&specs, &[]).await.into_parts();
+        assert_eq!(records2.len(), 3);
+        assert_eq!(records2[0].message, "INFO line-1");
+        assert_eq!(records2[1].message, "WARN line-2");
+        assert_eq!(records2[2].message, "ERROR line-3");
+
+        tailer.commit_stage(receipt2);
+
+        let stage3 = tailer.poll_staged(&specs, &[]).await;
+        assert!(stage3.records.is_empty());
+    }
+
+    #[tokio::test]
+    async fn staged_poll_respects_max_staged_records_without_dropping_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut specs = Vec::new();
+        for idx in 0..6 {
+            let p = tmp.path().join(format!("svc-{idx}.log"));
+            let mut body = String::new();
+            for line_no in 0..200 {
+                body.push_str(&format!("INFO svc-{idx}-line-{line_no:03}\n"));
+            }
+            std::fs::write(&p, body).unwrap();
+            specs.push(LogFileSpec::parse(&format!("svc-{idx}:{}", p.display())).unwrap());
+        }
+
+        let mut tailer = IncrementalLogTailer::new();
+        let (r1, rc1) = tailer.poll_staged(&specs, &[]).await.into_parts();
+        assert_eq!(r1.len(), MAX_STAGED_LOG_RECORDS);
+        tailer.commit_stage(rc1);
+
+        let (r2, rc2) = tailer.poll_staged(&specs, &[]).await.into_parts();
+        assert_eq!(r2.len(), 200);
+        tailer.commit_stage(rc2);
+
+        let (r3, _) = tailer.poll_staged(&specs, &[]).await.into_parts();
+        assert!(r3.is_empty());
+    }
+
+    #[tokio::test]
+    async fn poll_systemd_units_does_not_advance_timestamp_when_no_unit_succeeds() {
+        let mut tailer = IncrementalLogTailer::new();
+        assert!(tailer.last_journal_ts.is_none());
+
+        let invalid_units = vec!["../invalid unit;rm".to_string()];
+        let records = tailer.poll_systemd_units(&invalid_units).await;
+        assert!(records.is_empty());
+        assert!(tailer.last_journal_ts.is_none());
+    }
+
+    #[tokio::test]
+    async fn inode_replacement_resets_cursor_even_when_new_file_is_larger() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("rotated.log");
+        let rotated_away = tmp.path().join("rotated.log.1");
+        std::fs::write(&log_path, "INFO old-1\n").unwrap();
+
+        let specs = vec![LogFileSpec::parse(&format!("rot:{}", log_path.display())).unwrap()];
+        let mut tailer = IncrementalLogTailer::new();
+        let b1 = tailer.poll_files(&specs).await;
+        assert_eq!(b1.len(), 1);
+        assert_eq!(b1[0].message, "INFO old-1");
+
+        std::fs::rename(&log_path, &rotated_away).unwrap();
+        std::fs::write(
+            &log_path,
+            "INFO post-rotation-line-one\nINFO post-rotation-line-two\n",
+        )
+        .unwrap();
+
+        let b2 = tailer.poll_files(&specs).await;
+        assert_eq!(b2.len(), 2);
+        assert_eq!(b2[0].message, "INFO post-rotation-line-one");
+        assert_eq!(b2[1].message, "INFO post-rotation-line-two");
     }
 }

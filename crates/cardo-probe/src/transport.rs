@@ -1,5 +1,3 @@
-//! Secret resolution, HTTP client construction, and HMAC-SHA256 signed hub pushes.
-
 use crate::tailer::{IncrementalLogTailer, LogFileSpec};
 use crate::telemetry::collect_heartbeat;
 use anyhow::{Context, Result, bail};
@@ -10,24 +8,28 @@ use cardo_core::model::ProbeLogBatch;
 use cardo_core::redact::redact_text;
 use cardo_core::telemetry::CpuSample;
 use cardo_core::update::build_http_client;
+use cardo_core::zeroize_secret::ZeroizingString;
 use chrono::Utc;
 use serde::Serialize;
 use std::path::Path;
 use std::time::Duration;
 
+const MAX_PROBE_RESPONSE_DRAIN_BYTES: usize = 64 * 1024;
+
 pub fn resolve_hmac_secret(
     secret_file: Option<&Path>,
     secret_env_name: Option<&str>,
-) -> Result<String> {
-    if let Some(path) = secret_file {
-        return SecretRef::new(format!("file:{}", path.display())).resolve(true);
-    }
-
-    let env_name = secret_env_name
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("CARDO_PROBE_HMAC_SECRET");
-    SecretRef::new(format!("env:{env_name}")).resolve(true)
+) -> Result<ZeroizingString> {
+    let raw = if let Some(path) = secret_file {
+        SecretRef::new(format!("file:{}", path.display())).resolve(true)?
+    } else {
+        let env_name = secret_env_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("CARDO_PROBE_HMAC_SECRET");
+        SecretRef::new(format!("env:{env_name}")).resolve(true)?
+    };
+    Ok(ZeroizingString::new(raw))
 }
 
 pub fn build_probe_http_client(proxy_url: Option<&str>) -> Result<reqwest::Client> {
@@ -40,7 +42,17 @@ pub fn build_probe_http_client(proxy_url: Option<&str>) -> Result<reqwest::Clien
     )
 }
 
-/// Sends an HMAC-SHA256 signed JSON payload to the Cardo hub.
+async fn drain_response_bounded(mut resp: reqwest::Response) -> usize {
+    let mut drained = 0usize;
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        drained = drained.saturating_add(chunk.len());
+        if drained >= MAX_PROBE_RESPONSE_DRAIN_BYTES {
+            break;
+        }
+    }
+    drained
+}
+
 pub async fn send_signed_json<T: Serialize>(
     client: &reqwest::Client,
     url: &str,
@@ -66,13 +78,10 @@ pub async fn send_signed_json<T: Serialize>(
         .map_err(|e| anyhow::anyhow!("probe HTTP request failed: {}", e.without_url()))?;
 
     let status = resp.status();
-    // Drain response body so HTTP/1.1 keep-alive connections return cleanly to the pool.
-    let _ = resp.bytes().await;
+    let _ = drain_response_bounded(resp).await;
     Ok(status)
 }
 
-/// Pushes one signed heartbeat and one signed redacted log batch (when records exist
-/// or `send_empty_log_batch` is true, e.g. in `--once` verification mode).
 #[allow(clippy::too_many_arguments)]
 pub async fn push_probe_cycle(
     client: &reqwest::Client,
@@ -96,10 +105,11 @@ pub async fn push_probe_cycle(
         bail!("hub rejected heartbeat with HTTP {hb_status}");
     }
 
-    let mut records = tailer.poll_files(log_files).await;
-    records.extend(tailer.poll_systemd_units(systemd_units).await);
+    let (mut records, receipt) = tailer
+        .poll_staged(log_files, systemd_units)
+        .await
+        .into_parts();
 
-    // Final defense-in-depth redaction guarantee BEFORE signing & transmitting.
     for rec in &mut records {
         rec.message = redact_text(&rec.message);
     }
@@ -117,6 +127,7 @@ pub async fn push_probe_cycle(
         }
     }
 
+    tailer.commit_stage(receipt);
     Ok((true, count))
 }
 
@@ -124,16 +135,17 @@ pub async fn push_probe_cycle(
 mod tests {
     use super::*;
     use cardo_core::crypto::write_file_0600;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
     #[test]
-    fn resolve_hmac_secret_enforces_0600_and_hides_paths() {
+    fn resolve_hmac_secret_enforces_0600_hides_paths_and_redacts_debug() {
         let tmp = tempfile::tempdir().unwrap();
         let key_path = tmp.path().join("probe-secret.key");
         write_file_0600(&key_path, b"probe-hmac-secret-val\n").unwrap();
-        assert_eq!(
-            resolve_hmac_secret(Some(&key_path), None).unwrap(),
-            "probe-hmac-secret-val"
-        );
+        let resolved = resolve_hmac_secret(Some(&key_path), None).unwrap();
+        assert_eq!(resolved.as_str(), "probe-hmac-secret-val");
+        assert_eq!(format!("{resolved:?}"), "[REDACTED]");
 
         #[cfg(unix)]
         {
@@ -143,5 +155,37 @@ mod tests {
             assert!(err.to_string().contains("0600"));
             assert!(!err.to_string().contains("probe-secret.key"));
         }
+    }
+
+    #[tokio::test]
+    async fn send_signed_json_drains_oversized_response_body_boundedly() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 4096];
+                let _ = stream.read(&mut req_buf).await;
+                let oversized_len = 256 * 1024;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(header.as_bytes()).await;
+                let chunk = vec![b'A'; 16 * 1024];
+                for _ in 0..(oversized_len / chunk.len()) {
+                    if stream.write_all(&chunk).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let client = build_probe_http_client(None).unwrap();
+        let url = format!("http://{addr}/api/probe/heartbeat");
+        let payload = serde_json::json!({"ping": true});
+        let status = send_signed_json(&client, &url, "node-01", "test-secret", &payload)
+            .await
+            .unwrap();
+        assert_eq!(status, reqwest::StatusCode::OK);
     }
 }
