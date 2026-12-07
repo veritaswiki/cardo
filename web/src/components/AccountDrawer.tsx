@@ -1,11 +1,7 @@
-/**
- * Single-operator Account Drawer: scoped API tokens (`/api/tokens`),
- * active operator sessions (`/api/auth/sessions`), and sign out.
- */
-
 import { useEffect, useRef, useState } from "preact/hooks";
 import {
   deleteUserSession,
+  fetchAuthSession,
   fetchOperatorTokens,
   fetchUserSessions,
   postLogout,
@@ -55,16 +51,20 @@ export function AccountDrawer({
   const [sessions, setSessions] = useState<UserSessionView[]>([]);
 
   const mountedRef = useRef<boolean>(false);
+  const mutationCtrlRef = useRef<AbortController | null>(null);
   const { copiedKey, copyError, copy, clearCopyError } = useCopyFeedback();
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      mutationCtrlRef.current?.abort();
+      mutationCtrlRef.current = null;
     };
   }, []);
 
   useEffect(() => {
+    setNewTok(null);
     if (!open) return;
     setTab(initialSection);
     setError(null);
@@ -98,16 +98,28 @@ export function AccountDrawer({
     return () => ctrl.abort();
   }, [open, session.authenticated, tab]);
 
-  async function run(fn: () => Promise<void>, fallback: string) {
+  async function run(fn: (signal: AbortSignal) => Promise<void>, fallback: string) {
+    mutationCtrlRef.current?.abort();
+    const ctrl = new AbortController();
+    mutationCtrlRef.current = ctrl;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
-      await fn();
+      await fn(ctrl.signal);
     } catch (err) {
-      if (mountedRef.current) setError(err instanceof Error ? err.message : fallback);
+      if (
+        mountedRef.current &&
+        !ctrl.signal.aborted &&
+        !(err instanceof Error && err.name === "AbortError")
+      ) {
+        setError(err instanceof Error ? err.message : fallback);
+      }
     } finally {
-      if (mountedRef.current) setBusy(false);
+      if (mutationCtrlRef.current === ctrl) {
+        mutationCtrlRef.current = null;
+        if (mountedRef.current) setBusy(false);
+      }
     }
   }
 
@@ -127,8 +139,9 @@ export function AccountDrawer({
           class="btn btn-ghost btn-sm"
           disabled={busy}
           onClick={() =>
-            void run(async () => {
-              const r = await postLogout();
+            void run(async (signal) => {
+              const r = await postLogout(signal);
+              if (!mountedRef.current || signal.aborted) return;
               onSessionChange(r.data);
               onClose();
             }, "Failed to sign out.")
@@ -206,10 +219,32 @@ export function AccountDrawer({
                       class="btn btn-ghost btn-sm"
                       disabled={busy}
                       onClick={() =>
-                        void run(async () => {
-                          await deleteUserSession(s.id);
+                        void run(async (signal) => {
+                          await deleteUserSession(s.id, signal);
+                          if (!mountedRef.current || signal.aborted) return;
+                          if (s.current) {
+                            let nextSession: AuthSessionState = {
+                              ...session,
+                              authenticated: false,
+                              user: null,
+                            };
+                            try {
+                              const refreshed = await fetchAuthSession(signal);
+                              nextSession = refreshed.data;
+                            } catch {
+                              nextSession = {
+                                ...session,
+                                authenticated: false,
+                                user: null,
+                              };
+                            }
+                            if (!mountedRef.current || signal.aborted) return;
+                            onSessionChange(nextSession);
+                            onClose();
+                            return;
+                          }
                           setSessions((p) => p.filter((x) => x.id !== s.id));
-                          setNotice(s.current ? "Signed out of current session." : "Session revoked.");
+                          setNotice("Session revoked.");
                         }, "Failed to revoke session.")
                       }
                     >
