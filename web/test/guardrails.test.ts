@@ -238,8 +238,15 @@ describe("Cardo UI engineering guardrails", () => {
   it("enforces CSS token hygiene: zero hardcoded colors in app.css, zero undefined/unused tokens, zero dead classes, explicit color-scheme", () => {
     const tokensPath = path.join(SRC_ROOT, "styles", "tokens.css");
     const appCssPath = path.join(SRC_ROOT, "styles", "app.css");
+    const stylesDir = path.join(SRC_ROOT, "styles");
     const tokensCss = stripCssComments(fs.readFileSync(tokensPath, "utf8"));
-    const appCss = stripCssComments(fs.readFileSync(appCssPath, "utf8"));
+    const rawAppEntry = fs.readFileSync(appCssPath, "utf8");
+    const appImports = [...rawAppEntry.matchAll(/@import\s+["']\.\/([^"']+)["']\s*;/g)];
+    const appCss = stripCssComments(
+      appImports.length > 0
+        ? appImports.map((m) => fs.readFileSync(path.join(stylesDir, m[1]!), "utf8")).join("\n")
+        : rawAppEntry,
+    );
 
     // Explicit dark & light color-scheme declarations for native controls/scrollbars.
     expect(tokensCss).toMatch(/color-scheme\s*:\s*dark\s*;/);

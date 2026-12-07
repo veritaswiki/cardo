@@ -26,10 +26,45 @@ export interface PaletteItem {
   onSelect: () => void;
 }
 
-/**
- * Returns true if keyboard event target is an editable form field where
- * single-key global shortcuts must not intercept typing.
- */
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not(:disabled), textarea:not(:disabled), input:not(:disabled), select:not(:disabled), [tabindex]:not([tabindex="-1"])';
+
+const PALETTE_LISTBOX_ID = "cardo-palette-listbox";
+
+export function stepActivePaletteIndex(
+  items: readonly PaletteItem[],
+  currentIdx: number,
+  delta: 1 | -1,
+): number {
+  const n = items.length;
+  if (n === 0) return -1;
+  const start =
+    currentIdx >= 0 && currentIdx < n ? currentIdx : delta === 1 ? n - 1 : 0;
+  for (let step = 1; step <= n; step += 1) {
+    const candidate = (((start + delta * step) % n) + n) % n;
+    if (!items[candidate]?.disabled) {
+      return candidate;
+    }
+  }
+  return -1;
+}
+
+export function resolveFocusTrapTarget(
+  focusablesLength: number,
+  activeIndex: number,
+  isInsideDialog: boolean,
+  isDialogRoot: boolean,
+  shiftKey: boolean,
+): "dialog" | "first" | "last" | null {
+  if (focusablesLength === 0) return "dialog";
+  if (shiftKey) {
+    if (!isInsideDialog || activeIndex === 0 || isDialogRoot) return "last";
+    return null;
+  }
+  if (!isInsideDialog || activeIndex === focusablesLength - 1) return "first";
+  return null;
+}
+
 export function isEditableTarget(target: EventTarget | null): boolean {
   if (!target || typeof target !== "object") return false;
   const el = target as { tagName?: unknown; isContentEditable?: unknown };
@@ -41,10 +76,6 @@ export function isEditableTarget(target: EventTarget | null): boolean {
   return false;
 }
 
-/**
- * Pure ranked filter for Command Palette items across views, services, nodes,
- * MCP profiles, models, and quick actions.
- */
 export function filterPaletteCommands(
   items: readonly PaletteItem[],
   query: string,
@@ -87,6 +118,7 @@ export function CommandPalette({
 }) {
   const [query, setQuery] = useState("");
   const [activeIdx, setActiveIdx] = useState(0);
+  const dialogRef = useRef<HTMLElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
   const scrimDownRef = useRef(false);
@@ -96,8 +128,17 @@ export function CommandPalette({
   const filtered = useMemo(() => filterPaletteCommands(items, query), [items, query]);
 
   useEffect(() => {
-    setActiveIdx(0);
+    setActiveIdx(filtered.findIndex((item) => !item.disabled));
   }, [query, open]);
+
+  useEffect(() => {
+    setActiveIdx((prev) => {
+      if (prev >= 0 && prev < filtered.length && !filtered[prev]?.disabled) {
+        return prev;
+      }
+      return filtered.findIndex((item) => !item.disabled);
+    });
+  }, [filtered]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -108,10 +149,48 @@ export function CommandPalette({
         : null;
     const prevOverflow = document.body.style.overflow;
     document.body.style.overflow = "hidden";
-    window.requestAnimationFrame(() => {
+    const rafId = window.requestAnimationFrame(() => {
       inputRef.current?.focus({ preventScroll: true });
     });
+
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (e.isComposing) return;
+        e.preventDefault();
+        onCloseRef.current();
+        return;
+      }
+      if (e.key !== "Tab" || !dialogRef.current) return;
+      const focusables = Array.from(
+        dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+      );
+      const active = document.activeElement;
+      const inside = active instanceof Node && dialogRef.current.contains(active);
+      const activeIndex =
+        active instanceof HTMLElement ? focusables.indexOf(active) : -1;
+      const target = resolveFocusTrapTarget(
+        focusables.length,
+        activeIndex,
+        inside,
+        active === dialogRef.current,
+        e.shiftKey,
+      );
+      if (target === "dialog") {
+        e.preventDefault();
+        dialogRef.current.focus({ preventScroll: true });
+      } else if (target === "last") {
+        e.preventDefault();
+        focusables[focusables.length - 1]?.focus();
+      } else if (target === "first") {
+        e.preventDefault();
+        focusables[0]?.focus();
+      }
+    };
+
+    window.addEventListener("keydown", onWindowKeyDown);
     return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener("keydown", onWindowKeyDown);
       document.body.style.overflow = prevOverflow;
       if (prevFocus && prevFocus.isConnected) {
         prevFocus.focus({ preventScroll: true });
@@ -120,7 +199,7 @@ export function CommandPalette({
   }, [open]);
 
   useEffect(() => {
-    if (!open || !listRef.current) return;
+    if (!open || !listRef.current || activeIdx < 0) return;
     listRef.current
       .querySelector<HTMLElement>(`[data-palette-idx="${activeIdx}"]`)
       ?.scrollIntoView({ block: "nearest" });
@@ -136,20 +215,24 @@ export function CommandPalette({
 
   function handleKeyDown(e: KeyboardEvent) {
     if (e.isComposing) return;
-    if (e.key === "Escape") {
+    if (e.key === "ArrowDown" && filtered.length > 0) {
       e.preventDefault();
-      onCloseRef.current();
-    } else if (e.key === "ArrowDown" && filtered.length > 0) {
-      e.preventDefault();
-      setActiveIdx((i) => (i + 1) % filtered.length);
+      setActiveIdx((i) => stepActivePaletteIndex(filtered, i, 1));
     } else if (e.key === "ArrowUp" && filtered.length > 0) {
       e.preventDefault();
-      setActiveIdx((i) => (i - 1 + filtered.length) % filtered.length);
+      setActiveIdx((i) => stepActivePaletteIndex(filtered, i, -1));
     } else if (e.key === "Enter") {
       e.preventDefault();
-      runItem(filtered[activeIdx]);
+      if (activeIdx >= 0) {
+        runItem(filtered[activeIdx]);
+      }
     }
   }
+
+  const activeDescendantId =
+    activeIdx >= 0 && filtered[activeIdx] && !filtered[activeIdx].disabled
+      ? `cardo-palette-opt-${activeIdx}`
+      : undefined;
 
   return (
     <div
@@ -164,11 +247,13 @@ export function CommandPalette({
       }}
     >
       <aside
+        ref={dialogRef}
         class="palette-dialog"
         role="dialog"
         aria-modal="true"
         aria-label="Command palette"
         data-cardo-entity="command-palette"
+        tabIndex={-1}
         onKeyDown={handleKeyDown}
       >
         <div class="palette-input-row">
@@ -177,6 +262,10 @@ export function CommandPalette({
             ref={inputRef}
             type="text"
             class="palette-input"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls={PALETTE_LISTBOX_ID}
+            aria-activedescendant={activeDescendantId}
             aria-label="Search commands, services, nodes, MCP profiles and models"
             placeholder="Jump to view, launch service, inspect node, or run action..."
             value={query}
@@ -194,7 +283,13 @@ export function CommandPalette({
           </button>
         </div>
 
-        <div ref={listRef} class="palette-list" role="listbox" aria-label="Matching commands">
+        <div
+          ref={listRef}
+          id={PALETTE_LISTBOX_ID}
+          class="palette-list"
+          role="listbox"
+          aria-label="Matching commands"
+        >
           {filtered.length === 0 ? (
             <div class="palette-empty">
               No matching views, services, nodes, or actions.
@@ -202,22 +297,26 @@ export function CommandPalette({
           ) : (
             filtered.map((item, idx) => {
               const prev = filtered[idx - 1];
-              const isActive = idx === activeIdx;
+              const isActive = idx === activeIdx && !item.disabled;
               return (
                 <div key={item.id}>
                   {!prev || prev.group !== item.group ? (
                     <div class="palette-group-label">{item.group}</div>
                   ) : null}
                   <button
+                    id={`cardo-palette-opt-${idx}`}
                     type="button"
                     role="option"
                     aria-selected={isActive}
+                    aria-disabled={item.disabled || undefined}
                     disabled={item.disabled}
                     data-palette-idx={idx}
                     data-cardo-entity={item.entity}
                     data-cardo-id={item.entityId}
                     class={`palette-item${isActive ? " palette-item-active" : ""}`}
-                    onMouseEnter={() => setActiveIdx(idx)}
+                    onMouseEnter={() => {
+                      if (!item.disabled) setActiveIdx(idx);
+                    }}
                     onClick={() => runItem(item)}
                   >
                     <div class="palette-item-left">

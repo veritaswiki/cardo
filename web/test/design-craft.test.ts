@@ -13,6 +13,15 @@ function stripCssComments(css: string): string {
   return css.replace(/\/\*[\s\S]*?\*\//g, "");
 }
 
+function loadBundledAppCss(stylesDir: string): string {
+  const entry = fs.readFileSync(path.join(stylesDir, "app.css"), "utf8");
+  const imports = [...entry.matchAll(/@import\s+["']\.\/([^"']+)["']\s*;/g)];
+  if (imports.length === 0) return entry;
+  return imports
+    .map((m) => fs.readFileSync(path.join(stylesDir, m[1]!), "utf8"))
+    .join("\n");
+}
+
 function parseHexToRgb(hex: string): [number, number, number] {
   const clean = hex.replace("#", "").trim();
   const full =
@@ -64,10 +73,36 @@ describe("Cardo Design Craft Constitution (DESIGN.md)", () => {
   const tokensCss = stripCssComments(
     fs.readFileSync(path.join(STYLES_DIR, "tokens.css"), "utf8"),
   );
-  const appCss = stripCssComments(
-    fs.readFileSync(path.join(STYLES_DIR, "app.css"), "utf8"),
-  );
+  const appCss = stripCssComments(loadBundledAppCss(STYLES_DIR));
   const combinedCss = `${tokensCss}\n${appCss}`;
+
+  it("enforces per-file CSS LOC ceiling (<= 850 lines per stylesheet under web/src/styles/)", () => {
+    const cssFiles = fs
+      .readdirSync(STYLES_DIR)
+      .filter((f) => f.endsWith(".css"))
+      .sort();
+    expect(cssFiles.length).toBeGreaterThanOrEqual(6);
+    const appEntry = fs.readFileSync(path.join(STYLES_DIR, "app.css"), "utf8");
+    const importedFiles = [...appEntry.matchAll(/@import\s+["']\.\/([^"']+)["']\s*;/g)].map(
+      (m) => m[1]!,
+    );
+    expect(importedFiles).toEqual([
+      "base.css",
+      "primitives.css",
+      "views.css",
+      "overlays.css",
+      "responsive.css",
+    ]);
+    for (const file of cssFiles) {
+      const content = fs.readFileSync(path.join(STYLES_DIR, file), "utf8");
+      const trimmed = content.endsWith("\n") ? content.slice(0, -1) : content;
+      const lineCount = trimmed.length === 0 ? 0 : trimmed.split(/\r?\n/).length;
+      expect(
+        lineCount,
+        `${file} has ${lineCount} lines (ceiling 850)`,
+      ).toBeLessThanOrEqual(850);
+    }
+  });
 
   it("enforces zero !important, zero transition:all, zero 100vh, and zero ALL-CAPS text-transform", () => {
     expect(combinedCss).not.toMatch(/!\s*important/i);
