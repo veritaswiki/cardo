@@ -1,14 +1,24 @@
-//! End-to-end test for `cardo-probe --once` pushing HMAC-SHA256 signed
-//! heartbeats and pre-redacted log batches to a live loopback hub listener.
-
 use cardo_core::crypto::{ReplayGuard, write_file_0600};
 use cardo_core::exec::run_cmd_with_allowlist;
 use cardo_core::model::{ProbeHeartbeat, ProbeLogBatch};
+use cardo_probe::{
+    IncrementalLogTailer, LogFileSpec, build_probe_http_client, push_probe_cycle,
+    resolve_hmac_secret, send_signed_json,
+};
 use chrono::Utc;
 use std::collections::HashMap;
+use std::io::Write;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+
+#[derive(Default)]
+struct MockHubConfig {
+    fail_logs_count: AtomicUsize,
+    fail_hb_count: AtomicUsize,
+    oversized_response_bytes: AtomicUsize,
+}
 
 async fn handle_http_conn(
     mut stream: tokio::net::TcpStream,
@@ -16,6 +26,7 @@ async fn handle_http_conn(
     replay: Arc<ReplayGuard>,
     received_hb: Arc<Mutex<Vec<ProbeHeartbeat>>>,
     received_logs: Arc<Mutex<Vec<ProbeLogBatch>>>,
+    cfg: Arc<MockHubConfig>,
 ) {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
@@ -94,20 +105,43 @@ async fn handle_http_conn(
             format!("{{\"ok\":false,\"error\":\"{e}\"}}"),
         ),
         Ok(()) if path == "/api/probe/heartbeat" => {
-            if let Ok(hb) = serde_json::from_slice::<ProbeHeartbeat>(body) {
+            if cfg
+                .fail_hb_count
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                .is_ok()
+            {
+                (
+                    "503 Service Unavailable",
+                    "{\"ok\":false,\"error\":\"hub restarting\"}".to_string(),
+                )
+            } else if let Ok(hb) = serde_json::from_slice::<ProbeHeartbeat>(body) {
                 if let Ok(mut guard) = received_hb.lock() {
                     guard.push(hb);
                 }
-                (
-                    "200 OK",
-                    "{\"ok\":true,\"data\":{\"accepted\":true}}".to_string(),
-                )
+                let oversized = cfg.oversized_response_bytes.load(Ordering::SeqCst);
+                if oversized > 0 {
+                    ("200 OK", "X".repeat(oversized))
+                } else {
+                    (
+                        "200 OK",
+                        "{\"ok\":true,\"data\":{\"accepted\":true}}".to_string(),
+                    )
+                }
             } else {
                 ("400 Bad Request", "{\"ok\":false}".to_string())
             }
         }
         Ok(()) if path == "/api/probe/logs" => {
-            if let Ok(batch) = serde_json::from_slice::<ProbeLogBatch>(body) {
+            if cfg
+                .fail_logs_count
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                .is_ok()
+            {
+                (
+                    "503 Service Unavailable",
+                    "{\"ok\":false,\"error\":\"log ingestion busy\"}".to_string(),
+                )
+            } else if let Ok(batch) = serde_json::from_slice::<ProbeLogBatch>(body) {
                 if let Ok(mut guard) = received_logs.lock() {
                     guard.push(batch);
                 }
@@ -129,24 +163,18 @@ async fn handle_http_conn(
     let _ = stream.write_all(resp.as_bytes()).await;
 }
 
-#[tokio::test]
-async fn cardo_probe_once_sends_hmac_signed_heartbeat_and_redacted_logs() {
-    let tmp = tempfile::tempdir().unwrap();
-    let secret = "e2e-probe-hmac-secret-9876543210";
-    let secret_file = tmp.path().join("probe.key");
-    write_file_0600(&secret_file, secret.as_bytes()).unwrap();
-
-    let log_file = tmp.path().join("edge-app.log");
-    let raw_token = ["ghp_", "0123456789abcdef0123456789abcdef"].concat();
-    let fake_email = ["operator", "example.com"].join("@");
-    std::fs::write(
-        &log_file,
-        format!("WARN upstream auth token={raw_token} user={fake_email}\n"),
-    )
-    .unwrap();
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+async fn spawn_mock_hub(
+    secret: &str,
+    cfg: Arc<MockHubConfig>,
+) -> (
+    String,
+    Arc<Mutex<Vec<ProbeHeartbeat>>>,
+    Arc<Mutex<Vec<ProbeLogBatch>>>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock hub listener");
+    let addr = listener.local_addr().expect("read mock hub local addr");
     let replay = Arc::new(ReplayGuard::new(300));
     let hbs = Arc::new(Mutex::new(Vec::<ProbeHeartbeat>::new()));
     let logs = Arc::new(Mutex::new(Vec::<ProbeLogBatch>::new()));
@@ -161,14 +189,38 @@ async fn cardo_probe_once_sends_hmac_signed_heartbeat_and_redacted_logs() {
             let r = Arc::clone(&srv_replay);
             let h = Arc::clone(&srv_hbs);
             let l = Arc::clone(&srv_logs);
+            let c = Arc::clone(&cfg);
             tokio::spawn(async move {
-                handle_http_conn(stream, s, r, h, l).await;
+                handle_http_conn(stream, s, r, h, l, c).await;
             });
         }
     });
 
+    (format!("http://{addr}"), hbs, logs)
+}
+
+#[tokio::test]
+async fn cardo_probe_once_sends_hmac_signed_heartbeat_and_redacted_logs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let secret = "e2e-probe-hmac-secret-9876543210";
+    let secret_file = tmp.path().join("probe.key");
+    write_file_0600(&secret_file, secret.as_bytes()).unwrap();
+
+    let resolved = resolve_hmac_secret(Some(&secret_file), None).unwrap();
+    assert_eq!(format!("{resolved:?}"), "[REDACTED]");
+
+    let log_file = tmp.path().join("edge-app.log");
+    let raw_token = ["ghp_", "0123456789abcdef0123456789abcdef"].concat();
+    let fake_email = ["operator", "example.com"].join("@");
+    std::fs::write(
+        &log_file,
+        format!("WARN upstream auth token={raw_token} user={fake_email}\n"),
+    )
+    .unwrap();
+
+    let (hub_url, hbs, logs) = spawn_mock_hub(secret, Arc::new(MockHubConfig::default())).await;
+
     let bin = env!("CARGO_BIN_EXE_cardo-probe");
-    let hub_url = format!("http://{addr}");
     let secret_file_str = secret_file.display().to_string();
     let log_arg = format!("edge-app:{}", log_file.display());
 
@@ -214,4 +266,218 @@ async fn cardo_probe_once_sends_hmac_signed_heartbeat_and_redacted_logs() {
         "email must be redacted BEFORE signing"
     );
     assert!(msg.contains("[REDACTED"));
+}
+
+#[tokio::test]
+async fn zero_log_loss_across_hub_503_outage_and_no_duplication_after_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let secret = "e2e-outage-secret-123456";
+    let secret_file = tmp.path().join("probe.key");
+    write_file_0600(&secret_file, secret.as_bytes()).unwrap();
+    let hmac_secret = resolve_hmac_secret(Some(&secret_file), None).unwrap();
+    assert_eq!(format!("{hmac_secret:?}"), "[REDACTED]");
+
+    let log_file = tmp.path().join("outage.log");
+    let leaked_key = ["sk", "-", "outagesecretkey9876543210"].concat();
+    std::fs::write(
+        &log_file,
+        format!("INFO pre-outage-1\nERROR pre-outage-2 key={leaked_key}\n"),
+    )
+    .unwrap();
+
+    let cfg = Arc::new(MockHubConfig {
+        fail_logs_count: AtomicUsize::new(1),
+        fail_hb_count: AtomicUsize::new(0),
+        oversized_response_bytes: AtomicUsize::new(0),
+    });
+    let (hub_url, hbs, logs) = spawn_mock_hub(secret, cfg).await;
+
+    let client = build_probe_http_client(None).unwrap();
+    let mut prev_cpu = None;
+    let mut tailer = IncrementalLogTailer::new();
+    let specs = vec![LogFileSpec::parse(&format!("outage:{}", log_file.display())).unwrap()];
+
+    let err = push_probe_cycle(
+        &client,
+        &hub_url,
+        "edge-outage-01",
+        "edge",
+        &hmac_secret,
+        &mut prev_cpu,
+        &mut tailer,
+        &specs,
+        &[],
+        false,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("503"));
+    assert_eq!(hbs.lock().unwrap().len(), 1);
+    assert!(logs.lock().unwrap().is_empty());
+
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&log_file)
+        .unwrap();
+    writeln!(f, "WARN during-outage-3").unwrap();
+
+    let (ok, count) = push_probe_cycle(
+        &client,
+        &hub_url,
+        "edge-outage-01",
+        "edge",
+        &hmac_secret,
+        &mut prev_cpu,
+        &mut tailer,
+        &specs,
+        &[],
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(ok);
+    assert_eq!(count, 3);
+
+    {
+        let got_logs = logs.lock().unwrap();
+        assert_eq!(got_logs.len(), 1);
+        let msgs: Vec<&str> = got_logs[0]
+            .records
+            .iter()
+            .map(|r| r.message.as_str())
+            .collect();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[0], "INFO pre-outage-1");
+        assert!(!msgs[1].contains(&leaked_key));
+        assert!(msgs[1].contains("[REDACTED_TOKEN]"));
+        assert_eq!(msgs[2], "WARN during-outage-3");
+    }
+
+    let (ok3, count3) = push_probe_cycle(
+        &client,
+        &hub_url,
+        "edge-outage-01",
+        "edge",
+        &hmac_secret,
+        &mut prev_cpu,
+        &mut tailer,
+        &specs,
+        &[],
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(ok3);
+    assert_eq!(count3, 0);
+    assert_eq!(logs.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn e2e_rotation_truncation_and_utf8_64k_boundary_delivery() {
+    let tmp = tempfile::tempdir().unwrap();
+    let secret = "e2e-boundary-secret-abcdef";
+    let (hub_url, _hbs, logs) = spawn_mock_hub(secret, Arc::new(MockHubConfig::default())).await;
+
+    let log_file = tmp.path().join("boundary.log");
+    let rotated_file = tmp.path().join("boundary.log.1");
+    let prefix = "z".repeat(64 * 1024 - 2);
+    std::fs::write(&log_file, format!("{prefix}中文🦀\n")).unwrap();
+
+    let client = build_probe_http_client(None).unwrap();
+    let mut prev_cpu = None;
+    let mut tailer = IncrementalLogTailer::new();
+    let specs = vec![LogFileSpec::parse(&format!("boundary:{}", log_file.display())).unwrap()];
+
+    let (_, c1) = push_probe_cycle(
+        &client,
+        &hub_url,
+        "edge-b-01",
+        "edge",
+        secret,
+        &mut prev_cpu,
+        &mut tailer,
+        &specs,
+        &[],
+        false,
+    )
+    .await
+    .unwrap();
+    let (_, c2) = push_probe_cycle(
+        &client,
+        &hub_url,
+        "edge-b-01",
+        "edge",
+        secret,
+        &mut prev_cpu,
+        &mut tailer,
+        &specs,
+        &[],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(c1, 1);
+    assert_eq!(c2, 1);
+
+    std::fs::rename(&log_file, &rotated_file).unwrap();
+    std::fs::write(&log_file, "INFO after-inode-rotation\n").unwrap();
+    let (_, c3) = push_probe_cycle(
+        &client,
+        &hub_url,
+        "edge-b-01",
+        "edge",
+        secret,
+        &mut prev_cpu,
+        &mut tailer,
+        &specs,
+        &[],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(c3, 1);
+
+    std::fs::write(&log_file, "INFO trunc\n").unwrap();
+    let (_, c4) = push_probe_cycle(
+        &client,
+        &hub_url,
+        "edge-b-01",
+        "edge",
+        secret,
+        &mut prev_cpu,
+        &mut tailer,
+        &specs,
+        &[],
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(c4, 1);
+
+    let got_logs = logs.lock().unwrap();
+    assert_eq!(got_logs.len(), 4);
+    assert!(!got_logs[0].records[0].message.contains('\u{FFFD}'));
+    assert_eq!(got_logs[1].records[0].message, "中文🦀");
+    assert_eq!(got_logs[2].records[0].message, "INFO after-inode-rotation");
+    assert_eq!(got_logs[3].records[0].message, "INFO trunc");
+}
+
+#[tokio::test]
+async fn e2e_bounded_response_drain_survives_oversized_hub_body() {
+    let secret = "e2e-drain-secret-112233";
+    let cfg = Arc::new(MockHubConfig {
+        fail_logs_count: AtomicUsize::new(0),
+        fail_hb_count: AtomicUsize::new(0),
+        oversized_response_bytes: AtomicUsize::new(192 * 1024),
+    });
+    let (hub_url, hbs, _logs) = spawn_mock_hub(secret, cfg).await;
+
+    let client = build_probe_http_client(None).unwrap();
+    let hb_url = format!("{hub_url}/api/probe/heartbeat");
+    let hb = cardo_probe::collect_heartbeat("edge-drain-01", "edge", &mut None, &[]).await;
+    let status = send_signed_json(&client, &hb_url, "edge-drain-01", secret, &hb)
+        .await
+        .unwrap();
+    assert_eq!(status, reqwest::StatusCode::OK);
+    assert_eq!(hbs.lock().unwrap().len(), 1);
 }
