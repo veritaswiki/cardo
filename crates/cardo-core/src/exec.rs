@@ -1,7 +1,3 @@
-//! Safe external command runner: explicit binary allowlist, argv array (zero
-//! shell invocation), null stdin, `kill_on_drop(true)`, hard wall-clock timeout,
-//! and mandatory output/error redaction.
-
 use crate::redact::redact_text;
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
@@ -9,10 +5,10 @@ use std::ffi::OsStr;
 use std::path::{Component, Path};
 use std::process::Stdio;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::time::timeout;
 
-/// Canonical allowlist of read-only / system inspection programs permitted via `run_cmd`.
 pub const DEFAULT_ALLOWED_PROGRAMS: &[&str] = &[
     "systemctl",
     "journalctl",
@@ -25,8 +21,8 @@ pub const DEFAULT_ALLOWED_PROGRAMS: &[&str] = &[
     "cloudflared",
 ];
 
-/// Maximum permitted command wall-clock timeout in seconds.
 pub const MAX_TIMEOUT_SECS: u64 = 300;
+pub const MAX_CMD_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
 
 const TRUSTED_SYSTEM_BIN_DIRS: &[&str] = &["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
@@ -152,7 +148,6 @@ fn validate_envs(envs: &HashMap<String, String>) -> Result<()> {
     Ok(())
 }
 
-/// Canonical safe command runner checked against `DEFAULT_ALLOWED_PROGRAMS`.
 pub async fn run_cmd(
     program: &str,
     args: &[&str],
@@ -162,8 +157,40 @@ pub async fn run_cmd(
     run_cmd_with_allowlist(program, args, envs, timeout_secs, DEFAULT_ALLOWED_PROGRAMS).await
 }
 
-/// Safe command runner checked against an explicit caller-provided allowlist.
-/// Shell interpreters (`sh`, `bash`, etc.) are rejected even if included in `allowlist`.
+#[allow(clippy::disallowed_methods)]
+fn build_command(program: &str, args: &[&str], envs: Option<&HashMap<String, String>>) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for key in FORBIDDEN_ENV_KEYS {
+        cmd.env_remove(key);
+    }
+    if let Some(env_map) = envs {
+        for (k, v) in env_map {
+            cmd.env(k, v);
+        }
+    }
+    cmd
+}
+
+async fn read_bounded_pipe<R: AsyncRead + Unpin>(pipe: Option<R>) -> std::io::Result<Vec<u8>> {
+    let Some(mut reader) = pipe else {
+        return Ok(Vec::new());
+    };
+    let mut buf = Vec::new();
+    let mut limited = (&mut reader).take((MAX_CMD_OUTPUT_BYTES + 1) as u64);
+    limited.read_to_end(&mut buf).await?;
+    if buf.len() > MAX_CMD_OUTPUT_BYTES {
+        buf.truncate(MAX_CMD_OUTPUT_BYTES);
+        let mut sink = [0u8; 8192];
+        while reader.read(&mut sink).await? > 0 {}
+    }
+    Ok(buf)
+}
+
 #[allow(clippy::disallowed_methods)]
 pub async fn run_cmd_with_allowlist(
     program: &str,
@@ -188,41 +215,41 @@ pub async fn run_cmd_with_allowlist(
         validate_envs(env_map)?;
     }
 
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    if let Some(env_map) = envs {
-        for (k, v) in env_map {
-            cmd.env(k, v);
-        }
-    }
-
-    let child = cmd
+    let mut cmd = build_command(program, args, envs);
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("failed to spawn {}", redact_text(program)))?;
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
 
     let effective_timeout = Duration::from_secs(timeout_secs);
-    let output = match timeout(effective_timeout, child.wait_with_output()).await {
+    let (stdout_bytes, stderr_bytes, status) = match timeout(effective_timeout, async {
+        let out_fut = read_bounded_pipe(stdout_pipe);
+        let err_fut = read_bounded_pipe(stderr_pipe);
+        let wait_fut = child.wait();
+        tokio::try_join!(out_fut, err_fut, wait_fut)
+    })
+    .await
+    {
         Ok(res) => res.with_context(|| format!("failed waiting for {}", redact_text(program)))?,
-        Err(_) => bail!(
-            "{} timed out after {}s",
-            redact_text(program),
-            effective_timeout.as_secs()
-        ),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            bail!(
+                "{} timed out after {}s",
+                redact_text(program),
+                effective_timeout.as_secs()
+            );
+        }
     };
 
     Ok(CmdOutput {
-        status_code: output.status.code().unwrap_or(-1),
-        stdout: redact_text(&String::from_utf8_lossy(&output.stdout)),
-        stderr: redact_text(&String::from_utf8_lossy(&output.stderr)),
+        status_code: status.code().unwrap_or(-1),
+        stdout: redact_text(&String::from_utf8_lossy(&stdout_bytes)),
+        stderr: redact_text(&String::from_utf8_lossy(&stderr_bytes)),
     })
 }
 
-/// Waits for `SIGINT` (Ctrl-C) or `SIGTERM` (systemd service stop).
 pub async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -412,5 +439,40 @@ mod tests {
                 "blocked env key '{key}' must be rejected"
             );
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn bounds_large_stdout_without_oom() {
+        let out =
+            run_cmd_with_allowlist("head", &["-c", "3145728", "/dev/zero"], None, 5, &["head"])
+                .await
+                .unwrap();
+        assert_eq!(out.status_code, 0);
+        assert_eq!(out.stdout.len(), MAX_CMD_OUTPUT_BYTES);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn scrubs_forbidden_env_keys_from_child() {
+        let cmd = build_command("env", &[], None);
+        let removed: Vec<&OsStr> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(k, v)| v.is_none().then_some(k))
+            .collect();
+        assert!(removed.contains(&OsStr::new("LD_PRELOAD")));
+        assert!(removed.contains(&OsStr::new("BASH_ENV")));
+        for key in FORBIDDEN_ENV_KEYS {
+            assert!(
+                removed.contains(&OsStr::new(key)),
+                "forbidden env key '{key}' must be scrubbed from child command"
+            );
+        }
+
+        let out = run_cmd_with_allowlist("env", &[], None, 2, &["env"])
+            .await
+            .unwrap();
+        assert_eq!(out.status_code, 0);
+        assert!(!out.stdout.lines().any(|l| l.starts_with("LD_PRELOAD=")));
+        assert!(!out.stdout.lines().any(|l| l.starts_with("BASH_ENV=")));
     }
 }

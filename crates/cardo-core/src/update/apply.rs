@@ -1,6 +1,3 @@
-//! Atomic staging, `.bak` backup/rollback, bounded downloads, and end-to-end
-//! self-update orchestration with SHA-256 + Ed25519 verification.
-
 use super::{
     IdleGateConfig, IdleGateDecision, IdleGateInput, MANIFEST_ASSET_NAME, MAX_BINARY_BYTES,
     MAX_MANIFEST_BYTES, ReleaseInfo, SignedReleaseManifest, apply_delta_to_staged_file,
@@ -16,6 +13,8 @@ use crate::redact::redact_text;
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use url::Url;
 
@@ -70,8 +69,6 @@ fn atomic_replace_from(src: &Path, dst: &Path) -> Result<()> {
     atomic_write_file_mode(dst, &bytes, mode)
 }
 
-/// Atomically backs up `target_path` to `<target>.bak` and replaces `target_path`
-/// with `staged_path`. Returns the backup path.
 pub fn stage_and_swap_binary(staged_path: &Path, target_path: &Path) -> Result<PathBuf> {
     if !staged_path.exists() {
         bail!("staged binary '{}' does not exist", staged_path.display());
@@ -84,7 +81,6 @@ pub fn stage_and_swap_binary(staged_path: &Path, target_path: &Path) -> Result<P
     Ok(bak_path)
 }
 
-/// Atomically restores `<target>.bak` onto `target_path`.
 pub fn rollback_from_bak(target_path: &Path) -> Result<PathBuf> {
     let bak_path = backup_path_for(target_path)?;
     if !bak_path.exists() {
@@ -94,11 +90,7 @@ pub fn rollback_from_bak(target_path: &Path) -> Result<PathBuf> {
     Ok(target_path.to_path_buf())
 }
 
-// ---------------------------------------------------------------------------
-// Unified Component Self-Updater (Shared by `cardo` & `cardo-probe`)
-// ---------------------------------------------------------------------------
-
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ComponentUpdateOptions {
     pub component: String,
     pub current_version: String,
@@ -116,9 +108,34 @@ pub struct ComponentUpdateOptions {
     pub idle_for_secs: u64,
     pub config_tx_active: bool,
     pub github_token: Option<String>,
-    /// Executes `<staged> --version` before swapping onto `target_bin` (MUST be
-    /// `true` in production; fails closed on ENOEXEC or non-zero exit).
     pub verify_staged_binary: bool,
+}
+
+impl fmt::Debug for ComponentUpdateOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ComponentUpdateOptions")
+            .field("component", &self.component)
+            .field("current_version", &self.current_version)
+            .field("repo", &self.repo)
+            .field("api_base", &self.api_base)
+            .field("publisher_pubkey_hex", &self.publisher_pubkey_hex)
+            .field("proxy_url", &self.proxy_url.as_deref().map(redact_text))
+            .field("idle_gate", &self.idle_gate)
+            .field("target_version", &self.target_version)
+            .field("check_only", &self.check_only)
+            .field("rollback", &self.rollback)
+            .field("bin_path", &self.bin_path)
+            .field("force_idle", &self.force_idle)
+            .field("active_streams", &self.active_streams)
+            .field("idle_for_secs", &self.idle_for_secs)
+            .field("config_tx_active", &self.config_tx_active)
+            .field(
+                "github_token",
+                &self.github_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("verify_staged_binary", &self.verify_staged_binary)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,7 +169,6 @@ pub enum SelfUpdateOutcome {
     },
 }
 
-/// Returns the canonical Cardo release platform string for the current build target.
 pub fn current_platform() -> Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Ok("linux-x86_64"),
@@ -164,32 +180,79 @@ pub fn current_platform() -> Result<&'static str> {
     }
 }
 
-/// Validates that an update API or asset URL uses HTTPS (or loopback HTTP for offline tests).
+const MAX_RELEASES_JSON_BYTES: usize = 2 * MAX_MANIFEST_BYTES;
+
+fn is_metadata_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let normalized = unbracketed.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        normalized.as_str(),
+        "metadata.google.internal" | "metadata.goog"
+    ) {
+        return true;
+    }
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4 == Ipv4Addr::new(169, 254, 169, 254),
+            IpAddr::V6(v6) => {
+                v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4 == Ipv4Addr::new(169, 254, 169, 254))
+            }
+        };
+    }
+    false
+}
+
+fn validate_repo_slug(raw: &str) -> Result<&str> {
+    let trimmed = raw.trim();
+    let Some((owner, name)) = trimmed.split_once('/') else {
+        bail!("invalid repository slug '{}'", redact_text(trimmed));
+    };
+    if name.contains('/') {
+        bail!("invalid repository slug '{}'", redact_text(trimmed));
+    }
+    let valid_seg = |seg: &str| {
+        (1..=100).contains(&seg.len())
+            && seg != "."
+            && seg != ".."
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    };
+    if !valid_seg(owner) || !valid_seg(name) {
+        bail!("invalid repository slug '{}'", redact_text(trimmed));
+    }
+    Ok(trimmed)
+}
+
 pub fn validate_update_url(url: &str) -> Result<()> {
     let safe_url = redact_text(url);
     let parsed =
         Url::parse(url.trim()).with_context(|| format!("invalid update URL '{safe_url}'"))?;
-    match parsed.scheme() {
-        "https" => {
-            if parsed.host_str().is_some() {
-                Ok(())
-            } else {
-                bail!("update URL '{safe_url}' must specify a host")
-            }
-        }
-        "http" => {
-            if parsed.host_str().is_some_and(is_loopback_host) {
-                Ok(())
-            } else {
-                bail!("refusing insecure non-loopback HTTP update URL '{safe_url}'")
-            }
-        }
-        other => bail!("unsupported update URL scheme '{other}'"),
+    if !matches!(parsed.scheme(), "https" | "http") {
+        bail!("unsupported update URL scheme '{}'", parsed.scheme());
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        bail!("refusing update URL with embedded credentials '{safe_url}'");
+    }
+    let Some(host) = parsed.host_str() else {
+        bail!("update URL '{safe_url}' must specify a host");
+    };
+    if is_metadata_host(host) {
+        bail!("refusing cloud metadata update URL '{safe_url}'");
+    }
+    if parsed.scheme() == "http" && !is_loopback_host(host) {
+        bail!("refusing insecure non-loopback HTTP update URL '{safe_url}'");
+    }
+    Ok(())
 }
 
-/// Downloads a payload bounded to `max_bytes` from a validated update URL, redacting
-/// credentials/tokens from URLs in any error output.
 pub async fn download_bounded(
     client: &reqwest::Client,
     url: &str,
@@ -239,13 +302,14 @@ impl Drop for StagedCleanupGuard {
     }
 }
 
-/// Runs idle-aware, Ed25519 + SHA-256 verified incremental self-update for any Cardo
-/// component (`cardo` or `cardo-probe`) using same-filesystem sibling staging files.
 pub async fn run_component_self_update(opts: &ComponentUpdateOptions) -> Result<SelfUpdateOutcome> {
     let target_bin = resolve_target_bin(opts.bin_path.as_deref())?;
 
     if opts.rollback {
-        let restored = rollback_from_bak(&target_bin)?;
+        let target_for_rollback = target_bin.clone();
+        let restored = tokio::task::spawn_blocking(move || rollback_from_bak(&target_for_rollback))
+            .await
+            .context("rollback task failed")??;
         return Ok(SelfUpdateOutcome::RolledBack {
             binary_path: restored,
         });
@@ -258,10 +322,10 @@ pub async fn run_component_self_update(opts: &ComponentUpdateOptions) -> Result<
         opts.proxy_url.as_deref(),
     )?;
 
+    let repo_slug = validate_repo_slug(&opts.repo)?;
     let releases_url = format!(
-        "{}/repos/{}/releases?per_page=30",
-        opts.api_base.trim_end_matches('/'),
-        opts.repo.trim()
+        "{}/repos/{repo_slug}/releases?per_page=30",
+        opts.api_base.trim_end_matches('/')
     );
     validate_update_url(&releases_url)?;
 
@@ -274,15 +338,25 @@ pub async fn run_component_self_update(opts: &ComponentUpdateOptions) -> Result<
     {
         req = req.bearer_auth(tok.trim());
     }
-    let releases: Vec<ReleaseInfo> = req
+    let mut resp = req
         .send()
         .await
         .map_err(|e| anyhow::anyhow!("failed querying releases endpoint: {}", e.without_url()))?
         .error_for_status()
-        .map_err(|e| anyhow::anyhow!("releases endpoint returned error: {}", e.without_url()))?
-        .json()
+        .map_err(|e| anyhow::anyhow!("releases endpoint returned error: {}", e.without_url()))?;
+    let mut releases_bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| anyhow::anyhow!("failed parsing releases JSON: {}", e.without_url()))?;
+        .map_err(|e| anyhow::anyhow!("failed reading releases response: {}", e.without_url()))?
+    {
+        if releases_bytes.len().saturating_add(chunk.len()) > MAX_RELEASES_JSON_BYTES {
+            bail!("releases response exceeded {MAX_RELEASES_JSON_BYTES} bytes limit");
+        }
+        releases_bytes.extend_from_slice(&chunk);
+    }
+    let releases: Vec<ReleaseInfo> =
+        serde_json::from_slice(&releases_bytes).context("failed parsing releases JSON")?;
 
     let (release, target_ver) =
         select_latest_stable_release(&releases, opts.target_version.as_deref())?;
@@ -325,7 +399,12 @@ pub async fn run_component_self_update(opts: &ComponentUpdateOptions) -> Result<
             )
         })?;
 
-    let cur_sha = sha256_file(&target_bin).ok().map(|(h, _)| h);
+    let target_for_hash = target_bin.clone();
+    let cur_sha = tokio::task::spawn_blocking(move || sha256_file(&target_for_hash))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|(h, _)| h);
     let matching_delta = cur_sha.as_deref().and_then(|sha| {
         manifest.deltas.iter().find(|d| {
             d.component == opts.component
@@ -469,7 +548,13 @@ pub async fn run_component_self_update(opts: &ComponentUpdateOptions) -> Result<
         }
     }
 
-    let backup_path = stage_and_swap_binary(&staged_path, &target_bin)?;
+    let staged_for_swap = staged_path.clone();
+    let target_for_swap = target_bin.clone();
+    let backup_path = tokio::task::spawn_blocking(move || {
+        stage_and_swap_binary(&staged_for_swap, &target_for_swap)
+    })
+    .await
+    .context("binary swap task failed")??;
     Ok(SelfUpdateOutcome::Updated {
         from_version: current_ver.to_string(),
         to_version: target_ver.to_string(),
@@ -477,4 +562,135 @@ pub async fn run_component_self_update(opts: &ComponentUpdateOptions) -> Result<
         binary_path: target_bin,
         backup_path,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn sample_opts(api_base: String, repo: String) -> ComponentUpdateOptions {
+        ComponentUpdateOptions {
+            component: "cardo".to_string(),
+            current_version: "0.1.0".to_string(),
+            repo,
+            api_base,
+            publisher_pubkey_hex: None,
+            proxy_url: None,
+            idle_gate: IdleGateConfig::default(),
+            target_version: None,
+            check_only: true,
+            rollback: false,
+            bin_path: Some(PathBuf::from("/tmp/cardo-test-bin")),
+            force_idle: true,
+            active_streams: 0,
+            idle_for_secs: 600,
+            config_tx_active: false,
+            github_token: None,
+            verify_staged_binary: false,
+        }
+    }
+
+    #[test]
+    fn component_update_options_debug_redacts_token_and_proxy() {
+        let mut opts = sample_opts(
+            "https://api.github.com".to_string(),
+            "example-org/cardo".to_string(),
+        );
+        let tok = ["ghp", "_", "super_secret_token_987654321"].concat();
+        opts.github_token = Some(tok.clone());
+        let proxy_pass = "proxypass123";
+        opts.proxy_url =
+            Some(["http://", "proxyuser", ":", proxy_pass, "@127.0.0.1:8080"].concat());
+        let formatted = format!("{opts:?}");
+        assert!(formatted.contains("[REDACTED]"));
+        assert!(!formatted.contains(&tok));
+        assert!(!formatted.contains(proxy_pass));
+    }
+
+    #[test]
+    fn validate_update_url_rejects_credentials_and_metadata_hosts() {
+        let cred_pair = [
+            "https://",
+            "u",
+            ":",
+            "p",
+            "@api.github.com/repos/example-org/cardo/releases",
+        ]
+        .concat();
+        let cred_user = [
+            "https://",
+            "u",
+            "@api.github.com/repos/example-org/cardo/releases",
+        ]
+        .concat();
+        let meta_v4 = Ipv4Addr::new(169, 254, 169, 254);
+        assert!(validate_update_url(&cred_pair).is_err());
+        assert!(validate_update_url(&cred_user).is_err());
+        for bad in [
+            format!("http://{meta_v4}/latest/meta-data/"),
+            format!("https://{meta_v4}/latest/meta-data/"),
+            "https://metadata.google.internal/computeMetadata/v1/".to_string(),
+            "https://metadata.google.internal./computeMetadata/v1/".to_string(),
+            "https://metadata.goog/computeMetadata/v1/".to_string(),
+            "https://[fd00:ec2::254]/latest/meta-data/".to_string(),
+            format!("https://[::ffff:{meta_v4}]/latest/meta-data/"),
+        ] {
+            assert!(
+                validate_update_url(&bad).is_err(),
+                "update URL '{bad}' must be rejected"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn run_component_self_update_rejects_traversal_repo_and_oversized_releases() {
+        for bad_repo in [
+            "../evil",
+            "example-org/../evil",
+            "example-org/cardo?extra=1",
+            "example-org/cardo#frag",
+            "example-org/cardo/extra",
+            "only-one-segment",
+        ] {
+            let opts = sample_opts("http://127.0.0.1:1".to_string(), bad_repo.to_string());
+            let err = run_component_self_update(&opts).await.unwrap_err();
+            assert!(
+                err.to_string().contains("invalid repository slug"),
+                "repo '{bad_repo}' must fail validation, got: {err}"
+            );
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let payload_len = MAX_RELEASES_JSON_BYTES + 1024;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {payload_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let chunk = vec![b' '; 64 * 1024];
+                let mut remaining = payload_len;
+                while remaining > 0 {
+                    let n = remaining.min(chunk.len());
+                    if sock.write_all(&chunk[..n]).await.is_err() {
+                        break;
+                    }
+                    remaining -= n;
+                }
+            }
+        });
+
+        let opts = sample_opts(format!("http://{addr}"), "example-org/cardo".to_string());
+        let err = run_component_self_update(&opts).await.unwrap_err();
+        assert!(
+            err.to_string().contains("exceeded"),
+            "oversized releases JSON must be rejected, got: {err}"
+        );
+        let _ = server.await;
+    }
 }
