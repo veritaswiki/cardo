@@ -276,7 +276,86 @@ pub fn append_set_cookie(resp: &mut Response, cookie_val: &str) {
     }
 }
 
-/// Builds the RFC 8707 canonical resource URI for authentication & `WWW-Authenticate`.
+fn is_valid_host_port(port_str: &str) -> bool {
+    !port_str.is_empty()
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+        && port_str.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+pub fn sanitize_host_header(raw: &str) -> Option<String> {
+    let host = raw.trim();
+    if host.is_empty() || host.len() > 260 {
+        return None;
+    }
+    if host.bytes().any(|b| {
+        !b.is_ascii()
+            || b.is_ascii_control()
+            || b.is_ascii_whitespace()
+            || matches!(b, b'/' | b'\\' | b'@' | b'?' | b'#')
+    }) {
+        return None;
+    }
+
+    if let Some(rest) = host.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        addr.parse::<std::net::Ipv6Addr>().ok()?;
+        if !after.is_empty() {
+            let port_str = after.strip_prefix(':')?;
+            if !is_valid_host_port(port_str) {
+                return None;
+            }
+        }
+        return Some(host.to_string());
+    }
+
+    if host.contains('[') || host.contains(']') {
+        return None;
+    }
+
+    let (name, port_opt) = match host.split_once(':') {
+        Some((n, p)) => (n, Some(p)),
+        None => (host, None),
+    };
+    if let Some(port_str) = port_opt
+        && !is_valid_host_port(port_str)
+    {
+        return None;
+    }
+    if name.is_empty() || name.len() > 253 {
+        return None;
+    }
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        let bytes = label.as_bytes();
+        if bytes.first().is_none_or(|b| !b.is_ascii_alphanumeric())
+            || bytes.last().is_none_or(|b| !b.is_ascii_alphanumeric())
+        {
+            return None;
+        }
+        if !bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+        {
+            return None;
+        }
+    }
+    Some(host.to_string())
+}
+
+fn resolve_forwarded_proto(headers: &HeaderMap) -> &'static str {
+    match headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+    {
+        Some(proto) if proto.eq_ignore_ascii_case("https") => "https",
+        Some(proto) if proto.eq_ignore_ascii_case("http") => "http",
+        _ => "http",
+    }
+}
+
 pub fn build_resource_uri(rt: &RuntimeState, headers: &HeaderMap, norm_path: &str) -> String {
     if let Some(ref oauth) = rt.config.identity.oauth21
         && !oauth.public_base_url.trim().is_empty()
@@ -287,32 +366,30 @@ pub fn build_resource_uri(rt: &RuntimeState, headers: &HeaderMap, norm_path: &st
             norm_path
         );
     }
-    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
-        let proto = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("http");
+    if let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(sanitize_host_header)
+    {
+        let proto = resolve_forwarded_proto(headers);
         return format!("{proto}://{host}{norm_path}");
     }
     norm_path.to_string()
 }
 
-/// Resolves the canonical public base URL for OAuth callbacks from
-/// `identity.accounts.public_base_url`, incoming `Host` / `X-Forwarded-Proto`, or `server` bind.
 pub fn resolve_public_base_url(rt: &RuntimeState, headers: &HeaderMap) -> String {
     if let Some(ref pub_url) = rt.config.identity.accounts.public_base_url
         && !pub_url.trim().is_empty()
     {
         return pub_url.trim().trim_end_matches('/').to_string();
     }
-    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
-        let proto = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| matches!(*s, "http" | "https"))
-            .unwrap_or("http");
-        return format!("{proto}://{}", host.trim().trim_end_matches('/'));
+    if let Some(host) = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .and_then(sanitize_host_header)
+    {
+        let proto = resolve_forwarded_proto(headers);
+        return format!("{proto}://{host}");
     }
     format!(
         "http://{}:{}",
@@ -425,5 +502,121 @@ mod tests {
             extract_bearer_token(&headers).as_deref(),
             Some("secret_tok_99")
         );
+    }
+
+    fn test_runtime_state() -> RuntimeState {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg = cardo_core::config::CardoConfig::default();
+        let modules = cardo_modules::build_default_modules(&cfg, dir.path().to_path_buf())
+            .expect("default modules");
+        RuntimeState::new(cfg, modules).expect("runtime state")
+    }
+
+    #[test]
+    fn sanitize_host_header_accepts_valid_and_rejects_malicious_hosts() {
+        for valid in [
+            "cardo.example",
+            "cardo.example:3426",
+            "localhost:8080",
+            "127.0.0.1:3426",
+            "[::1]",
+            "[::1]:3426",
+            "[2001:db8::1]:443",
+        ] {
+            assert_eq!(sanitize_host_header(valid).as_deref(), Some(valid));
+        }
+
+        for invalid in [
+            "",
+            "   ",
+            "evil.invalid/path",
+            "evil.invalid\\path",
+            "user@example.com",
+            "evil.invalid?x=1",
+            "evil.invalid#frag",
+            "evil.invalid:0",
+            "evil.invalid:99999",
+            "evil.invalid:abc",
+            "evil.invalid:",
+            "::1",
+            "[::1]:0",
+            "[not-ipv6]:443",
+            "bad host",
+            "evil.invalid\r\nX-Inject: 1",
+            "-bad.example",
+            "bad..example",
+        ] {
+            assert_eq!(
+                sanitize_host_header(invalid),
+                None,
+                "expected None for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_resource_uri_and_resolve_public_base_url_harden_host_and_proto() {
+        let rt = test_runtime_state();
+        let expected_fallback_base = format!(
+            "http://{}:{}",
+            rt.config.server.bind_host, rt.config.server.port
+        );
+
+        let mut ok_headers = HeaderMap::new();
+        ok_headers.insert(header::HOST, HeaderValue::from_static("cardo.example:3426"));
+        ok_headers.insert("x-forwarded-proto", HeaderValue::from_static("HTTPS"));
+        assert_eq!(
+            build_resource_uri(&rt, &ok_headers, "/mcp"),
+            "https://cardo.example:3426/mcp"
+        );
+        assert_eq!(
+            resolve_public_base_url(&rt, &ok_headers),
+            "https://cardo.example:3426"
+        );
+
+        let mut ipv6_headers = HeaderMap::new();
+        ipv6_headers.insert(header::HOST, HeaderValue::from_static("[::1]:3426"));
+        ipv6_headers.insert("x-forwarded-proto", HeaderValue::from_static("Http"));
+        assert_eq!(
+            build_resource_uri(&rt, &ipv6_headers, "/mcp"),
+            "http://[::1]:3426/mcp"
+        );
+        assert_eq!(
+            resolve_public_base_url(&rt, &ipv6_headers),
+            "http://[::1]:3426"
+        );
+
+        for bad_proto in ["javascript", "ftp", "https, http"] {
+            let mut bad_proto_headers = HeaderMap::new();
+            bad_proto_headers.insert(header::HOST, HeaderValue::from_static("cardo.example"));
+            bad_proto_headers.insert(
+                "x-forwarded-proto",
+                HeaderValue::from_str(bad_proto).expect("header value"),
+            );
+            assert_eq!(
+                build_resource_uri(&rt, &bad_proto_headers, "/mcp"),
+                "http://cardo.example/mcp"
+            );
+            assert_eq!(
+                resolve_public_base_url(&rt, &bad_proto_headers),
+                "http://cardo.example"
+            );
+        }
+
+        assert!(HeaderValue::from_bytes(b"https\r\nX-Inject: 1").is_err());
+
+        for bad_host in ["evil.invalid/path", "user@example.com", "evil.invalid?x=1"] {
+            let mut bad_host_headers = HeaderMap::new();
+            bad_host_headers.insert(
+                header::HOST,
+                HeaderValue::from_str(bad_host).expect("header value"),
+            );
+            bad_host_headers.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+            assert_eq!(build_resource_uri(&rt, &bad_host_headers, "/mcp"), "/mcp");
+            assert_eq!(
+                resolve_public_base_url(&rt, &bad_host_headers),
+                expected_fallback_base
+            );
+        }
     }
 }
