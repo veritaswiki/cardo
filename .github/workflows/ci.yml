@@ -65,6 +65,19 @@ jobs:
         if: matrix.run_e2e
         run: node scripts/verify-e2e.mjs
 
+  ui-bloat:
+    name: UI bloat, magic z-index & raw syntax gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Enforce UI bloat, magic z-index & raw syntax gates
+        run: node scripts/check-ui-bloat-and-zindex.mjs --repo . --strict
+
   verify-android:
     name: Android aarch64 (Zero-VPN APK check)
     runs-on: ubuntu-latest
