@@ -67,11 +67,9 @@ pub struct ConfigAuditRow {
 pub struct KernelStore {
     db_path: PathBuf,
     retention_days: i64,
-    /// Dedicated write connection (WAL mode, serialized mutations).
-    conn: Mutex<Connection>,
-    /// Dedicated read-only WAL connection so `/api/logs` & metric reads NEVER
-    /// block Yang-to-Yin pulse batch ingestion.
+    // INVARIANT: read_conn must drop before writer conn for SQLite WAL cleanup
     read_conn: Mutex<Connection>,
+    conn: Mutex<Connection>,
 }
 
 pub(super) fn normalize_workspace_id(ws: Option<&str>) -> &str {
@@ -374,13 +372,6 @@ impl KernelStore {
         )
         .context("failed creating Cardo stream_logs indexes")?;
 
-        // Restrict SQLite auxiliary WAL/SHM files too when present.
-        set_file_0600(&db_path)?;
-        let wal_path = PathBuf::from(format!("{}-wal", db_path.display()));
-        let shm_path = PathBuf::from(format!("{}-shm", db_path.display()));
-        let _ = set_file_0600(&wal_path);
-        let _ = set_file_0600(&shm_path);
-
         let read_conn = Connection::open_with_flags(
             &db_path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -401,6 +392,16 @@ impl KernelStore {
             )
             .context("failed configuring read-only sqlite pragmas")?;
 
+        set_file_0600(&db_path)?;
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = db_path.as_os_str().to_os_string();
+            sidecar.push(suffix);
+            let sidecar_path = PathBuf::from(sidecar);
+            if sidecar_path.exists() {
+                let _ = set_file_0600(&sidecar_path);
+            }
+        }
+
         let effective_retention = if retention_days == 0 {
             DEFAULT_RETENTION_DAYS
         } else {
@@ -410,8 +411,8 @@ impl KernelStore {
         Ok(Self {
             db_path,
             retention_days: effective_retention,
-            conn: Mutex::new(conn),
             read_conn: Mutex::new(read_conn),
+            conn: Mutex::new(conn),
         })
     }
 

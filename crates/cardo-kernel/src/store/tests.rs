@@ -597,3 +597,72 @@ fn config_snapshot_roundtrip_and_limit_bounds() {
     let one = store.recent_config_snapshots(0).unwrap();
     assert_eq!(one.len(), 1);
 }
+
+#[test]
+fn drop_cleans_up_wal_natively_and_enforces_0600_sidecar_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    let data_dir = dir.path().join("wal-drop");
+    let store = KernelStore::open(&data_dir, None, 7).unwrap();
+    let db_path = store.db_path().to_path_buf();
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    let mut shm_os = db_path.as_os_str().to_os_string();
+    shm_os.push("-shm");
+    let shm_path = PathBuf::from(shm_os);
+
+    let now = Utc::now();
+    for i in 0..5u64 {
+        store
+            .insert_pulse(
+                &StreamEvent {
+                    ts: now + Duration::milliseconds(i as i64),
+                    req_id: format!("req-wal-{i}"),
+                    source: "kernel:wal".to_string(),
+                    endpoint_id: Some("ep-wal".to_string()),
+                    kind: StreamKind::GatewayPulse,
+                    severity: Severity::Ok,
+                    status: Some(200),
+                    err_class: ErrorClass::None,
+                    ttft_ms: Some(1),
+                    total_ms: Some(2),
+                    bytes: Some(32),
+                    redacted_summary: format!("wal cleanup pulse {i}"),
+                },
+                Some("hub-1"),
+                Some("default"),
+            )
+            .unwrap();
+    }
+
+    verify_mode_0600(&db_path).unwrap();
+    if wal_path.exists() {
+        verify_mode_0600(&wal_path).unwrap();
+    }
+    if shm_path.exists() {
+        verify_mode_0600(&shm_path).unwrap();
+    }
+
+    drop(store);
+
+    let wal_cleaned = !wal_path.exists()
+        || std::fs::metadata(&wal_path)
+            .map(|m| m.len() == 0)
+            .unwrap_or(false);
+    assert!(
+        wal_cleaned,
+        "expected WAL to be removed or 0 bytes after KernelStore drop"
+    );
+
+    let reopened = KernelStore::open(&data_dir, None, 7).unwrap();
+    let logs = reopened
+        .query_logs(
+            &LogQuery {
+                source: Some("kernel:wal".to_string()),
+                ..LogQuery::default()
+            },
+            50,
+        )
+        .unwrap();
+    assert_eq!(logs.total_matched, 5);
+}

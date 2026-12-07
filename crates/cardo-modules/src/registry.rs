@@ -14,22 +14,21 @@ use chrono::{DateTime, Utc};
 use std::ops::Deref;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use tokio::sync::Notify;
 
 /// Default consecutive failure count that trips automatic rollback to `previous`.
 pub const DEFAULT_CIRCUIT_BREAKER_THRESHOLD: usize = 3;
 
-/// A single active or staged slot instance with an atomic inflight request counter.
 pub struct SlotEntry<T: ?Sized> {
     pub module: Arc<T>,
     pub manifest: ModuleManifest,
     pub state: SlotLifecycleState,
     pub inflight: AtomicUsize,
+    drained_notify: Notify,
     pub switched_at: DateTime<Utc>,
 }
 
-/// RAII guard returned by `DualSlot::acquire()`. Derefs to `&T` and atomically
-/// decrements the entry's inflight counter when dropped, allowing graceful drain.
 pub struct InflightGuard<T: ?Sized> {
     entry: Arc<SlotEntry<T>>,
 }
@@ -44,7 +43,9 @@ impl<T: ?Sized> Deref for InflightGuard<T> {
 
 impl<T: ?Sized> Drop for InflightGuard<T> {
     fn drop(&mut self) {
-        self.entry.inflight.fetch_sub(1, Ordering::AcqRel);
+        if self.entry.inflight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.entry.drained_notify.notify_waiters();
+        }
     }
 }
 
@@ -66,6 +67,7 @@ impl<T: ?Sized> DualSlot<T> {
             manifest,
             state: SlotLifecycleState::Active,
             inflight: AtomicUsize::new(0),
+            drained_notify: Notify::new(),
             switched_at: Utc::now(),
         });
         Self {
@@ -127,6 +129,7 @@ impl<T: ?Sized> DualSlot<T> {
             manifest,
             state: SlotLifecycleState::Staging,
             inflight: AtomicUsize::new(0),
+            drained_notify: Notify::new(),
             switched_at: Utc::now(),
         });
         let mut guard = self
@@ -149,8 +152,6 @@ impl<T: ?Sized> DualSlot<T> {
         self.stage(module, manifest)
     }
 
-    /// Atomically swaps the staged module into active and returns the previous
-    /// `SlotEntry` so the caller can await `old.inflight == 0` drain.
     pub fn commit_staged(&self) -> Result<Arc<SlotEntry<T>>> {
         let staged = {
             let mut guard = self
@@ -166,39 +167,45 @@ impl<T: ?Sized> DualSlot<T> {
             manifest: staged.manifest.clone(),
             state: SlotLifecycleState::Active,
             inflight: AtomicUsize::new(0),
+            drained_notify: Notify::new(),
             switched_at: Utc::now(),
         });
-        let old = self.active.swap(promoted);
-        self.consecutive_failures.store(0, Ordering::Release);
         let mut prev_guard = self
             .previous
             .write()
             .map_err(|_| anyhow::anyhow!("previous lock poisoned"))?;
+        let old = self.active.swap(promoted);
+        self.consecutive_failures.store(0, Ordering::Release);
         *prev_guard = Some(Arc::clone(&old));
         Ok(old)
     }
 
-    /// Waits asynchronously until `entry.inflight == 0` or `timeout` elapses.
     pub async fn drain_entry(entry: &Arc<SlotEntry<T>>, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
-        loop {
+        let wait_fut = async {
+            loop {
+                let notified = entry.drained_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if entry.inflight.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        if tokio::time::timeout(timeout, wait_fut).await.is_err() {
             let remaining = entry.inflight.load(Ordering::Acquire);
             if remaining == 0 {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
-                bail!(
-                    "drain timeout after {}ms for module '{}' (remaining inflight={remaining})",
-                    timeout.as_millis(),
-                    entry.manifest.id
-                );
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            bail!(
+                "drain timeout after {}ms for module '{}' (remaining inflight={remaining})",
+                timeout.as_millis(),
+                entry.manifest.id
+            );
         }
+        Ok(())
     }
 
-    /// Waits for `entry.inflight == 0` within `timeout`, then releases the
-    /// displaced slot reference for clean unloading.
     pub async fn drain_and_unload(
         &self,
         entry: Arc<SlotEntry<T>>,
@@ -209,7 +216,6 @@ impl<T: ?Sized> DualSlot<T> {
         Ok(())
     }
 
-    /// Resets the consecutive failure counter on a healthy slot operation.
     #[inline]
     pub fn record_success(&self) {
         if self.consecutive_failures.load(Ordering::Relaxed) != 0 {
@@ -217,20 +223,16 @@ impl<T: ?Sized> DualSlot<T> {
         }
     }
 
-    /// Records a runtime failure for the active slot. Once consecutive failures
-    /// reach `failure_threshold`, automatically trips the circuit breaker and
-    /// rolls back to `previous` (returning `Ok(true)`).
     pub fn record_failure_and_maybe_trip(&self) -> Result<bool> {
         let failures = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
         if failures >= self.failure_threshold {
-            if self.has_previous() {
+            if self.try_rollback()? {
                 tracing::warn!(
                     slot = self.slot.as_str(),
                     failures,
                     threshold = self.failure_threshold,
                     "slot circuit breaker tripped; rolling back to previous module"
                 );
-                self.rollback()?;
                 return Ok(true);
             }
             tracing::warn!(
@@ -243,27 +245,33 @@ impl<T: ?Sized> DualSlot<T> {
         Ok(false)
     }
 
-    /// Rolls back the active slot to the previous implementation.
-    pub fn rollback(&self) -> Result<()> {
-        let prev = {
-            let mut guard = self
-                .previous
-                .write()
-                .map_err(|_| anyhow::anyhow!("previous lock poisoned"))?;
-            guard
-                .take()
-                .ok_or_else(|| anyhow::anyhow!("no previous module available for rollback"))?
+    fn try_rollback(&self) -> Result<bool> {
+        let mut guard = self
+            .previous
+            .write()
+            .map_err(|_| anyhow::anyhow!("previous lock poisoned"))?;
+        let Some(prev) = guard.take() else {
+            return Ok(false);
         };
         let restored = Arc::new(SlotEntry {
             module: Arc::clone(&prev.module),
             manifest: prev.manifest.clone(),
             state: SlotLifecycleState::RolledBack,
             inflight: AtomicUsize::new(0),
+            drained_notify: Notify::new(),
             switched_at: Utc::now(),
         });
         self.active.store(restored);
         self.consecutive_failures.store(0, Ordering::Release);
-        Ok(())
+        Ok(true)
+    }
+
+    pub fn rollback(&self) -> Result<()> {
+        if self.try_rollback()? {
+            Ok(())
+        } else {
+            bail!("no previous module available for rollback")
+        }
     }
 
     pub fn status_view(&self, health: SlotHealth) -> ModuleStatusView {
@@ -534,5 +542,89 @@ mod tests {
         let mut valid = manifest_for("portal.valid", "0.3.0");
         valid.ed25519_sig = sign_manifest_hex(&sk, &valid);
         ModuleRegistry::verify_manifest(&pk_hex, &valid).unwrap();
+    }
+
+    #[test]
+    fn concurrent_circuit_breaker_trip_rolls_back_exactly_once_without_err() {
+        let slot = Arc::new(
+            DualSlot::new(
+                SlotKind::Portal,
+                Arc::new(DummySlot("v1")),
+                manifest_for("portal.v1", "0.1.0"),
+            )
+            .with_failure_threshold(3),
+        );
+        slot.stage(
+            Arc::new(DummySlot("v2")),
+            manifest_for("portal.v2", "0.2.0"),
+        )
+        .unwrap();
+        let _ = slot.commit_staged().unwrap();
+        assert_eq!(slot.acquire().0, "v2");
+
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let mut handles = Vec::with_capacity(16);
+        for _ in 0..16 {
+            let slot_clone = Arc::clone(&slot);
+            let barrier_clone = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier_clone.wait();
+                slot_clone.record_failure_and_maybe_trip()
+            }));
+        }
+
+        let mut tripped = 0usize;
+        let mut errors = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(true) => tripped += 1,
+                Ok(false) => {}
+                Err(_) => errors += 1,
+            }
+        }
+
+        assert_eq!(errors, 0);
+        assert_eq!(tripped, 1);
+        assert_eq!(slot.acquire().0, "v1");
+        assert_eq!(slot.active_manifest().version, "0.1.0");
+        assert_eq!(
+            slot.status_view(SlotHealth::Healthy).state,
+            SlotLifecycleState::RolledBack
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drain_entry_wakes_immediately_on_final_guard_drop_without_lost_wakeups() {
+        for iter in 0..64u32 {
+            let slot = DualSlot::new(
+                SlotKind::Portal,
+                Arc::new(DummySlot("v1")),
+                manifest_for("portal.v1", "0.1.0"),
+            );
+            let g1 = slot.acquire();
+            let g2 = slot.acquire();
+            slot.stage(
+                Arc::new(DummySlot("v2")),
+                manifest_for("portal.v2", &format!("0.2.{iter}")),
+            )
+            .unwrap();
+            let displaced = slot.commit_staged().unwrap();
+            let displaced_clone = Arc::clone(&displaced);
+
+            let drain_handle = tokio::spawn(async move {
+                DualSlot::drain_entry(&displaced_clone, Duration::from_secs(1)).await
+            });
+
+            tokio::task::yield_now().await;
+            drop(g1);
+            let start = std::time::Instant::now();
+            drop(g2);
+            drain_handle.await.unwrap().unwrap();
+            assert!(
+                start.elapsed() < Duration::from_millis(20),
+                "iter {iter}: drain took {:?}",
+                start.elapsed()
+            );
+        }
     }
 }
