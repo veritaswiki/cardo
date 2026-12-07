@@ -1,6 +1,3 @@
-//! Logical model alias routing: reasoning effort caps, 60-second sliding-window
-//! RPM rate limiting, daily UTC USD spend budgets, and live `VaultRefSlot` auth injection.
-
 use super::{DefaultAiPipe, MAX_TRACKED_KEYS, RPM_WINDOW_SECS};
 use cardo_core::config::{UpstreamAuthMode, build_upstream_auth_header};
 use cardo_core::model::ErrorClass;
@@ -49,7 +46,11 @@ fn prune_and_cap_spend_map(
     }
     spend_map.retain(|_, (date, _)| *date == today);
     while spend_map.len() >= MAX_TRACKED_KEYS {
-        let Some(evict_key) = spend_map.keys().next().cloned() else {
+        let Some(evict_key) = spend_map
+            .iter()
+            .min_by(|(ka, (_, sa)), (kb, (_, sb))| sa.total_cmp(sb).then_with(|| ka.cmp(kb)))
+            .map(|(k, _)| k.clone())
+        else {
             break;
         };
         spend_map.remove(&evict_key);
@@ -91,7 +92,6 @@ impl DefaultAiPipe {
             };
         }
 
-        // Effort policy checks
         if let Some(ref effort) = req.effort {
             let eff = effort.trim();
             if eff.is_empty() {
@@ -138,7 +138,6 @@ impl DefaultAiPipe {
             }
         }
 
-        // Resolve upstream target & optional secret BEFORE mutating rate/budget counters.
         let Some(upstream) = self.find_upstream(&alias.upstream_id) else {
             return ModelRouteDecision::Deny {
                 err_class: ErrorClass::ConfigInvalid,
@@ -213,102 +212,125 @@ impl DefaultAiPipe {
             UpstreamAuthMode::None | UpstreamAuthMode::Passthrough => None,
         };
 
-        // Sliding-window RPM check
-        let now = Instant::now();
-        let window = Duration::from_secs(RPM_WINDOW_SECS);
-        if let Some(limit) = alias.rpm_limit {
-            let Ok(mut rpm_map) = self.rpm_windows.lock() else {
+        let est_cost = match req.estimated_cost_usd {
+            Some(v) if !v.is_finite() || v < 0.0 => {
                 return ModelRouteDecision::Deny {
-                    err_class: ErrorClass::Internal,
-                    http_status: 503,
-                    reason: "model router RPM state unavailable".to_string(),
-                };
-            };
-            prune_and_cap_rpm_map(&mut rpm_map, &alias.alias, now, window);
-            let queue = rpm_map.entry(alias.alias.clone()).or_default();
-            while queue
-                .front()
-                .is_some_and(|t| now.duration_since(*t) >= window)
-            {
-                queue.pop_front();
-            }
-            if queue.len() >= limit as usize {
-                return ModelRouteDecision::Deny {
-                    err_class: ErrorClass::RateLimited,
-                    http_status: 429,
+                    err_class: ErrorClass::PolicyBlocked,
+                    http_status: 400,
                     reason: format!(
-                        "rate limit exceeded ({limit} rpm) for model alias '{}'",
+                        "invalid estimated_cost_usd for model alias '{}'",
                         alias.alias
                     ),
                 };
             }
-        }
+            Some(v) => v,
+            None => 0.0,
+        };
 
-        // Daily UTC USD budget check
-        if let Some(budget) = alias.daily_budget_usd {
-            if !budget.is_finite() || budget <= 0.0 {
-                return ModelRouteDecision::Deny {
-                    err_class: ErrorClass::BudgetExceeded,
-                    http_status: 429,
-                    reason: format!(
-                        "daily USD budget is invalid or exhausted for model alias '{}'",
-                        alias.alias
-                    ),
-                };
-            }
-            let est_cost = match req.estimated_cost_usd {
-                Some(v) if !v.is_finite() || v < 0.0 => {
+        if alias.rpm_limit.is_some() || alias.daily_budget_usd.is_some() {
+            let now = Instant::now();
+            let window = Duration::from_secs(RPM_WINDOW_SECS);
+            let mut rpm_guard = if alias.rpm_limit.is_some() {
+                let Ok(guard) = self.rpm_windows.lock() else {
                     return ModelRouteDecision::Deny {
-                        err_class: ErrorClass::PolicyBlocked,
-                        http_status: 400,
+                        err_class: ErrorClass::Internal,
+                        http_status: 503,
+                        reason: "model router RPM state unavailable".to_string(),
+                    };
+                };
+                Some(guard)
+            } else {
+                None
+            };
+
+            if let (Some(limit), Some(rpm_map)) = (alias.rpm_limit, rpm_guard.as_mut()) {
+                if limit == 0 {
+                    return ModelRouteDecision::Deny {
+                        err_class: ErrorClass::RateLimited,
+                        http_status: 429,
                         reason: format!(
-                            "invalid estimated_cost_usd for model alias '{}'",
+                            "rate limit exceeded ({limit} rpm) for model alias '{}'",
                             alias.alias
                         ),
                     };
                 }
-                Some(v) => v,
-                None => 0.0,
-            };
-            let today = Utc::now().date_naive();
-            let Ok(mut spend_map) = self.daily_spend.lock() else {
-                return ModelRouteDecision::Deny {
-                    err_class: ErrorClass::Internal,
-                    http_status: 503,
-                    reason: "model router spend state unavailable".to_string(),
-                };
-            };
-            prune_and_cap_spend_map(&mut spend_map, &alias.alias, today);
-            let entry = spend_map.entry(alias.alias.clone()).or_insert((today, 0.0));
-            if entry.0 != today {
-                *entry = (today, 0.0);
+                if let Some(queue) = rpm_map.get_mut(&alias.alias) {
+                    while queue
+                        .front()
+                        .is_some_and(|t| now.duration_since(*t) >= window)
+                    {
+                        queue.pop_front();
+                    }
+                    if queue.len() >= limit as usize {
+                        return ModelRouteDecision::Deny {
+                            err_class: ErrorClass::RateLimited,
+                            http_status: 429,
+                            reason: format!(
+                                "rate limit exceeded ({limit} rpm) for model alias '{}'",
+                                alias.alias
+                            ),
+                        };
+                    }
+                }
             }
-            if entry.1 + est_cost > budget + f64::EPSILON || (est_cost == 0.0 && entry.1 >= budget)
-            {
-                return ModelRouteDecision::Deny {
-                    err_class: ErrorClass::BudgetExceeded,
-                    http_status: 429,
-                    reason: format!(
-                        "daily USD budget ({budget:.2}) exceeded for model alias '{}'",
-                        alias.alias
-                    ),
-                };
-            }
-            entry.1 += est_cost;
-        }
 
-        // Commit RPM timestamp now that all checks succeeded
-        if alias.rpm_limit.is_some() {
-            let Ok(mut rpm_map) = self.rpm_windows.lock() else {
-                return ModelRouteDecision::Deny {
-                    err_class: ErrorClass::Internal,
-                    http_status: 503,
-                    reason: "model router RPM state unavailable".to_string(),
+            let today = Utc::now().date_naive();
+            let mut spend_guard = if let Some(budget) = alias.daily_budget_usd {
+                if !budget.is_finite() || budget <= 0.0 {
+                    return ModelRouteDecision::Deny {
+                        err_class: ErrorClass::BudgetExceeded,
+                        http_status: 429,
+                        reason: format!(
+                            "daily USD budget is invalid or exhausted for model alias '{}'",
+                            alias.alias
+                        ),
+                    };
+                }
+                let Ok(spend_map) = self.daily_spend.lock() else {
+                    return ModelRouteDecision::Deny {
+                        err_class: ErrorClass::Internal,
+                        http_status: 503,
+                        reason: "model router spend state unavailable".to_string(),
+                    };
                 };
+                let current_spend = match spend_map.get(&alias.alias) {
+                    Some((date, spent)) if *date == today => *spent,
+                    _ => 0.0,
+                };
+                if !current_spend.is_finite()
+                    || current_spend + est_cost > budget + f64::EPSILON
+                    || (est_cost == 0.0 && current_spend >= budget)
+                {
+                    return ModelRouteDecision::Deny {
+                        err_class: ErrorClass::BudgetExceeded,
+                        http_status: 429,
+                        reason: format!(
+                            "daily USD budget ({budget:.2}) exceeded for model alias '{}'",
+                            alias.alias
+                        ),
+                    };
+                }
+                Some(spend_map)
+            } else {
+                None
             };
-            prune_and_cap_rpm_map(&mut rpm_map, &alias.alias, now, window);
-            let queue = rpm_map.entry(alias.alias.clone()).or_default();
-            queue.push_back(now);
+
+            if let Some(spend_map) = spend_guard.as_mut() {
+                prune_and_cap_spend_map(spend_map, &alias.alias, today);
+                let entry = spend_map.entry(alias.alias.clone()).or_insert((today, 0.0));
+                if entry.0 != today {
+                    *entry = (today, 0.0);
+                }
+                entry.1 += est_cost;
+            }
+
+            if let Some(rpm_map) = rpm_guard.as_mut() {
+                prune_and_cap_rpm_map(rpm_map, &alias.alias, now, window);
+                rpm_map
+                    .entry(alias.alias.clone())
+                    .or_default()
+                    .push_back(now);
+            }
         }
 
         ModelRouteDecision::Allow {
@@ -325,6 +347,73 @@ impl DefaultAiPipe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::snippets::AiPipeSnippetContext;
+    use crate::vault_ref::DefaultVaultRef;
+    use cardo_core::config::{CardoConfig, VaultConfig};
+    use cardo_core::crypto::sha256_hex;
+    use cardo_core::module::{AiPipeSlot, ModuleManifest, SlotKind, VaultRefSlot};
+    use std::sync::{Arc, Barrier};
+
+    fn test_manifest(slot: SlotKind, caps: Vec<Capability>) -> ModuleManifest {
+        ModuleManifest {
+            id: format!("cardo.test.{}", slot.as_str()),
+            version: "0.1.0".to_string(),
+            slot,
+            sha256: sha256_hex(slot.as_str().as_bytes()),
+            ed25519_sig: String::new(),
+            capabilities: caps,
+            description: "test".to_string(),
+            builtin: true,
+        }
+    }
+
+    fn build_router_pipe(
+        rpm_limit: Option<u32>,
+        daily_budget_usd: Option<f64>,
+    ) -> Arc<DefaultAiPipe> {
+        let yaml = r#"
+ai_pipe:
+  upstreams:
+    - id: "mock-model-up"
+      url: "http://127.0.0.1:18080/v1"
+      auth_mode: "none"
+  model_aliases:
+    - alias: "cardo/test-alias"
+      upstream_id: "mock-model-up"
+      upstream_model: "test-model-v1"
+      context_window: 128000
+      max_output_tokens: 4096
+      enabled: true
+"#;
+        let mut cfg = CardoConfig::load_from_yaml_str(yaml).unwrap();
+        cfg.ai_pipe.model_aliases[0].rpm_limit = rpm_limit;
+        cfg.ai_pipe.model_aliases[0].daily_budget_usd = daily_budget_usd;
+
+        let vault: Arc<dyn VaultRefSlot> = Arc::new(DefaultVaultRef::new(
+            test_manifest(
+                SlotKind::VaultRef,
+                vec![Capability::ReadConfig, Capability::ReadSecretsRef],
+            ),
+            VaultConfig::default(),
+        ));
+        let snippet_ctx = AiPipeSnippetContext::from_config(&cfg);
+        Arc::new(DefaultAiPipe::new(
+            test_manifest(
+                SlotKind::AiPipe,
+                vec![
+                    Capability::ReadConfig,
+                    Capability::ReadSecretsRef,
+                    Capability::InspectTraffic,
+                    Capability::ModifyHeaders,
+                    Capability::EnforceToolPolicy,
+                    Capability::RouteModels,
+                ],
+            ),
+            cfg.ai_pipe,
+            snippet_ctx,
+            vault,
+        ))
+    }
 
     #[test]
     fn prune_and_cap_rpm_map_evicts_expired_windows_and_enforces_capacity() {
@@ -335,7 +424,6 @@ mod tests {
         let mut map: HashMap<String, VecDeque<Instant>> = HashMap::new();
         for i in 0..MAX_TRACKED_KEYS {
             let mut q = VecDeque::new();
-            // First half are expired, second half are still active within the window
             if i < MAX_TRACKED_KEYS / 2 {
                 q.push_back(base);
             } else {
@@ -349,7 +437,6 @@ mod tests {
         assert!(!map.contains_key("alias-0"));
         assert!(map.contains_key(&format!("alias-{}", MAX_TRACKED_KEYS - 1)));
 
-        // Fill completely with active entries and verify hard capacity cap eviction
         map.clear();
         for i in 0..MAX_TRACKED_KEYS {
             let mut q = VecDeque::new();
@@ -386,13 +473,210 @@ mod tests {
         assert!(!map.contains_key("alias-0"));
         assert!(map.contains_key(&format!("alias-{}", MAX_TRACKED_KEYS - 1)));
 
-        // Fill completely with today's entries and verify hard capacity cap
         map.clear();
         for i in 0..MAX_TRACKED_KEYS {
-            map.insert(format!("today-{i}"), (today, 0.5));
+            let spend = if i == 0 {
+                0.01
+            } else if i == MAX_TRACKED_KEYS - 1 {
+                99.5
+            } else {
+                5.0
+            };
+            map.insert(format!("today-{i}"), (today, spend));
         }
         prune_and_cap_spend_map(&mut map, "incoming-overflow", today);
+        assert!(!map.contains_key("today-0"));
+        assert!(map.contains_key(&format!("today-{}", MAX_TRACKED_KEYS - 1)));
         map.insert("incoming-overflow".to_string(), (today, 0.1));
         assert!(map.len() <= MAX_TRACKED_KEYS);
+    }
+
+    #[test]
+    fn concurrent_rpm_burst_enforces_exact_limit_without_toctou() {
+        for _ in 0..10 {
+            let pipe = build_router_pipe(Some(5), None);
+            let barrier = Arc::new(Barrier::new(32));
+            let mut handles = Vec::with_capacity(32);
+
+            for idx in 0..32usize {
+                let pipe = Arc::clone(&pipe);
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    pipe.route_model(&ModelRouteRequest {
+                        alias: "cardo/test-alias".to_string(),
+                        effort: None,
+                        principal: format!("agent-{idx}"),
+                        estimated_cost_usd: None,
+                    })
+                }));
+            }
+
+            let mut allowed = 0usize;
+            let mut rate_limited = 0usize;
+            for h in handles {
+                match h.join().unwrap() {
+                    ModelRouteDecision::Allow { .. } => allowed += 1,
+                    ModelRouteDecision::Deny {
+                        err_class: ErrorClass::RateLimited,
+                        http_status: 429,
+                        ..
+                    } => rate_limited += 1,
+                    other => panic!("unexpected decision: {other:?}"),
+                }
+            }
+
+            assert_eq!(allowed, 5);
+            assert_eq!(rate_limited, 27);
+            let recorded = pipe
+                .rpm_windows
+                .lock()
+                .unwrap()
+                .get("cardo/test-alias")
+                .map(VecDeque::len)
+                .unwrap_or(0);
+            assert_eq!(recorded, 5);
+        }
+    }
+
+    #[test]
+    fn concurrent_rpm_and_budget_commits_atomically_without_phantom_spend() {
+        for _ in 0..5 {
+            let pipe = build_router_pipe(Some(2), Some(10.0));
+            let barrier = Arc::new(Barrier::new(10));
+            let mut handles = Vec::with_capacity(10);
+
+            for idx in 0..10usize {
+                let pipe = Arc::clone(&pipe);
+                let barrier = Arc::clone(&barrier);
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    pipe.route_model(&ModelRouteRequest {
+                        alias: "cardo/test-alias".to_string(),
+                        effort: None,
+                        principal: format!("agent-{idx}"),
+                        estimated_cost_usd: Some(1.0),
+                    })
+                }));
+            }
+
+            let mut allowed = 0usize;
+            let mut rate_limited = 0usize;
+            for h in handles {
+                match h.join().unwrap() {
+                    ModelRouteDecision::Allow { .. } => allowed += 1,
+                    ModelRouteDecision::Deny {
+                        err_class: ErrorClass::RateLimited,
+                        http_status: 429,
+                        ..
+                    } => rate_limited += 1,
+                    other => panic!("unexpected decision: {other:?}"),
+                }
+            }
+
+            assert_eq!(allowed, 2);
+            assert_eq!(rate_limited, 8);
+            let spent = pipe
+                .daily_spend
+                .lock()
+                .unwrap()
+                .get("cardo/test-alias")
+                .map(|(_, v)| *v)
+                .unwrap_or(0.0);
+            assert!(
+                (spent - 2.0).abs() < 1e-9,
+                "expected $2.00 spend, got {spent}"
+            );
+        }
+
+        let pipe = build_router_pipe(Some(10), Some(2.0));
+        let barrier = Arc::new(Barrier::new(10));
+        let mut handles = Vec::with_capacity(10);
+        for idx in 0..10usize {
+            let pipe = Arc::clone(&pipe);
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                pipe.route_model(&ModelRouteRequest {
+                    alias: "cardo/test-alias".to_string(),
+                    effort: None,
+                    principal: format!("agent-{idx}"),
+                    estimated_cost_usd: Some(1.0),
+                })
+            }));
+        }
+
+        let mut allowed = 0usize;
+        let mut budget_exceeded = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                ModelRouteDecision::Allow { .. } => allowed += 1,
+                ModelRouteDecision::Deny {
+                    err_class: ErrorClass::BudgetExceeded,
+                    http_status: 429,
+                    ..
+                } => budget_exceeded += 1,
+                other => panic!("unexpected decision: {other:?}"),
+            }
+        }
+        assert_eq!(allowed, 2);
+        assert_eq!(budget_exceeded, 8);
+        let rpm_count = pipe
+            .rpm_windows
+            .lock()
+            .unwrap()
+            .get("cardo/test-alias")
+            .map(VecDeque::len)
+            .unwrap_or(0);
+        assert_eq!(rpm_count, 2);
+    }
+
+    #[test]
+    fn invalid_cost_and_budget_fail_closed_without_mutating_state() {
+        let pipe = build_router_pipe(Some(5), Some(10.0));
+        for bad_cost in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.01] {
+            let decision = pipe.route_model(&ModelRouteRequest {
+                alias: "cardo/test-alias".to_string(),
+                effort: None,
+                principal: "agent-1".to_string(),
+                estimated_cost_usd: Some(bad_cost),
+            });
+            assert!(
+                matches!(
+                    decision,
+                    ModelRouteDecision::Deny {
+                        err_class: ErrorClass::PolicyBlocked,
+                        http_status: 400,
+                        ..
+                    }
+                ),
+                "expected 400 PolicyBlocked for cost {bad_cost:?}, got {decision:?}"
+            );
+        }
+        assert!(pipe.rpm_windows.lock().unwrap().is_empty());
+        assert!(pipe.daily_spend.lock().unwrap().is_empty());
+
+        for bad_budget in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+            let p = build_router_pipe(Some(5), Some(bad_budget));
+            let decision = p.route_model(&ModelRouteRequest {
+                alias: "cardo/test-alias".to_string(),
+                effort: None,
+                principal: "agent-1".to_string(),
+                estimated_cost_usd: Some(0.1),
+            });
+            assert!(
+                matches!(
+                    decision,
+                    ModelRouteDecision::Deny {
+                        err_class: ErrorClass::BudgetExceeded,
+                        http_status: 429,
+                        ..
+                    }
+                ),
+                "expected 429 BudgetExceeded for budget {bad_budget:?}, got {decision:?}"
+            );
+            assert!(p.rpm_windows.lock().unwrap().is_empty());
+            assert!(p.daily_spend.lock().unwrap().is_empty());
+        }
     }
 }

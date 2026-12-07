@@ -1,8 +1,20 @@
+use axum::Router;
+use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::Response;
+use axum::routing::post;
+use bytes::Bytes;
+use cardo_core::config::CardoConfig;
+use cardo_core::model::{ErrorClass, LogQuery, Severity};
 use cardo_core::module::AuthScheme;
+use cardo_kernel::proxy::MAX_SSE_FRAME_BUFFER_BYTES;
 use cardo_kernel::proxy::mcp::{
     build_unwrapped_sse_json_response, principal_satisfies_profile_scopes, unwrap_sse_json_frame,
 };
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
 
 struct SplitMix64(u64);
 
@@ -104,4 +116,123 @@ fn property_principal_satisfies_profile_scopes_strict_fail_closed_over_1200_case
             "case {i}: scheme={scheme:?} held={held:?} req={required:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn sse_mcp_rewrite_caps_oversized_delimiterless_stream_and_releases_guard() {
+    let app = Router::new().route(
+        "/mcp",
+        post(|| async move {
+            let (tx, rx) = mpsc::channel::<std::result::Result<Bytes, std::io::Error>>(8);
+            tokio::spawn(async move {
+                let chunk_size = 64 * 1024;
+                let total_chunks = (MAX_SSE_FRAME_BUFFER_BYTES / chunk_size) + 8;
+                let mut first = Vec::with_capacity(chunk_size);
+                first.extend_from_slice(b"data: ");
+                first.resize(chunk_size, b'x');
+                if tx.send(Ok(Bytes::from(first))).await.is_err() {
+                    return;
+                }
+                let filler = Bytes::from(vec![b'x'; chunk_size]);
+                for _ in 1..total_chunks {
+                    if tx.send(Ok(filler.clone())).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let mut resp = Response::new(Body::from_stream(ReceiverStream::new(rx)));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream"),
+            );
+            resp
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let upstream_addr = listener.local_addr().expect("mock addr");
+    let upstream_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let yaml = format!(
+        r#"
+server:
+  data_dir: "{data_dir}"
+ai_pipe:
+  upstreams:
+    - id: "mock-sse-oom"
+      url: "http://{upstream_addr}/mcp"
+      auth_mode: "none"
+  mcp_profiles:
+    - id: "sse-oom-prof"
+      path: "/mcp/sse-oom"
+      upstream_id: "mock-sse-oom"
+      auth_scheme: "anonymous"
+      read_only: true
+      unwrap_sse_json: false
+"#,
+        data_dir = tmp.path().display(),
+        upstream_addr = upstream_addr
+    );
+    let cfg = CardoConfig::load_from_yaml_str(&yaml).expect("valid config");
+    let (addr, state, shutdown_tx) = cardo_kernel::spawn_test_server(cfg, None, None)
+        .await
+        .expect("spawn server");
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("reqwest client");
+    let resp = client
+        .post(format!("http://{addr}/mcp/sse-oom"))
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        }))
+        .send()
+        .await
+        .expect("send mcp request");
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let body_bytes = tokio::time::timeout(Duration::from_secs(5), resp.bytes())
+        .await
+        .expect("oversized SSE stream must terminate promptly")
+        .expect("read terminated SSE body");
+    assert!(
+        body_bytes.is_empty(),
+        "overflowed SSE buffer must not flush corrupt partial bytes"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while state.active_stream_count() > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(state.active_stream_count(), 0);
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let logs = state
+        .store
+        .query_logs(
+            &LogQuery {
+                source: Some("ai_pipe:sse-oom-prof".to_string()),
+                ..LogQuery::default()
+            },
+            20,
+        )
+        .expect("query logs");
+    assert!(
+        logs.entries
+            .iter()
+            .any(|e| e.severity == Severity::Critical && e.err_class == ErrorClass::UpstreamError),
+        "expected Critical UpstreamError GatewayPulse, got {:?}",
+        logs.entries
+    );
+
+    let _ = shutdown_tx.send(());
+    upstream_handle.abort();
 }
