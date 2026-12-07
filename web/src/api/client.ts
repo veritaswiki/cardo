@@ -18,6 +18,8 @@ import type {
 
 export { invalidateResourceCache };
 
+export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000;
+
 export interface UnwrappedEnvelope<T> {
   data: T;
   ts: string;
@@ -56,9 +58,6 @@ export type FetchLike = (
   init?: RequestInit,
 ) => Promise<Response>;
 
-/**
- * Validates and unwraps a `cardo_core::model::ApiEnvelope<T>` JSON payload.
- */
 export function unwrapEnvelope<T>(
   raw: unknown,
   httpStatus = 200,
@@ -114,9 +113,6 @@ export function unwrapEnvelope<T>(
   };
 }
 
-/**
- * Encodes `LogQueryParams` into a canonical query string for `GET /api/logs`.
- */
 export function buildLogQueryParams(params: LogQueryParams): string {
   const sp = new URLSearchParams();
 
@@ -153,16 +149,10 @@ export function buildLogQueryParams(params: LogQueryParams): string {
   return encoded.length > 0 ? `?${encoded}` : "";
 }
 
-/**
- * Formats a `DiagnosticBundle` as clean 2-space JSON ready to copy or download.
- */
 export function formatDiagnosticSnapshot(bundle: DiagnosticBundle): string {
   return `${JSON.stringify(bundle, null, 2)}\n`;
 }
 
-/**
- * Generates a deterministic sanitized download filename for a diagnostic bundle.
- */
 export function diagnosticSnapshotFilename(bundle: DiagnosticBundle): string {
   const stamp = bundle.generated_at
     .replaceAll("-", "")
@@ -172,18 +162,25 @@ export function diagnosticSnapshotFilename(bundle: DiagnosticBundle): string {
   return `cardo-diagnostics-${stamp || "snapshot"}.json`;
 }
 
-async function requestEnvelope<T>(
+export async function requestEnvelope<T>(
   path: string,
   options: {
-    method?: "GET" | "POST";
+    method?: "GET" | "POST" | "DELETE";
     body?: unknown;
     signal?: AbortSignal;
     fetchFn?: FetchLike;
+    timeoutMs?: number;
   } = {},
 ): Promise<UnwrappedEnvelope<T>> {
   const fetchImpl: FetchLike =
     options.fetchFn ?? ((input, init) => globalThis.fetch(input, init));
   const method = options.method ?? "GET";
+  const timeoutMs =
+    typeof options.timeoutMs === "number" &&
+    Number.isFinite(options.timeoutMs) &&
+    options.timeoutMs > 0
+      ? options.timeoutMs
+      : DEFAULT_REQUEST_TIMEOUT_MS;
   const headers: Record<string, string> = {
     Accept: "application/json",
   };
@@ -193,30 +190,89 @@ async function requestEnvelope<T>(
     body = JSON.stringify(options.body);
   }
 
-  const res = await fetchImpl(path, {
-    method,
-    headers,
-    body,
-    credentials: "same-origin",
-    signal: options.signal,
+  const ctrl = new AbortController();
+  const callerSignal = options.signal;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let rejectTimeout: ((err: CardoApiError) => void) | undefined;
+
+  const onCallerAbort = () => {
+    ctrl.abort(callerSignal?.reason);
+  };
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    rejectTimeout = reject;
   });
 
-  const text = await res.text();
+  if (callerSignal?.aborted) {
+    ctrl.abort(callerSignal.reason);
+  } else {
+    callerSignal?.addEventListener("abort", onCallerAbort, { once: true });
+    timer = setTimeout(() => {
+      timedOut = true;
+      ctrl.abort();
+      rejectTimeout?.(
+        new CardoApiError(`Request timed out after ${timeoutMs}ms (${path})`, {
+          code: "request_timeout",
+          errClass: "upstream_timeout",
+          httpStatus: 504,
+        }),
+      );
+    }, timeoutMs);
+  }
+
+  let status: number;
+  let text: string;
+  const work = (async () => {
+    const res = await fetchImpl(path, {
+      method,
+      headers,
+      body,
+      credentials: "same-origin",
+      signal: ctrl.signal,
+    });
+    return { status: res.status, text: await res.text() };
+  })();
+  work.catch(() => undefined);
+
+  try {
+    const result = await Promise.race([work, timeoutPromise]);
+    status = result.status;
+    text = result.text;
+  } catch (err) {
+    if (timedOut) {
+      throw new CardoApiError(
+        `Request timed out after ${timeoutMs}ms (${path})`,
+        {
+          code: "request_timeout",
+          errClass: "upstream_timeout",
+          httpStatus: 504,
+        },
+      );
+    }
+    throw err;
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+    callerSignal?.removeEventListener("abort", onCallerAbort);
+  }
+
   let parsed: unknown;
   try {
     parsed = text.length > 0 ? (JSON.parse(text) as unknown) : null;
   } catch {
     throw new CardoApiError(
-      `Unexpected non-JSON response from ${path} (HTTP ${res.status})`,
+      `Unexpected non-JSON response from ${path} (HTTP ${status})`,
       {
-        code: `http_${res.status}`,
-        errClass: res.status === 401 || res.status === 403 ? "auth_denied" : "internal",
-        httpStatus: res.status,
+        code: `http_${status}`,
+        errClass: status === 401 || status === 403 ? "auth_denied" : "internal",
+        httpStatus: status,
       },
     );
   }
 
-  return unwrapEnvelope<T>(parsed, res.status);
+  return unwrapEnvelope<T>(parsed, status);
 }
 
 export const CACHE_KEYS = {

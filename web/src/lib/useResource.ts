@@ -6,28 +6,19 @@ export interface ResourceCacheEntry<T = unknown> {
 }
 
 export interface UseResourceOptions {
-  /** Optional SWR cache key enabling 0ms tab switches and hover prefetch. */
   cacheKey?: string;
-  /** Monotonic external refresh counter (e.g. top-bar manual refresh). */
   refreshSeq?: number;
-  /** Dependency list that triggers a fresh abort-safe fetch when values change. */
   deps?: ReadonlyArray<unknown>;
-  /** Optional silent background polling interval in milliseconds. */
   pollIntervalMs?: number;
-  /** Enables or pauses background polling when `pollIntervalMs` is set. */
   pollEnabled?: boolean;
-  /** Fallback error message when a non-Error value is thrown. */
   errorFallback?: string;
 }
 
 export interface UseResourceResult<T> {
   data: T | null;
-  /** True only during initial cold fetch before any snapshot has loaded. */
   loading: boolean;
-  /** True during cold load or explicit manual refresh; never true for silent SWR/polls. */
   refreshing: boolean;
   error: string | null;
-  /** Manually trigger an abort-safe reload (sets `refreshing = true`). */
   reload: () => void;
 }
 
@@ -38,11 +29,6 @@ export interface ShouldPollResourceOptions {
   online?: boolean;
 }
 
-/**
- * Pure boundary predicate deciding whether a scheduled background poll tick
- * should execute. Pauses polling when disabled, offline, hidden, or given a
- * non-finite / non-positive interval.
- */
 export function shouldPollResource({
   pollEnabled = true,
   pollIntervalMs,
@@ -70,6 +56,7 @@ interface InflightPrefetch {
 
 const EMPTY_DEPS: ReadonlyArray<unknown> = [];
 const DEFAULT_PREFETCH_STALE_MS = 5000;
+export const MAX_RESOURCE_CACHE_ENTRIES = 64;
 
 let prefetchEpoch = 0;
 const resourceCache = new Map<string, ResourceCacheEntry>();
@@ -85,6 +72,8 @@ export function getCachedResource<T>(
   if (maxAgeMs !== undefined && now - entry.ts > maxAgeMs) {
     return null;
   }
+  resourceCache.delete(cacheKey);
+  resourceCache.set(cacheKey, entry);
   return entry as ResourceCacheEntry<T>;
 }
 
@@ -93,15 +82,17 @@ export function setCachedResource<T>(
   data: T,
   now: number = Date.now(),
 ): void {
+  if (resourceCache.has(cacheKey)) {
+    resourceCache.delete(cacheKey);
+  }
   resourceCache.set(cacheKey, { data, ts: now });
+  while (resourceCache.size > MAX_RESOURCE_CACHE_ENTRIES) {
+    const oldestKey = resourceCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    resourceCache.delete(oldestKey);
+  }
 }
 
-/**
- * Invalidates SWR cache entries.
- * - Omit `cacheKey` to clear the entire cache.
- * - Pass a trailing `*` (e.g. `"cardo:logs:*"`) to invalidate by prefix.
- * - Pass an exact key to invalidate a single resource.
- */
 export function invalidateResourceCache(cacheKey?: string): void {
   if (cacheKey === undefined) {
     resourceCache.clear();
@@ -134,10 +125,6 @@ export function invalidateResourceCache(cacheKey?: string): void {
   }
 }
 
-/**
- * Warms the SWR cache ahead of navigation (e.g. on tab hover/focus).
- * Deduplicates concurrent prefetches, respects freshness TTL, and never throws.
- */
 export function prefetchResource<T>(
   cacheKey: string,
   fetcher: (signal: AbortSignal) => Promise<T>,
@@ -190,11 +177,6 @@ export function prefetchResource<T>(
     });
 }
 
-/**
- * Abort-safe, request-sequence-guarded SWR async resource hook supporting
- * instant cached hydration, hover prefetch reuse, manual refresh, explicit
- * `Object.is` dependency tracking, and silent visibility-aware polling.
- */
 export function useResource<T>(
   fetcher: (signal: AbortSignal) => Promise<T>,
   options: UseResourceOptions = {},
@@ -278,27 +260,41 @@ export function useResource<T>(
         mode !== "manual" && activeKey
           ? inflightPrefetches.get(activeKey)
           : undefined;
-      let next: T;
+      let next: T | undefined;
+      let hasPrefetched = false;
       if (pendingPrefetch && !pendingPrefetch.controller.signal.aborted) {
-        const prefetched = await pendingPrefetch.promise;
-        if (!mountedRef.current || ctrl.signal.aborted || seq !== reqSeqRef.current) {
-          return;
+        try {
+          const prefetched = await pendingPrefetch.promise;
+          if (!mountedRef.current || ctrl.signal.aborted || seq !== reqSeqRef.current) {
+            return;
+          }
+          if (
+            !pendingPrefetch.controller.signal.aborted &&
+            prefetched !== null &&
+            prefetched !== undefined
+          ) {
+            next = prefetched as T;
+            hasPrefetched = true;
+          }
+        } catch {
+          if (!mountedRef.current || ctrl.signal.aborted || seq !== reqSeqRef.current) {
+            return;
+          }
         }
-        next = pendingPrefetch.controller.signal.aborted
-          ? await fetcherRef.current(ctrl.signal)
-          : (prefetched as T);
-      } else {
+      }
+      if (!hasPrefetched) {
         next = await fetcherRef.current(ctrl.signal);
       }
 
       if (!mountedRef.current || ctrl.signal.aborted || seq !== reqSeqRef.current) {
         return;
       }
+      const resolved = next as T;
       if (activeKey) {
-        setCachedResource(activeKey, next);
+        setCachedResource(activeKey, resolved);
       }
       hasDataRef.current = true;
-      setData(next);
+      setData(resolved);
       setError(null);
     } catch (err) {
       if (!mountedRef.current || ctrl.signal.aborted || seq !== reqSeqRef.current) {

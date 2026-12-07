@@ -2,7 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "typescript";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { fetchAuthSession } from "../src/api/auth.ts";
+import {
+  CardoApiError,
+  DEFAULT_REQUEST_TIMEOUT_MS,
+  type FetchLike,
+  requestEnvelope,
+} from "../src/api/client.ts";
 import {
   formatBytes,
   formatContextWindow,
@@ -13,9 +20,11 @@ import {
   formatUptime,
 } from "../src/lib/format.ts";
 import {
+  MAX_RESOURCE_CACHE_ENTRIES,
   getCachedResource,
   invalidateResourceCache,
   prefetchResource,
+  setCachedResource,
   shouldPollResource,
 } from "../src/lib/useResource.ts";
 
@@ -119,6 +128,26 @@ function findJsxNumericAndLeaks(source: string, fileName = "probe.tsx"): string[
   return violations;
 }
 
+function makeAbortAwareHangFetch(
+  onSignal: (signal: AbortSignal | null | undefined) => void,
+): FetchLike {
+  return (_input, init) => {
+    const signal = init?.signal;
+    onSignal(signal);
+    return new Promise<Response>((_resolve, reject) => {
+      const fail = () => {
+        const err = new DOMException("The operation was aborted.", "AbortError");
+        reject(err);
+      };
+      if (signal?.aborted) {
+        fail();
+        return;
+      }
+      signal?.addEventListener("abort", fail, { once: true });
+    });
+  };
+}
+
 describe("format.ts finite bounds and edge-case resilience", () => {
   it("guards formatBytes against null, undefined, non-finite, and negative inputs", () => {
     expect(formatBytes(null)).toBe("—");
@@ -211,9 +240,130 @@ describe("format.ts finite bounds and edge-case resilience", () => {
   });
 });
 
-describe("prefetchResource and invalidateResourceCache race safety", () => {
+describe("requestEnvelope and auth transport bounded timeouts", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it("aborts a stalled requestEnvelope call with CardoApiError request_timeout", async () => {
+    vi.useFakeTimers();
+    let observedSignal: AbortSignal | null | undefined = null;
+    const fetchFn = makeAbortAwareHangFetch((sig) => {
+      observedSignal = sig;
+    });
+
+    const pending = requestEnvelope("/api/hub", { fetchFn, timeoutMs: 250 });
+    const caught = pending.catch((err) => err);
+
+    expect(observedSignal).toBeTruthy();
+    expect(observedSignal!.aborted).toBe(false);
+
+    await vi.advanceTimersByTimeAsync(250);
+    const err = await caught;
+
+    expect(observedSignal!.aborted).toBe(true);
+    expect(err).toBeInstanceOf(CardoApiError);
+    expect((err as CardoApiError).code).toBe("request_timeout");
+    expect((err as CardoApiError).errClass).toBe("upstream_timeout");
+    expect((err as CardoApiError).httpStatus).toBe(504);
+  });
+
+  it("applies DEFAULT_REQUEST_TIMEOUT_MS to fetchAuthSession via unified requestEnvelope", async () => {
+    vi.useFakeTimers();
+    let observedSignal: AbortSignal | null | undefined = null;
+    const fetchFn = makeAbortAwareHangFetch((sig) => {
+      observedSignal = sig;
+    });
+
+    const pending = fetchAuthSession(undefined, fetchFn);
+    const caught = pending.catch((err) => err);
+
+    expect(DEFAULT_REQUEST_TIMEOUT_MS).toBe(15_000);
+    await vi.advanceTimersByTimeAsync(DEFAULT_REQUEST_TIMEOUT_MS);
+    const err = await caught;
+
+    expect(observedSignal!.aborted).toBe(true);
+    expect(err).toBeInstanceOf(CardoApiError);
+    expect((err as CardoApiError).code).toBe("request_timeout");
+    expect((err as CardoApiError).errClass).toBe("upstream_timeout");
+    expect((err as CardoApiError).httpStatus).toBe(504);
+  });
+
+  it("preserves native AbortError semantics for caller-initiated and pre-aborted signals", async () => {
+    let observedSignal: AbortSignal | null | undefined = null;
+    const fetchFn = makeAbortAwareHangFetch((sig) => {
+      observedSignal = sig;
+    });
+
+    const callerCtrl = new AbortController();
+    const pending = requestEnvelope("/api/network", {
+      signal: callerCtrl.signal,
+      fetchFn,
+      timeoutMs: 10_000,
+    });
+    const caught = pending.catch((err) => err);
+
+    callerCtrl.abort();
+    const err = await caught;
+
+    expect(observedSignal!.aborted).toBe(true);
+    expect(err).not.toBeInstanceOf(CardoApiError);
+    expect((err as Error).name).toBe("AbortError");
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    let preSignal: AbortSignal | null | undefined = null;
+    const preErr = await requestEnvelope("/api/network", {
+      signal: preAborted.signal,
+      fetchFn: makeAbortAwareHangFetch((sig) => {
+        preSignal = sig;
+      }),
+      timeoutMs: 10_000,
+    }).catch((e) => e);
+
+    expect(preSignal!.aborted).toBe(true);
+    expect(preErr).not.toBeInstanceOf(CardoApiError);
+    expect((preErr as Error).name).toBe("AbortError");
+  });
+});
+
+describe("prefetchResource, bounded LRU resourceCache, and invalidation race safety", () => {
   beforeEach(() => {
     invalidateResourceCache();
+  });
+
+  it("caps resourceCache at MAX_RESOURCE_CACHE_ENTRIES with LRU eviction", () => {
+    expect(MAX_RESOURCE_CACHE_ENTRIES).toBe(64);
+    const total = MAX_RESOURCE_CACHE_ENTRIES + 25;
+
+    for (let i = 0; i < total; i += 1) {
+      setCachedResource(`cardo:logs:all|0|q${i}`, { idx: i }, 1_000 + i);
+    }
+
+    let retained = 0;
+    for (let i = 0; i < total; i += 1) {
+      const hit = getCachedResource<{ idx: number }>(`cardo:logs:all|0|q${i}`);
+      if (hit !== null) retained += 1;
+    }
+    expect(retained).toBe(MAX_RESOURCE_CACHE_ENTRIES);
+
+    for (let i = 0; i < 25; i += 1) {
+      expect(getCachedResource(`cardo:logs:all|0|q${i}`)).toBeNull();
+    }
+    expect(getCachedResource<{ idx: number }>(`cardo:logs:all|0|q25`)?.data).toEqual({
+      idx: 25,
+    });
+
+    invalidateResourceCache();
+    for (let i = 0; i < MAX_RESOURCE_CACHE_ENTRIES; i += 1) {
+      setCachedResource(`cardo:logs:lru|${i}`, i, 2_000 + i);
+    }
+    expect(getCachedResource<number>("cardo:logs:lru|0")?.data).toBe(0);
+    setCachedResource("cardo:logs:lru|overflow", 999, 3_000);
+
+    expect(getCachedResource<number>("cardo:logs:lru|0")?.data).toBe(0);
+    expect(getCachedResource<number>("cardo:logs:lru|1")).toBeNull();
+    expect(getCachedResource<number>("cardo:logs:lru|overflow")?.data).toBe(999);
   });
 
   it("aborts and discards an in-flight prefetch on exact-key invalidation", async () => {
@@ -233,8 +383,6 @@ describe("prefetchResource and invalidateResourceCache race safety", () => {
     invalidateResourceCache("cardo:hub");
     expect(observedSignal!.aborted).toBe(true);
 
-    // Even if the underlying promise ignores the abort signal and resolves late,
-    // it must NOT write stale data into the cache.
     resolveFetch({ rev: 1 });
     expect(await pending).toBeNull();
     expect(getCachedResource("cardo:hub")).toBeNull();
@@ -317,7 +465,6 @@ describe("prefetchResource and invalidateResourceCache race safety", () => {
     expect(getCachedResource("cardo:hub")).toBeNull();
     expect(getCachedResource("cardo:network")).toBeNull();
 
-    // Failed prefetch does not poison cache and allows subsequent prefetch to succeed.
     const failed = await prefetchResource("cardo:retry", async () => {
       throw new Error("transient failure");
     });
@@ -329,6 +476,40 @@ describe("prefetchResource and invalidateResourceCache race safety", () => {
     }));
     expect(recovered).toEqual({ ok: true });
     expect(getCachedResource("cardo:retry")?.data).toEqual({ ok: true });
+  });
+
+  it("guards useResource pendingPrefetch await against null and rejection poisoning", () => {
+    const useResourceSrc = fs.readFileSync(
+      path.join(SRC_ROOT, "lib/useResource.ts"),
+      "utf8",
+    );
+    expect(useResourceSrc).toMatch(/try\s*\{\s*const prefetched = await pendingPrefetch\.promise;/);
+    expect(useResourceSrc).toContain("prefetched !== null");
+    expect(useResourceSrc).toContain("prefetched !== undefined");
+    expect(useResourceSrc).toMatch(/if\s*\(!hasPrefetched\)\s*\{\s*next = await fetcherRef\.current\(ctrl\.signal\);/);
+  });
+});
+
+describe("AccountDrawer and auth transport resilience contracts", () => {
+  it("delegates all auth.ts endpoints to unified requestEnvelope without duplicate reqAuth", () => {
+    const authSrc = fs.readFileSync(path.join(SRC_ROOT, "api/auth.ts"), "utf8");
+    expect(authSrc).toContain("requestEnvelope");
+    expect(authSrc).not.toContain("reqAuth");
+    expect(authSrc).not.toContain("globalThis.fetch");
+  });
+
+  it("clears newTok on drawer open/close, syncs current-session revocation, and aborts mutations on unmount", () => {
+    const drawerSrc = fs.readFileSync(
+      path.join(SRC_ROOT, "components/AccountDrawer.tsx"),
+      "utf8",
+    );
+    expect(drawerSrc).toMatch(/useEffect\(\(\) => \{\s*setNewTok\(null\);\s*if \(!open\) return;/);
+    expect(drawerSrc).toContain("mutationCtrlRef");
+    expect(drawerSrc).toContain("mutationCtrlRef.current?.abort()");
+    expect(drawerSrc).toMatch(/if \(s\.current\)/);
+    expect(drawerSrc).toContain("fetchAuthSession(signal)");
+    expect(drawerSrc).toContain("onSessionChange(nextSession)");
+    expect(drawerSrc).toMatch(/onSessionChange\(nextSession\);\s*onClose\(\);/);
   });
 });
 
@@ -393,7 +574,6 @@ describe("shouldPollResource offline and visibility boundary truth table", () =>
 
 describe("JSX conditional rendering hygiene across web/src/**/*.tsx", () => {
   it("ensures zero numeric or .length && leakage patterns exist in JSX", () => {
-    // Self-verify the AST scanner catches leaking patterns and allows safe ternaries.
     const probeSample = `
       function Probe({ items, count }: { items: string[]; count: number }) {
         return (
