@@ -1,9 +1,7 @@
-//! Streamable HTTP Control MCP (`/cardo/mcp`) JSON-RPC 2.0 handler.
-
 use super::parse_control_mcp_log_query;
 use crate::http_util::{
-    PulseParams, api_err, emit_gateway_pulse, jsonrpc_err, read_body_bounded, require_caller_auth,
-    scrub_text,
+    CallerContext, CallerKind, PulseParams, api_err, emit_gateway_pulse, jsonrpc_err,
+    read_body_bounded, require_caller_auth, scrub_text,
 };
 use crate::state::{KernelState, RollbackError, RuntimeState};
 use axum::Json;
@@ -17,6 +15,29 @@ use cardo_core::module::ControlMcpCall;
 use cardo_core::redact::redact_json_value;
 use std::sync::Arc;
 use std::time::Instant;
+
+fn is_authorized_for_control_mcp(
+    caller: &CallerContext,
+    method_name: &str,
+    tool_name: Option<&str>,
+) -> bool {
+    if method_name == "tools/call" {
+        match tool_name {
+            Some("cardo_apply_plan" | "cardo_rollback") => caller.can_apply_control_plane(),
+            Some("cardo_plan_config") => caller.can_plan_control_plane(),
+            Some("cardo_logs_query" | "cardo_diagnose_pulse") => {
+                caller.can_read_control_plane()
+                    || matches!(
+                        &caller.kind,
+                        CallerKind::ApiToken { token } if token.has_scope("logs:read")
+                    )
+            }
+            _ => caller.can_read_control_plane(),
+        }
+    } else {
+        caller.can_read_control_plane()
+    }
+}
 
 pub(in crate::api) async fn handle_control_mcp(
     state: Arc<KernelState>,
@@ -90,39 +111,44 @@ pub(in crate::api) async fn handle_control_mcp(
         .cloned()
         .unwrap_or(serde_json::Value::Null);
     let (tool_name, arguments) = if method_name == "tools/call" {
-        let tn = params
+        let Some(tn) = params
             .get("name")
             .and_then(serde_json::Value::as_str)
-            .map(String::from);
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+        else {
+            return jsonrpc_err(
+                &rt,
+                StatusCode::BAD_REQUEST,
+                jsonrpc_id,
+                -32602,
+                ErrorClass::ConfigInvalid,
+                "missing required string parameter 'name'",
+                None,
+            );
+        };
         let args = params
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| serde_json::json!({}));
-        (tn, args)
+        (Some(tn), args)
     } else {
         (None, params)
     };
 
-    // Enforce RBAC for mutating Control MCP tools when called by a Viewer / non-manager user session.
-    if method_name == "tools/call"
-        && matches!(
-            tool_name.as_deref(),
-            Some("cardo_plan_config" | "cardo_apply_plan" | "cardo_rollback")
-        )
-        && !caller.can_mutate_control_plane()
-    {
+    if !is_authorized_for_control_mcp(&caller, &method_name, tool_name.as_deref()) {
         return jsonrpc_err(
             &rt,
             StatusCode::FORBIDDEN,
             jsonrpc_id,
             -32003,
             ErrorClass::AuthDenied,
-            "insufficient role to execute mutating Control MCP tools",
+            "insufficient scope to execute Control MCP operation",
             None,
         );
     }
 
-    // Route `cardo_rollback` through the single canonical `KernelState::rollback_config` path.
     if method_name == "tools/call" && tool_name.as_deref() == Some("cardo_rollback") {
         let (ok, err_class, resp) = match state.rollback_config("/cardo/mcp").await {
             Ok(receipt) => {
