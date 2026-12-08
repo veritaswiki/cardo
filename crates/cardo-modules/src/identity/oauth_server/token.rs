@@ -1,6 +1,3 @@
-//! OAuth 2.1 `/oauth/token` endpoint: `authorization_code` (PKCE S256) and
-//! single-use `refresh_token` rotation with reuse detection.
-
 use super::is_valid_pkce_verifier;
 use crate::identity::oauth_http::{
     cors_no_content, header_value_ci, json_response, parse_request_params,
@@ -8,10 +5,38 @@ use crate::identity::oauth_http::{
 use crate::identity::oauth_store::{AccessTokenRecord, RefreshTokenRecord};
 use crate::identity::{DefaultIdentity, MAX_OAUTH_BODY_BYTES};
 use anyhow::Result;
+use cardo_core::ZeroizingString;
 use cardo_core::crypto::{constant_time_str_eq, pkce_s256_challenge, random_base64url, sha256_hex};
 use cardo_core::module::OAuthHttpResponse;
 use chrono::Utc;
 use std::collections::BTreeMap;
+
+const MIN_ACCESS_TOKEN_TTL_SECS: u64 = 60;
+const MAX_ACCESS_TOKEN_TTL_SECS: u64 = 365 * 86_400;
+const MIN_REFRESH_TOKEN_TTL_DAYS: u64 = 1;
+const MAX_REFRESH_TOKEN_TTL_DAYS: u64 = 3650;
+const MILLIS_PER_SEC: i64 = 1_000;
+const MILLIS_PER_DAY: i64 = 86_400 * 1_000;
+
+pub(super) fn compute_token_expirations_ms(
+    now_ms: i64,
+    access_token_ttl_secs: u64,
+    refresh_token_ttl_days: u64,
+) -> (u64, i64, i64) {
+    let access_ttl_secs =
+        access_token_ttl_secs.clamp(MIN_ACCESS_TOKEN_TTL_SECS, MAX_ACCESS_TOKEN_TTL_SECS);
+    let refresh_ttl_days =
+        refresh_token_ttl_days.clamp(MIN_REFRESH_TOKEN_TTL_DAYS, MAX_REFRESH_TOKEN_TTL_DAYS);
+    let access_ttl_ms = i64::try_from(access_ttl_secs)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(MILLIS_PER_SEC);
+    let refresh_ttl_ms = i64::try_from(refresh_ttl_days)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(MILLIS_PER_DAY);
+    let access_expires_at_ms = now_ms.saturating_add(access_ttl_ms);
+    let refresh_expires_at_ms = now_ms.saturating_add(refresh_ttl_ms);
+    (access_ttl_secs, access_expires_at_ms, refresh_expires_at_ms)
+}
 
 impl DefaultIdentity {
     pub(in crate::identity) fn handle_token(
@@ -79,8 +104,12 @@ impl DefaultIdentity {
 
         let grant_type = params.get("grant_type").map(|s| s.trim()).unwrap_or("");
         let now_ms = Utc::now().timestamp_millis();
-        let access_ttl_secs = oauth.access_token_ttl_secs.max(60);
-        let refresh_ttl_ms = (oauth.refresh_token_ttl_days.max(1) as i64) * 86_400 * 1000;
+        let (access_ttl_secs, access_expires_at_ms, refresh_expires_at_ms) =
+            compute_token_expirations_ms(
+                now_ms,
+                oauth.access_token_ttl_secs,
+                oauth.refresh_token_ttl_days,
+            );
 
         if grant_type == "authorization_code" {
             let code = params.get("code").map(|s| s.trim()).unwrap_or("");
@@ -109,7 +138,6 @@ impl DefaultIdentity {
                 ));
             }
 
-            // Single-use: consume authorization code immediately.
             let code_hash = sha256_hex(code.as_bytes());
             let record = {
                 let mut codes = self
@@ -174,8 +202,8 @@ impl DefaultIdentity {
             };
 
             let family_id = format!("fam_{}", random_base64url(12));
-            let access_token = format!("at_{}", random_base64url(32));
-            let refresh_token = format!("rt_{}", random_base64url(32));
+            let access_token = ZeroizingString::new(format!("at_{}", random_base64url(32)));
+            let refresh_token = ZeroizingString::new(format!("rt_{}", random_base64url(32)));
             let access_hash = sha256_hex(access_token.as_bytes());
             let refresh_hash = sha256_hex(refresh_token.as_bytes());
 
@@ -194,7 +222,7 @@ impl DefaultIdentity {
                         resource: audience.clone(),
                         family_id: family_id.clone(),
                         issued_at_ms: now_ms,
-                        expires_at_ms: now_ms + (access_ttl_secs as i64) * 1000,
+                        expires_at_ms: access_expires_at_ms,
                     },
                 );
                 store.state.refresh_tokens.insert(
@@ -206,7 +234,7 @@ impl DefaultIdentity {
                         resource: audience.clone(),
                         family_id,
                         issued_at_ms: now_ms,
-                        expires_at_ms: now_ms + refresh_ttl_ms,
+                        expires_at_ms: refresh_expires_at_ms,
                     },
                 );
                 store.save(now_ms)?;
@@ -215,10 +243,10 @@ impl DefaultIdentity {
             return Ok(json_response(
                 200,
                 &serde_json::json!({
-                    "access_token": access_token,
+                    "access_token": access_token.as_str(),
                     "token_type": "Bearer",
                     "expires_in": access_ttl_secs,
-                    "refresh_token": refresh_token,
+                    "refresh_token": refresh_token.as_str(),
                     "scope": rec.scope,
                     "resource": audience,
                 }),
@@ -251,7 +279,6 @@ impl DefaultIdentity {
                 .map_err(|_| anyhow::anyhow!("oauth state lock poisoned"))?;
             store.reload_if_changed();
 
-            // OAuth 2.1 strict single-use refresh rotation: detect replay & revoke family!
             if let Some(compromised_family) =
                 store.state.rotated_refresh_hashes.get(&old_hash).cloned()
             {
@@ -263,7 +290,13 @@ impl DefaultIdentity {
                     .state
                     .access_tokens
                     .retain(|_, a| a.family_id != compromised_family);
-                let _ = store.save(now_ms);
+                if let Err(err) = store.save(now_ms) {
+                    let sanitized = self.vault.redact_text(&err.to_string());
+                    tracing::warn!(
+                        error = %sanitized,
+                        "failed persisting oauth state after refresh token replay revocation"
+                    );
+                }
                 return Ok(json_response(
                     400,
                     &serde_json::json!({
@@ -290,7 +323,6 @@ impl DefaultIdentity {
                 ));
             }
             if rec.client_id != client.client_id {
-                // Restore untouched so a cross-client probe cannot DoS the legitimate owner's token.
                 store.state.refresh_tokens.insert(old_hash, rec);
                 return Ok(json_response(
                     400,
@@ -299,12 +331,10 @@ impl DefaultIdentity {
                 ));
             }
 
-            // Enforce RFC 8707 resource boundary on refresh.
             let mut audience = rec.resource.clone();
             if !norm_res.is_empty() {
                 if !rec.resource.is_empty() && rec.resource != base_url && norm_res != rec.resource
                 {
-                    // Put back untouched since resource check failed before rotation.
                     store.state.refresh_tokens.insert(old_hash, rec);
                     return Ok(json_response(
                         400,
@@ -315,14 +345,13 @@ impl DefaultIdentity {
                 audience = norm_res;
             }
 
-            // Rotate refresh token and issue fresh opaque access + refresh pair.
             store
                 .state
                 .rotated_refresh_hashes
                 .insert(old_hash, rec.family_id.clone());
 
-            let new_access = format!("at_{}", random_base64url(32));
-            let new_refresh = format!("rt_{}", random_base64url(32));
+            let new_access = ZeroizingString::new(format!("at_{}", random_base64url(32)));
+            let new_refresh = ZeroizingString::new(format!("rt_{}", random_base64url(32)));
             let new_access_hash = sha256_hex(new_access.as_bytes());
             let new_refresh_hash = sha256_hex(new_refresh.as_bytes());
 
@@ -335,7 +364,7 @@ impl DefaultIdentity {
                     resource: audience.clone(),
                     family_id: rec.family_id.clone(),
                     issued_at_ms: now_ms,
-                    expires_at_ms: now_ms + (access_ttl_secs as i64) * 1000,
+                    expires_at_ms: access_expires_at_ms,
                 },
             );
             store.state.refresh_tokens.insert(
@@ -347,7 +376,7 @@ impl DefaultIdentity {
                     resource: rec.resource,
                     family_id: rec.family_id,
                     issued_at_ms: now_ms,
-                    expires_at_ms: now_ms + refresh_ttl_ms,
+                    expires_at_ms: refresh_expires_at_ms,
                 },
             );
             store.save(now_ms)?;
@@ -355,10 +384,10 @@ impl DefaultIdentity {
             return Ok(json_response(
                 200,
                 &serde_json::json!({
-                    "access_token": new_access,
+                    "access_token": new_access.as_str(),
                     "token_type": "Bearer",
                     "expires_in": access_ttl_secs,
-                    "refresh_token": new_refresh,
+                    "refresh_token": new_refresh.as_str(),
                     "scope": rec.scope,
                     "resource": audience,
                 }),
@@ -371,5 +400,32 @@ impl DefaultIdentity {
             &serde_json::json!({ "error": "unsupported_grant_type" }),
             &[],
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_token_expirations_saturates_extreme_ttls_without_overflow() {
+        let now_ms = 1_760_000_000_000i64;
+        let (access_ttl_secs, access_exp, refresh_exp) =
+            compute_token_expirations_ms(now_ms, u64::MAX, u64::MAX);
+        assert_eq!(access_ttl_secs, MAX_ACCESS_TOKEN_TTL_SECS);
+        assert!(access_exp > now_ms);
+        assert!(refresh_exp > now_ms);
+        assert!(refresh_exp >= access_exp);
+
+        let (_, sat_access_exp, sat_refresh_exp) =
+            compute_token_expirations_ms(i64::MAX - 10, u64::MAX, u64::MAX);
+        assert_eq!(sat_access_exp, i64::MAX);
+        assert_eq!(sat_refresh_exp, i64::MAX);
+
+        let (min_access_ttl, min_access_exp, min_refresh_exp) =
+            compute_token_expirations_ms(now_ms, 0, 0);
+        assert_eq!(min_access_ttl, MIN_ACCESS_TOKEN_TTL_SECS);
+        assert_eq!(min_access_exp, now_ms + 60_000);
+        assert_eq!(min_refresh_exp, now_ms + 86_400_000);
     }
 }

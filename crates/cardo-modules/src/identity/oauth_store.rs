@@ -1,12 +1,10 @@
-//! OAuth 2.1 `0600` persisted state store (`oauth-state.json`), client/token/code
-//! records, expiration pruning, and refresh-token rotation tracking.
-
 use super::AudienceClaim;
 use anyhow::{Context, Result};
 use cardo_core::config::{OAuth21Config, resolve_data_path};
 use cardo_core::crypto::write_file_0600;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -56,8 +54,6 @@ pub(super) struct PersistedOAuthState {
     pub(super) access_tokens: BTreeMap<String, AccessTokenRecord>,
     #[serde(default)]
     pub(super) refresh_tokens: BTreeMap<String, RefreshTokenRecord>,
-    /// Tracks rotated refresh token hashes -> family_id so replay triggers
-    /// immediate `invalid_grant` and revokes the entire token family.
     #[serde(default)]
     pub(super) rotated_refresh_hashes: BTreeMap<String, String>,
 }
@@ -99,6 +95,8 @@ pub(super) struct OAuthStateStore {
     pub(super) state: PersistedOAuthState,
 }
 
+pub(super) const MAX_OAUTH_STATE_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_REGISTERED_CLIENTS: usize = 1024;
 pub(super) const MAX_ACCESS_TOKENS: usize = 4096;
 pub(super) const MAX_REFRESH_TOKENS: usize = 4096;
 pub(super) const MAX_ROTATED_REFRESH_HASHES: usize = 4096;
@@ -118,27 +116,54 @@ impl OAuthStateStore {
     }
 
     pub(super) fn reload_if_changed(&mut self) {
-        let Ok(meta) = std::fs::metadata(&self.file_path) else {
+        let Ok(meta) = std::fs::symlink_metadata(&self.file_path) else {
             return;
         };
+        if !meta.file_type().is_file() || meta.len() > MAX_OAUTH_STATE_BYTES {
+            return;
+        }
         let mtime = meta.modified().ok();
         if mtime.is_some() && mtime == self.loaded_mtime {
             return;
         }
-        if let Ok(raw) = std::fs::read_to_string(&self.file_path)
-            && let Ok(parsed) = serde_json::from_str::<PersistedOAuthState>(&raw)
-        {
-            self.state = parsed;
-            self.loaded_mtime = mtime;
-            self.prune_expired(chrono::Utc::now().timestamp_millis());
+        let Ok(file) = std::fs::File::open(&self.file_path) else {
+            return;
+        };
+        let Ok(file_meta) = file.metadata() else {
+            return;
+        };
+        if !file_meta.file_type().is_file() || file_meta.len() > MAX_OAUTH_STATE_BYTES {
+            return;
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if file_meta.ino() != meta.ino() || file_meta.dev() != meta.dev() {
+                return;
+            }
+        }
+        let mut buf = Vec::new();
+        if file
+            .take(MAX_OAUTH_STATE_BYTES.saturating_add(1))
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            return;
+        }
+        if (buf.len() as u64) > MAX_OAUTH_STATE_BYTES {
+            return;
+        }
+        let Ok(parsed) = serde_json::from_slice::<PersistedOAuthState>(&buf) else {
+            return;
+        };
+        self.state = parsed;
+        self.loaded_mtime = file_meta.modified().ok().or(mtime);
+        self.prune_expired(chrono::Utc::now().timestamp_millis());
     }
 
-    /// Removes all expired access & refresh tokens, drops rotated refresh hashes
-    /// belonging to dead token families, and enforces hard upper bounds so
-    /// `oauth-state.json` and in-memory maps never grow unboundedly.
     pub(super) fn prune_expired(&mut self, now_ms: i64) -> bool {
         let before = (
+            self.state.clients.len(),
             self.state.access_tokens.len(),
             self.state.refresh_tokens.len(),
             self.state.rotated_refresh_hashes.len(),
@@ -151,7 +176,6 @@ impl OAuthStateStore {
             .refresh_tokens
             .retain(|_, rec| rec.expires_at_ms > now_ms);
 
-        // Retain rotated hashes only for families that still have a live refresh or access token.
         if !self.state.rotated_refresh_hashes.is_empty() {
             let active_families: BTreeSet<&str> = self
                 .state
@@ -168,6 +192,19 @@ impl OAuthStateStore {
             self.state
                 .rotated_refresh_hashes
                 .retain(|_, fam| active_families.contains(fam.as_str()));
+        }
+
+        while self.state.clients.len() > MAX_REGISTERED_CLIENTS {
+            let Some(oldest) = self
+                .state
+                .clients
+                .iter()
+                .min_by_key(|(_, rec)| rec.client_id_issued_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.state.clients.remove(&oldest);
         }
 
         while self.state.access_tokens.len() > MAX_ACCESS_TOKENS {
@@ -204,6 +241,7 @@ impl OAuthStateStore {
         }
 
         let after = (
+            self.state.clients.len(),
             self.state.access_tokens.len(),
             self.state.refresh_tokens.len(),
             self.state.rotated_refresh_hashes.len(),
@@ -216,7 +254,7 @@ impl OAuthStateStore {
         let serialized =
             serde_json::to_vec_pretty(&self.state).context("failed serializing OAuth state")?;
         write_file_0600(&self.file_path, &serialized)?;
-        self.loaded_mtime = std::fs::metadata(&self.file_path)
+        self.loaded_mtime = std::fs::symlink_metadata(&self.file_path)
             .ok()
             .and_then(|m| m.modified().ok());
         Ok(())
@@ -315,19 +353,23 @@ impl std::fmt::Debug for OAuthStateStore {
 mod debug_redaction_tests {
     use super::*;
 
-    #[test]
-    fn oauth_store_debug_redacts_secret_and_token_fields() {
-        let client = RegisteredClient {
-            client_id: "cid-1".to_string(),
+    fn sample_client(client_id: &str, issued_at: i64) -> RegisteredClient {
+        RegisteredClient {
+            client_id: client_id.to_string(),
             client_name: "Test".to_string(),
             redirect_uris: vec![],
             grant_types: vec![],
             response_types: vec![],
             token_endpoint_auth_method: "none".to_string(),
             scope: "mcp:tools".to_string(),
-            client_id_issued_at: 1,
+            client_id_issued_at: issued_at,
             client_secret_hash: Some("secret-hash-value".to_string()),
-        };
+        }
+    }
+
+    #[test]
+    fn oauth_store_debug_redacts_secret_and_token_fields() {
+        let client = sample_client("cid-1", 1);
         let dbg_client = format!("{client:?}");
         assert!(!dbg_client.contains("secret-hash-value"));
         assert!(dbg_client.contains("[REDACTED]"));
@@ -355,5 +397,88 @@ mod debug_redaction_tests {
         let dbg_state = format!("{state:?}");
         assert!(!dbg_state.contains("raw-access-token-secret"));
         assert!(!dbg_state.contains("fam-secret-1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_if_changed_rejects_symlink_fail_closed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target_path = dir.path().join("target-state.json");
+        let mut target_state = PersistedOAuthState {
+            version: 1,
+            ..Default::default()
+        };
+        target_state.clients.insert(
+            "symlink-client".to_string(),
+            sample_client("symlink-client", 100),
+        );
+        std::fs::write(&target_path, serde_json::to_vec(&target_state)?)?;
+
+        let link_path = dir.path().join("oauth-state.json");
+        std::os::unix::fs::symlink(&target_path, &link_path)?;
+
+        let mut store = OAuthStateStore::new(link_path);
+        assert!(store.state.clients.is_empty());
+        assert!(store.loaded_mtime.is_none());
+
+        store.state.clients.insert(
+            "existing-client".to_string(),
+            sample_client("existing-client", 200),
+        );
+        store.reload_if_changed();
+        assert!(store.state.clients.contains_key("existing-client"));
+        assert!(!store.state.clients.contains_key("symlink-client"));
+        assert!(store.loaded_mtime.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn reload_if_changed_rejects_oversized_state_file_fail_closed() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let state_path = dir.path().join("oauth-state.json");
+        let file = std::fs::File::create(&state_path)?;
+        file.set_len(MAX_OAUTH_STATE_BYTES + 1)?;
+
+        let mut store = OAuthStateStore::new(state_path);
+        assert!(store.state.clients.is_empty());
+        assert!(store.loaded_mtime.is_none());
+
+        store.state.clients.insert(
+            "existing-client".to_string(),
+            sample_client("existing-client", 300),
+        );
+        store.reload_if_changed();
+        assert!(store.state.clients.contains_key("existing-client"));
+        assert!(store.loaded_mtime.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn prune_expired_caps_registered_clients_and_evicts_oldest() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = OAuthStateStore::new(dir.path().join("oauth-state.json"));
+        let total = MAX_REGISTERED_CLIENTS + 5;
+        for i in 0..total {
+            let cid = format!("client-{i:04}");
+            store
+                .state
+                .clients
+                .insert(cid.clone(), sample_client(&cid, 1_000 + i as i64));
+        }
+
+        let changed = store.prune_expired(2_000_000);
+        assert!(changed);
+        assert_eq!(store.state.clients.len(), MAX_REGISTERED_CLIENTS);
+        for i in 0..5 {
+            assert!(!store.state.clients.contains_key(&format!("client-{i:04}")));
+        }
+        assert!(store.state.clients.contains_key("client-0005"));
+        assert!(
+            store
+                .state
+                .clients
+                .contains_key(&format!("client-{:04}", total - 1))
+        );
+        Ok(())
     }
 }
