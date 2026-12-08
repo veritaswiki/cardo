@@ -68,7 +68,6 @@ fn enforces_0700_dir_0600_db_and_persists_redacted_logs_and_metrics() {
         })
         .unwrap();
 
-    // Source prefix matching (`probe` matches `probe:edge-1`), case-insensitive + LIKE wildcard escape
     let logs = store
         .query_logs(
             &LogQuery {
@@ -85,7 +84,6 @@ fn enforces_0700_dir_0600_db_and_persists_redacted_logs_and_metrics() {
     assert!(!logs.entries[0].message.contains(&secret_token));
     assert!(logs.entries[0].message.contains("[REDACTED_TOKEN]"));
 
-    // Escaped LIKE: `%` and `_` are NOT wildcards
     let non_matching = store
         .query_logs(
             &LogQuery {
@@ -97,9 +95,8 @@ fn enforces_0700_dir_0600_db_and_persists_redacted_logs_and_metrics() {
         .unwrap();
     assert_eq!(non_matching.total_matched, 0);
 
-    // Pulses store local node_id and are searchable by req_id
     store
-        .insert_stream_event(
+        .insert_pulse(
             &StreamEvent {
                 ts: now,
                 req_id: "req-pulse-42".into(),
@@ -115,6 +112,7 @@ fn enforces_0700_dir_0600_db_and_persists_redacted_logs_and_metrics() {
                 redacted_summary: "POST /mcp/nmem/ro -> 200".into(),
             },
             Some("hub-local"),
+            None,
         )
         .unwrap();
     let pulse_hit = store
@@ -131,35 +129,19 @@ fn enforces_0700_dir_0600_db_and_persists_redacted_logs_and_metrics() {
     assert_eq!(pulse_hit.total_matched, 1);
     assert_eq!(pulse_hit.entries[0].node_id.as_deref(), Some("hub-local"));
 
-    // Config snapshot stack prevents infinite A <-> B rollback ping-pong
     store
         .record_config_snapshot("sha-a", "startup", None, "boot", "version: 1")
         .unwrap();
-    assert!(
-        store
-            .latest_previous_config_yaml("sha-a")
-            .unwrap()
-            .is_none()
-    );
     store
         .record_config_snapshot("sha-b", "apply_plan", Some("plan_1"), "v2", "version: 2")
         .unwrap();
-    assert_eq!(
-        store
-            .latest_previous_config_yaml("sha-b")
-            .unwrap()
-            .map(|(s, _)| s),
-        Some("sha-a".to_string())
-    );
     store
         .record_config_snapshot("sha-a", "rollback", None, "rb", "version: 1")
         .unwrap();
-    assert!(
-        store
-            .latest_previous_config_yaml("sha-a")
-            .unwrap()
-            .is_none()
-    );
+    let snapshots = store.recent_config_snapshots(10).unwrap();
+    assert_eq!(snapshots.len(), 3);
+    assert_eq!(snapshots[0].sha256, "sha-a");
+    assert_eq!(snapshots[0].action, "rollback");
 }
 
 #[test]
@@ -169,28 +151,23 @@ fn insert_pulses_batch_and_nocase_source_boundaries_and_loose_scan_work() {
     let now = Utc::now();
     let secret = ["sk", "-", "batchsecretvalue1234567890"].concat();
 
-    let make_ev = |idx: i64, source: &str, is_err: bool, msg: String| {
-        (
-            StreamEvent {
-                ts: now + Duration::milliseconds(idx),
-                req_id: format!("req-batch-{idx}"),
-                source: source.to_string(),
-                endpoint_id: Some("ep-1".to_string()),
-                kind: StreamKind::GatewayPulse,
-                severity: if is_err { Severity::Warn } else { Severity::Ok },
-                status: Some(if is_err { 403 } else { 200 }),
-                err_class: if is_err {
-                    ErrorClass::PolicyBlocked
-                } else {
-                    ErrorClass::None
-                },
-                ttft_ms: Some(1),
-                total_ms: Some(2),
-                bytes: Some(64),
-                redacted_summary: msg,
-            },
-            Some("hub-1".to_string()),
-        )
+    let make_ev = |idx: i64, source: &str, is_err: bool, msg: String| StreamEvent {
+        ts: now + Duration::milliseconds(idx),
+        req_id: format!("req-batch-{idx}"),
+        source: source.to_string(),
+        endpoint_id: Some("ep-1".to_string()),
+        kind: StreamKind::GatewayPulse,
+        severity: if is_err { Severity::Warn } else { Severity::Ok },
+        status: Some(if is_err { 403 } else { 200 }),
+        err_class: if is_err {
+            ErrorClass::PolicyBlocked
+        } else {
+            ErrorClass::None
+        },
+        ttft_ms: Some(1),
+        total_ms: Some(2),
+        bytes: Some(64),
+        redacted_summary: msg,
     };
 
     let batch = vec![
@@ -228,8 +205,18 @@ fn insert_pulses_batch_and_nocase_source_boundaries_and_loose_scan_work() {
         ),
     ];
 
-    assert_eq!(store.insert_pulses_batch(&[]).unwrap(), 0);
-    assert_eq!(store.insert_pulses_batch(&batch).unwrap(), 7);
+    assert_eq!(
+        store
+            .insert_pulses_batch_for_node(&[], Some("hub-1"))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .insert_pulses_batch_for_node(&batch, Some("hub-1"))
+            .unwrap(),
+        7
+    );
 
     let res = store
         .query_logs(
@@ -261,15 +248,12 @@ fn insert_pulses_batch_and_nocase_source_boundaries_and_loose_scan_work() {
     assert_eq!(lit_res.total_matched, 1);
     assert_eq!(lit_res.entries[0].source, "100%_src:sub");
 
-    // Verify zero-alloc stack timestamp formatter matches chrono RFC-3339 millis bit-for-bit.
     let mut ts_buf = [0u8; 24];
     assert_eq!(
         format_utc_ts_cow(now, &mut ts_buf).as_ref(),
         format_utc_ts(now)
     );
 
-    // Verify SQLite uses the partial `idx_stream_logs_err_ts` index (zero temp B-tree)
-    // for only_errors + source queries.
     let read_conn = store.lock_read_conn();
     let plan_lines: Vec<String> = read_conn
             .prepare(
@@ -301,7 +285,6 @@ fn v020_sqlite_database_upgrades_additively_with_workspace_isolation() {
     ensure_dir_0700(&data_dir).unwrap();
     let db_path = data_dir.join("cardo.db");
 
-    // Create a pre-v0.3.0 schema lacking `workspace_id` and all 8 multi-tenant tables.
     {
         let conn = Connection::open(&db_path).unwrap();
         conn.execute_batch(
@@ -385,7 +368,6 @@ fn v020_sqlite_database_upgrades_additively_with_workspace_isolation() {
         .unwrap();
     }
 
-    // Open with v0.3.0 KernelStore: must migrate cleanly without losing rows.
     let store = KernelStore::open(&data_dir, None, 7).unwrap();
     let default_logs = store
         .query_logs(
@@ -403,7 +385,6 @@ fn v020_sqlite_database_upgrades_additively_with_workspace_isolation() {
         Some("default")
     );
 
-    // Tenant workspace query MUST NOT see legacy default rows.
     let tenant_logs = store
         .query_logs(
             &LogQuery {
@@ -416,7 +397,6 @@ fn v020_sqlite_database_upgrades_additively_with_workspace_isolation() {
     assert_eq!(tenant_logs.total_matched, 0);
     assert!(tenant_logs.available_sources.is_empty());
 
-    // Legacy heartbeat defaults to 'default' workspace and is invisible to other workspaces.
     assert_eq!(store.list_heartbeats(Some("default")).unwrap().len(), 1);
     assert!(
         store
@@ -425,7 +405,6 @@ fn v020_sqlite_database_upgrades_additively_with_workspace_isolation() {
             .is_empty()
     );
 
-    // Tenant pulse insert stays isolated to its workspace.
     store
         .insert_pulse(
             &StreamEvent {

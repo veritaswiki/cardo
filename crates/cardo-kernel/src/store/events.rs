@@ -1,5 +1,3 @@
-//! Unified stream log, gateway pulse, probe batch, and config snapshot CRUD.
-
 use super::{
     ConfigAuditRow, KernelStore, MAX_STORE_QUERY_LIMIT, clamp_store_limit, escape_like_pattern,
     format_utc_ts, format_utc_ts_cow, normalize_workspace_id, parse_utc_ts,
@@ -88,8 +86,6 @@ impl KernelStore {
         Ok(id)
     }
 
-    /// Persists a batch of `StreamEvent` pulses in ONE `BEGIN IMMEDIATE ... COMMIT`
-    /// SQLite transaction using a cached prepared statement for 50x–150x throughput.
     pub fn insert_pulses_batch(&self, events: &[(StreamEvent, Option<String>)]) -> Result<usize> {
         if events.is_empty() {
             return Ok(0);
@@ -130,8 +126,6 @@ impl KernelStore {
         Ok(count)
     }
 
-    /// Same-node batched pulse persistence avoiding per-event `node_id` clones in
-    /// the Yin-plane pulse consumer, preserving per-event `workspace_id` isolation.
     pub fn insert_pulses_batch_for_node(
         &self,
         events: &[StreamEvent],
@@ -142,8 +136,6 @@ impl KernelStore {
         self.insert_pulses_batch_for_node_with_workspace(&wrapped, node_id)
     }
 
-    /// Same-node batched pulse persistence tagging every `StreamEvent` with its
-    /// workspace (`'default'` when `None`).
     pub fn insert_pulses_batch_for_node_with_workspace(
         &self,
         events: &[(StreamEvent, Option<String>)],
@@ -360,7 +352,6 @@ impl KernelStore {
             .filter_map(std::result::Result::ok)
             .collect::<Vec<_>>();
 
-        // Strictly isolate `available_sources` to the queried workspace when `workspace_id` is set.
         let available_sources: Vec<String> = if let Some(ws) = ws_filter {
             let mut src_stmt = conn.prepare_cached(
                 "SELECT DISTINCT source FROM stream_logs
@@ -374,7 +365,6 @@ impl KernelStore {
                 .into_iter()
                 .collect()
         } else {
-            // Loose index skip-scan via `idx_stream_logs_source` (O(K log N) B-tree seeks instead of full scan).
             let mut src_stmt = conn.prepare_cached(
                 "WITH RECURSIVE distinct_sources(s) AS (
                      SELECT MIN(source) FROM stream_logs
@@ -489,48 +479,6 @@ impl KernelStore {
             ],
         )?;
         Ok(())
-    }
-
-    /// Returns the latest unconsumed previous configuration snapshot for rollback,
-    /// maintaining stack semantics across `rollback` audit entries to eliminate
-    /// infinite `A <-> B` rollback ping-pong.
-    pub fn latest_previous_config_yaml(
-        &self,
-        current_sha256: &str,
-    ) -> Result<Option<(String, String)>> {
-        let conn = self.lock_read_conn();
-        let mut stmt = conn.prepare_cached(
-            "SELECT sha256, action, yaml_content
-             FROM config_snapshots
-             ORDER BY id ASC",
-        )?;
-        let mut stack: Vec<(String, String)> = Vec::new();
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-            ))
-        })?;
-        for row in rows.flatten() {
-            let (sha, action, yaml) = row;
-            if action == "rollback" {
-                if stack.len() > 1 {
-                    stack.pop();
-                }
-                if stack.last().map(|(s, _)| s.as_str()) != Some(sha.as_str()) {
-                    stack.clear();
-                    stack.push((sha, yaml));
-                }
-            } else if stack.last().map(|(s, _)| s.as_str()) != Some(sha.as_str()) {
-                stack.push((sha, yaml));
-            }
-        }
-        if stack.len() >= 2 && stack.last().map(|(s, _)| s.as_str()) == Some(current_sha256) {
-            Ok(Some(stack[stack.len() - 2].clone()))
-        } else {
-            Ok(None)
-        }
     }
 
     pub fn recent_config_snapshots(&self, limit: usize) -> Result<Vec<ConfigAuditRow>> {

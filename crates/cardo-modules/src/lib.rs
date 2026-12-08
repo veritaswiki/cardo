@@ -1,11 +1,3 @@
-//! `cardo-modules` — Dual-slot hot-swappable `ModuleRegistry`, default Deny-All
-//! capability sandbox guard, and production Bagua 8-slot implementations for
-//! Cardo v0.1.0.
-//!
-//! Preserves the frozen Wave 1 public facade (`SlotEntry`, `InflightGuard`,
-//! `DualSlot`, `ModuleRegistry`, `CardoModules`, `build_default_modules`) so
-//! `cardo-kernel` links seamlessly with zero API drift.
-
 pub mod ai_pipe;
 pub mod control_mcp;
 pub mod identity;
@@ -16,7 +8,6 @@ pub mod portal;
 pub mod registry;
 pub mod sandbox;
 pub mod snippets;
-pub mod spi;
 pub mod vault_ref;
 
 pub use crate::ai_pipe::DefaultAiPipe;
@@ -40,10 +31,6 @@ use cardo_core::module::{Capability, ModuleManifest, SlotKind, VaultRefSlot};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Builds the production 8-slot Bagua module registry for `config` and `data_dir`.
-///
-/// Lazy disk invariant: this constructor performs zero writes to `data_dir`;
-/// state files and `0600` backups are created only when mutating operations run.
 pub fn build_default_modules(config: &CardoConfig, data_dir: PathBuf) -> Result<CardoModules> {
     let id_manifest = builtin_manifest(
         "cardo.builtin.identity",
@@ -226,7 +213,6 @@ mod tests {
         }
         assert_eq!(mods.registry().identity.inflight_count(), 0);
 
-        // Verify signed stage_verified -> commit_staged -> rollback flow
         let (sk, pk_hex) = generate_ed25519_keypair();
         let mut next_manifest = mods.registry().portal.active_manifest();
         next_manifest.version = "0.2.0".to_string();
@@ -259,14 +245,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mods = build_default_modules(&cfg, dir.path().to_path_buf()).unwrap();
 
-        // Ingress route lookup
         let route = mods
             .ingress()
             .resolve_route(Some("mem.cardo.example"), "/mcp/nmem/ro")
             .unwrap();
         assert_eq!(route.id, "mem-primary");
 
-        // AiPipe request inspection + pulse into Ledger
         let hdrs = BTreeMap::from([("X-Nmem-Space-Protocol".to_string(), "exact-v1".to_string())]);
         let blocked = mods.ai_pipe().inspect_mcp_request(
             "nmem-ro",
@@ -313,7 +297,6 @@ mod tests {
             .unwrap();
         assert_eq!(logs.total_matched, 1);
 
-        // Portal HubSnapshot + Mesh NetworkSnapshot + ControlMcp status
         let hub = mods
             .portal()
             .build_hub_snapshot(
@@ -376,7 +359,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mods = build_default_modules(&cfg, dir.path().to_path_buf()).unwrap();
 
-        // Before vault_ref hot-swap, custom marker is NOT redacted by LedgerSlot.
         mods.ledger()
             .record_pulse(StreamEvent {
                 ts: Utc::now(),
@@ -407,7 +389,6 @@ mod tests {
                 .contains("CUSTOM_VAULT_HOTSWAP_9911")
         );
 
-        // Hot-swap ONLY `registry.vault_ref` with a new VaultConfig adding an extra redact pattern.
         let (sk, pk_hex) = generate_ed25519_keypair();
         let mut next_manifest = mods.registry().vault_ref.active_manifest();
         next_manifest.version = "0.2.0".to_string();
@@ -427,8 +408,6 @@ mod tests {
             .unwrap();
         let _ = mods.registry().vault_ref.commit_staged().unwrap();
 
-        // Immediately after vault_ref hot-swap (WITHOUT rebuilding LedgerSlot!), LedgerSlot
-        // automatically redacts via the newly swapped VaultRefSlot!
         mods.ledger()
             .record_pulse(StreamEvent {
                 ts: Utc::now(),
