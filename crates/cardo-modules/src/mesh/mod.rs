@@ -1,8 +1,3 @@
-//! 巽 (`MeshSlot`) — Local host telemetry collection (`cardo_core::telemetry`),
-//! Tailscale status & `tailscale serve status --json` exposure truth via
-//! `cardo_core::exec::run_cmd`, edge `ProbeHeartbeat` store with staleness
-//! detection, and `NetworkSnapshot` assembly.
-
 mod slot_impl;
 mod tailscale;
 #[cfg(test)]
@@ -33,6 +28,12 @@ use serde_json::Value;
 #[cfg_attr(target_os = "android", allow(unused_imports))]
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Mutex, RwLock};
+#[cfg_attr(target_os = "android", allow(unused_imports))]
+use tokio::sync::Semaphore;
+
+pub const MAX_TRACKED_PROBE_HEARTBEATS: usize = 256;
+pub const MAX_PROBE_NODE_ID_BYTES: usize = 128;
+pub const MAX_CONCURRENT_UNIT_INSPECTIONS: usize = 8;
 
 #[derive(Debug, Clone)]
 pub(super) struct StoredHeartbeat {
@@ -40,7 +41,10 @@ pub(super) struct StoredHeartbeat {
     pub(super) received_at: DateTime<Utc>,
 }
 
-pub use tailscale::{TailscalePeerInfo, parse_tailscale_serve_exposures, parse_tailscale_status};
+pub use tailscale::{
+    MAX_TAILSCALE_EXPOSURES, MAX_TAILSCALE_PEERS, TailscalePeerInfo,
+    parse_tailscale_serve_exposures, parse_tailscale_status,
+};
 
 pub struct DefaultMesh {
     pub(super) manifest: ModuleManifest,
@@ -63,21 +67,44 @@ impl DefaultMesh {
         }
     }
 
-    /// Inserts a heartbeat with an explicit `received_at` timestamp (useful for
-    /// deterministic staleness tests).
     pub fn ingest_probe_heartbeat_at(
         &self,
         heartbeat: ProbeHeartbeat,
         received_at: DateTime<Utc>,
     ) -> Result<()> {
+        if heartbeat.node_id.bytes().any(|b| b.is_ascii_control()) {
+            bail!("probe heartbeat node_id must not contain ASCII control characters");
+        }
         let node_id = heartbeat.node_id.trim();
         if node_id.is_empty() {
             bail!("probe heartbeat node_id must not be empty");
+        }
+        if node_id.len() > MAX_PROBE_NODE_ID_BYTES {
+            bail!(
+                "probe heartbeat node_id exceeds maximum length of {MAX_PROBE_NODE_ID_BYTES} bytes"
+            );
         }
         let mut store = self
             .heartbeats
             .write()
             .map_err(|_| anyhow::anyhow!("mesh heartbeat lock poisoned"))?;
+        if !store.contains_key(node_id) {
+            while store.len() >= MAX_TRACKED_PROBE_HEARTBEATS {
+                let Some(evict_key) = store
+                    .iter()
+                    .min_by(|(key_a, val_a), (key_b, val_b)| {
+                        val_a
+                            .received_at
+                            .cmp(&val_b.received_at)
+                            .then_with(|| key_a.cmp(key_b))
+                    })
+                    .map(|(k, _)| k.clone())
+                else {
+                    break;
+                };
+                store.remove(&evict_key);
+            }
+        }
         store.insert(
             node_id.to_string(),
             StoredHeartbeat {
@@ -145,18 +172,19 @@ impl DefaultMesh {
                 .filter(|v| !v.trim().is_empty())
                 .map(|dir| HashMap::from([("XDG_RUNTIME_DIR".to_string(), dir)]));
 
+            let semaphore = Semaphore::new(MAX_CONCURRENT_UNIT_INSPECTIONS);
             let sys_futs = self
                 .config
                 .system_units
                 .iter()
                 .filter(|u| is_valid_unit_name(u))
-                .map(|u| inspect_systemd_unit(u, false, None));
+                .map(|u| inspect_systemd_unit(&semaphore, u, false, None));
             let usr_futs = self
                 .config
                 .user_units
                 .iter()
                 .filter(|u| is_valid_unit_name(u))
-                .map(|u| inspect_systemd_unit(u, true, user_env.as_ref()));
+                .map(|u| inspect_systemd_unit(&semaphore, u, true, user_env.as_ref()));
 
             let (sys_svcs, usr_svcs) = tokio::join!(join_all(sys_futs), join_all(usr_futs));
             let mut out = Vec::with_capacity(sys_svcs.len() + usr_svcs.len());
@@ -218,10 +246,26 @@ impl DefaultMesh {
 
 #[cfg_attr(target_os = "android", allow(dead_code))]
 async fn inspect_systemd_unit(
+    semaphore: &Semaphore,
     unit: &str,
     user: bool,
     envs: Option<&HashMap<String, String>>,
 ) -> ServiceUnitStatus {
+    let Ok(_permit) = semaphore.acquire().await else {
+        return ServiceUnitStatus {
+            name: strip_service_suffix(unit).to_string(),
+            scope: if user {
+                "user".to_string()
+            } else {
+                "system".to_string()
+            },
+            active: false,
+            state: "unknown".to_string(),
+            memory_mib: None,
+            latency_ms: None,
+        };
+    };
+
     let args: Vec<&str> = if user {
         vec![
             "--user",

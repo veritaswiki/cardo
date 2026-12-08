@@ -111,7 +111,6 @@ impl MeshSlot for DefaultMesh {
         let mut nodes = vec![local_node];
         let mut seen_ids: HashSet<String> = HashSet::from([self.config.node_id.clone()]);
 
-        // Add edge nodes that have sent ProbeHeartbeats (with staleness check).
         let stored_hbs: Vec<StoredHeartbeat> = self
             .heartbeats
             .read()
@@ -166,7 +165,6 @@ impl MeshSlot for DefaultMesh {
             });
         }
 
-        // Add configured inventory nodes not yet reporting via probe.
         for inv in &self.config.nodes {
             if seen_ids.contains(&inv.id) {
                 continue;
