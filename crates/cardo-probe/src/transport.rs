@@ -135,6 +135,8 @@ pub async fn push_probe_cycle(
 mod tests {
     use super::*;
     use cardo_core::crypto::write_file_0600;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -187,5 +189,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status, reqwest::StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn probe_http_client_does_not_follow_302_redirects() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let redirected_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&redirected_hits);
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 4096];
+                let n = stream.read(&mut req_buf).await.unwrap_or(0);
+                let req_text = String::from_utf8_lossy(req_buf.get(..n).unwrap_or_default());
+                let resp = if req_text.contains(" /redirected ") {
+                    hits_clone.fetch_add(1, Ordering::SeqCst);
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        .to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let client = build_probe_http_client(None).unwrap();
+        let url = format!("http://{addr}/api/probe/heartbeat");
+        let payload = serde_json::json!({"ping": true});
+        let status = send_signed_json(&client, &url, "node-01", "test-secret", &payload)
+            .await
+            .unwrap();
+        assert_eq!(status, reqwest::StatusCode::FOUND);
+        assert_eq!(redirected_hits.load(Ordering::SeqCst), 0);
     }
 }
