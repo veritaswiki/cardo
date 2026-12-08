@@ -1,14 +1,5 @@
-//! 兑 (`ControlMcpSlot`) — Streamable HTTP JSON-RPC 2.0 server for `/cardo/mcp`
-//! implementing strict 3-tier AI ops guardrails:
-//! - L1 Read-Only: `cardo_status`, `cardo_routes_list`, `cardo_logs_query`,
-//!   `cardo_diagnose_pulse`, `cardo_generate_client_config`, `cardo_modules_list`
-//! - L2 Preview (Zero Mutation): `cardo_plan_config` (`{ proposed_yaml }`)
-//! - L3 Controlled Apply & Rollback: `cardo_apply_plan` (`{ plan_id }`),
-//!   `cardo_rollback` (with `0700` backup dir, `0600` timestamped YAML snapshots,
-//!   and automatic backup retention pruning).
-
 use crate::snippets::{AiPipeSnippetContext, generate_client_snippets};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use cardo_core::CARDO_VERSION;
 use cardo_core::config::{CardoConfig, ConfigDiff, ControlMcpConfig};
 use cardo_core::crypto::{ensure_dir_0700, write_file_0600};
@@ -22,12 +13,15 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use tokio::io::AsyncReadExt;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_STORED_PLANS: usize = 64;
 const MAX_PROPOSED_YAML_BYTES: usize = 512 * 1024;
+const MAX_CONTROL_MCP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const PLANS_STATE_FILENAME: &str = "control-plans.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,7 +64,6 @@ impl StoredPlan {
     }
 }
 
-/// Builtin 兑 (`ControlMcpSlot`) implementation.
 pub struct DefaultControlMcp {
     manifest: ModuleManifest,
     guard: CapabilityGuard,
@@ -378,16 +371,95 @@ fn parse_persisted_plans(raw: &str) -> BTreeMap<String, StoredPlan> {
     map
 }
 
+fn read_regular_text_bounded_sync(path: &Path, max_bytes: u64) -> Result<String> {
+    let link_meta = std::fs::symlink_metadata(path); // ASYNC-SYNC-OK: sync constructor/finalize_plan
+    let link_meta = link_meta.with_context(|| format!("failed stating file {}", path.display()))?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        bail!("refusing non-regular or symlink file: {}", path.display());
+    }
+    let file = std::fs::File::open(path); // ASYNC-SYNC-OK: sync constructor/finalize_plan
+    let file = file.with_context(|| format!("failed opening file {}", path.display()))?;
+    let opened_meta = file
+        .metadata()
+        .with_context(|| format!("failed reading metadata for {}", path.display()))?;
+    if !opened_meta.file_type().is_file() {
+        bail!("refusing non-regular opened file: {}", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if link_meta.dev() != opened_meta.dev() || link_meta.ino() != opened_meta.ino() {
+            bail!(
+                "file identity changed during open (TOCTOU detected): {}",
+                path.display()
+            );
+        }
+    }
+    let mut buf = Vec::new();
+    std::io::Read::take(file, max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed reading file {}", path.display()))?;
+    if (buf.len() as u64) > max_bytes {
+        bail!(
+            "file exceeds maximum allowed size ({} bytes): {}",
+            max_bytes,
+            path.display()
+        );
+    }
+    String::from_utf8(buf).with_context(|| format!("file is not valid UTF-8: {}", path.display()))
+}
+
+pub(super) async fn read_regular_text_bounded_async(path: &Path, max_bytes: u64) -> Result<String> {
+    let link_meta = tokio::fs::symlink_metadata(path)
+        .await
+        .with_context(|| format!("failed stating file {}", path.display()))?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        bail!("refusing non-regular or symlink file: {}", path.display());
+    }
+    let file = tokio::fs::File::open(path)
+        .await
+        .with_context(|| format!("failed opening file {}", path.display()))?;
+    let opened_meta = file
+        .metadata()
+        .await
+        .with_context(|| format!("failed reading metadata for {}", path.display()))?;
+    if !opened_meta.file_type().is_file() {
+        bail!("refusing non-regular opened file: {}", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if link_meta.dev() != opened_meta.dev() || link_meta.ino() != opened_meta.ino() {
+            bail!(
+                "file identity changed during open (TOCTOU detected): {}",
+                path.display()
+            );
+        }
+    }
+    let mut buf = Vec::new();
+    tokio::io::AsyncReadExt::take(file, max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .await
+        .with_context(|| format!("failed reading file {}", path.display()))?;
+    if (buf.len() as u64) > max_bytes {
+        bail!(
+            "file exceeds maximum allowed size ({} bytes): {}",
+            max_bytes,
+            path.display()
+        );
+    }
+    String::from_utf8(buf).with_context(|| format!("file is not valid UTF-8: {}", path.display()))
+}
+
 fn load_persisted_plans(path: &Path) -> BTreeMap<String, StoredPlan> {
-    let raw = std::fs::read_to_string(path); // ASYNC-SYNC-OK: sync constructor/finalize_plan
-    let Ok(raw) = raw else {
+    let Ok(raw) = read_regular_text_bounded_sync(path, MAX_CONTROL_MCP_FILE_BYTES) else {
         return BTreeMap::new();
     };
     parse_persisted_plans(&raw)
 }
 
 async fn load_persisted_plans_async(path: &Path) -> BTreeMap<String, StoredPlan> {
-    let Ok(raw) = tokio::fs::read_to_string(path).await else {
+    let Ok(raw) = read_regular_text_bounded_async(path, MAX_CONTROL_MCP_FILE_BYTES).await else {
         return BTreeMap::new();
     };
     parse_persisted_plans(&raw)
