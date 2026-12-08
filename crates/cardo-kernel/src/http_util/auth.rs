@@ -4,7 +4,7 @@ use super::{
 };
 use crate::state::{KernelState, RuntimeState};
 use crate::store::{SessionAuthRecord, UserRow};
-use crate::tenant::OperatorTokenEntry;
+use crate::tenant::{OperatorTokenEntry, is_canonical_pat_scope};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::Response;
 use cardo_core::config::AuthSchemeRequirement;
@@ -163,7 +163,7 @@ pub async fn require_caller_auth(
                 ));
             };
             if let Some(scope) = required_pat_scope
-                && !entry.has_scope(scope)
+                && (!is_canonical_pat_scope(scope) || !entry.has_scope(scope))
             {
                 return Err(api_err(
                     rt,

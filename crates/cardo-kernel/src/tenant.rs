@@ -1,6 +1,3 @@
-//! Lock-free single-operator scoped PAT table (`ArcSwap<OperatorTokenTable>`)
-//! and bounded login rate-limiter.
-
 use crate::store::ActiveOperatorTokenRow;
 use cardo_core::config::path_matches_prefix;
 use cardo_core::crypto::hash_token_sha256_hex;
@@ -9,7 +6,50 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// Lock-free PAT lookup entry held inside `ArcSwap<OperatorTokenTable>`.
+pub const CANONICAL_PAT_SCOPES: &[&str] = &[
+    "admin:read",
+    "logs:read",
+    "control:read",
+    "control:plan",
+    "control:apply",
+    "mcp:read",
+    "mcp:invoke",
+    "models:invoke",
+    "*",
+];
+
+pub fn is_canonical_pat_scope(scope: &str) -> bool {
+    CANONICAL_PAT_SCOPES
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(scope))
+}
+
+pub fn normalize_pat_scopes(scopes: Vec<String>) -> Result<Vec<String>, String> {
+    let mut normalized = Vec::new();
+    for raw in scopes {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(&canonical) = CANONICAL_PAT_SCOPES
+            .iter()
+            .find(|allowed| allowed.eq_ignore_ascii_case(trimmed))
+        else {
+            return Err(format!(
+                "unsupported token scope '{trimmed}'; allowed scopes: {}",
+                CANONICAL_PAT_SCOPES.join(", ")
+            ));
+        };
+        if !normalized.iter().any(|existing| existing == canonical) {
+            normalized.push(canonical.to_string());
+        }
+    }
+    if normalized.is_empty() {
+        return Err("at least one token scope is required".to_string());
+    }
+    Ok(normalized)
+}
+
 #[derive(Debug, Clone)]
 pub struct OperatorTokenEntry {
     pub token_id: String,
@@ -35,34 +75,30 @@ impl OperatorTokenEntry {
     }
 
     pub fn has_scope(&self, scope: &str) -> bool {
+        if !is_canonical_pat_scope(scope) {
+            return false;
+        }
         self.scopes
             .iter()
-            .any(|s| s == "*" || s.eq_ignore_ascii_case(scope))
+            .any(|s| is_canonical_pat_scope(s) && (s == "*" || s.eq_ignore_ascii_case(scope)))
     }
 
     pub fn permits_mcp(&self) -> bool {
-        if self.scopes.is_empty() {
-            return false;
-        }
         self.scopes.iter().any(|s| {
-            let low = s.to_ascii_lowercase();
-            low == "*" || low.starts_with("mcp:")
+            is_canonical_pat_scope(s)
+                && (s == "*"
+                    || s.eq_ignore_ascii_case("mcp:read")
+                    || s.eq_ignore_ascii_case("mcp:invoke"))
         })
     }
 
     pub fn permits_models(&self) -> bool {
-        if self.scopes.is_empty() {
-            return false;
-        }
         self.scopes.iter().any(|s| {
-            let low = s.to_ascii_lowercase();
-            low == "*" || low.starts_with("models:")
+            is_canonical_pat_scope(s) && (s == "*" || s.eq_ignore_ascii_case("models:invoke"))
         })
     }
 }
 
-/// Immutable Yang-plane operator PAT table atomically swapped whenever scoped
-/// operator tokens are created or revoked.
 #[derive(Default)]
 pub struct OperatorTokenTable {
     pub tokens_by_hash: HashMap<String, OperatorTokenEntry>,
@@ -101,7 +137,6 @@ impl OperatorTokenTable {
     }
 }
 
-/// Bounded in-memory login failure rate limiter (`max_failures` within `window`).
 pub struct LoginRateLimiter {
     max_failures: usize,
     window: Duration,
