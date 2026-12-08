@@ -12,6 +12,8 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 const MAX_TAIL_BYTES_PER_TICK: usize = 64 * 1024;
 const MAX_LINES_PER_FILE_PER_TICK: usize = 200;
 const MAX_STAGED_LOG_RECORDS: usize = 1_000;
+const MAX_LOG_LINE_BYTES: usize = 4096;
+const TRUNCATED_SUFFIX: &str = "...[truncated]";
 
 #[derive(Debug, Clone)]
 pub struct LogFileSpec {
@@ -102,11 +104,12 @@ impl IncrementalLogTailer {
                 for line in lines {
                     let clean = redact_text(&line);
                     let severity = Severity::infer_from_log_line(&clean);
+                    let message = truncate_log_message(&clean, MAX_LOG_LINE_BYTES);
                     records.push(ProbeLogRecord {
                         ts: Utc::now(),
                         service: spec.service.clone(),
                         severity,
-                        message: clean,
+                        message,
                     });
                 }
             }
@@ -152,7 +155,10 @@ impl IncrementalLogTailer {
         path: &Path,
         max_lines: usize,
     ) -> Result<(Vec<String>, FileCursor)> {
-        let meta = tokio::fs::metadata(path).await?;
+        let meta = tokio::fs::symlink_metadata(path).await?;
+        if !meta.file_type().is_file() {
+            bail!("refusing to tail non-regular file");
+        }
         let file_len = meta.len();
         #[cfg(unix)]
         let inode = {
@@ -171,8 +177,21 @@ impl IncrementalLogTailer {
             return Ok((Vec::new(), cursor));
         }
 
-        let to_read = (file_len - cursor.offset).min(MAX_TAIL_BYTES_PER_TICK as u64) as usize;
+        let to_read = file_len
+            .saturating_sub(cursor.offset)
+            .min(MAX_TAIL_BYTES_PER_TICK as u64) as usize;
         let mut file = File::open(path).await?;
+        let fmeta = file.metadata().await?;
+        if !fmeta.is_file() {
+            bail!("opened log target is not a regular file");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if fmeta.ino() != meta.ino() {
+                bail!("log target inode changed during open");
+            }
+        }
         file.seek(SeekFrom::Start(cursor.offset)).await?;
         let mut buf = vec![0u8; to_read];
         let mut total_read = 0usize;
@@ -274,11 +293,13 @@ impl IncrementalLogTailer {
                     break;
                 }
                 let clean = redact_text(line);
+                let severity = Severity::infer_from_log_line(&clean);
+                let message = truncate_log_message(&clean, MAX_LOG_LINE_BYTES);
                 records.push(ProbeLogRecord {
                     ts: Utc::now(),
                     service: unit.clone(),
-                    severity: Severity::infer_from_log_line(&clean),
-                    message: clean,
+                    severity,
+                    message,
                 });
             }
             if truncated {
@@ -295,6 +316,30 @@ impl IncrementalLogTailer {
     }
 }
 
+fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
+    let mut idx = max_bytes.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn truncate_log_message(msg: &str, max_bytes: usize) -> String {
+    if msg.len() <= max_bytes {
+        return msg.to_string();
+    }
+    if max_bytes <= TRUNCATED_SUFFIX.len() {
+        let cut = floor_char_boundary(msg, max_bytes);
+        return msg.get(..cut).unwrap_or_default().to_string();
+    }
+    let prefix_budget = max_bytes.saturating_sub(TRUNCATED_SUFFIX.len());
+    let cut = floor_char_boundary(msg, prefix_budget);
+    let mut out = String::with_capacity(cut.saturating_add(TRUNCATED_SUFFIX.len()));
+    out.push_str(msg.get(..cut).unwrap_or_default());
+    out.push_str(TRUNCATED_SUFFIX);
+    out
+}
+
 fn utf8_floor_boundary(buf: &[u8]) -> usize {
     match std::str::from_utf8(buf) {
         Ok(_) => buf.len(),
@@ -304,12 +349,20 @@ fn utf8_floor_boundary(buf: &[u8]) -> usize {
             } else {
                 let mut end = buf.len();
                 let mut back = 0usize;
-                while end > 0 && back < 3 && (buf[end - 1] & 0b1100_0000) == 0b1000_0000 {
+                while end > 0
+                    && back < 3
+                    && buf
+                        .get(end.saturating_sub(1))
+                        .copied()
+                        .is_some_and(|b| (b & 0b1100_0000) == 0b1000_0000)
+                {
                     end -= 1;
                     back += 1;
                 }
-                if end > 0 && (buf[end - 1] & 0b1100_0000) == 0b1100_0000 {
-                    let lead = buf[end - 1];
+                if end > 0
+                    && let Some(lead) = buf.get(end.saturating_sub(1)).copied()
+                    && (lead & 0b1100_0000) == 0b1100_0000
+                {
                     let expected_len = if lead & 0b1111_1000 == 0b1111_0000 {
                         4
                     } else if lead & 0b1111_0000 == 0b1110_0000 {
@@ -319,7 +372,7 @@ fn utf8_floor_boundary(buf: &[u8]) -> usize {
                     } else {
                         1
                     };
-                    if buf.len() - (end - 1) < expected_len {
+                    if buf.len().saturating_sub(end.saturating_sub(1)) < expected_len {
                         end -= 1;
                     } else {
                         return buf.len();
@@ -546,5 +599,43 @@ mod tests {
         assert_eq!(b2.len(), 2);
         assert_eq!(b2[0].message, "INFO post-rotation-line-one");
         assert_eq!(b2[1].message, "INFO post-rotation-line-two");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn poll_files_rejects_symlink_targets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret_target = tmp.path().join("secret.log");
+        let symlink_path = tmp.path().join("alias.log");
+        std::fs::write(&secret_target, "ERROR sensitive-target-content\n").unwrap();
+        std::os::unix::fs::symlink(&secret_target, &symlink_path).unwrap();
+
+        let specs = vec![LogFileSpec::parse(&format!("sym:{}", symlink_path.display())).unwrap()];
+        let mut tailer = IncrementalLogTailer::new();
+        let records = tailer.poll_files(&specs).await;
+        assert!(records.is_empty());
+    }
+
+    #[tokio::test]
+    async fn oversized_multibyte_log_line_is_truncated_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("oversized.log");
+        let body = format!("WARN {}\n", "汉🦀".repeat(1200));
+        assert!(body.len() > MAX_LOG_LINE_BYTES);
+        std::fs::write(&log_path, body).unwrap();
+
+        let specs = vec![LogFileSpec::parse(&format!("over:{}", log_path.display())).unwrap()];
+        let mut tailer = IncrementalLogTailer::new();
+        let records = tailer.poll_files(&specs).await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].severity, Severity::Warn);
+        assert!(records[0].message.len() <= MAX_LOG_LINE_BYTES);
+        assert!(records[0].message.ends_with(TRUNCATED_SUFFIX));
+        assert!(std::str::from_utf8(records[0].message.as_bytes()).is_ok());
+
+        assert_eq!(truncate_log_message("short", 16), "short");
+        let tiny = truncate_log_message("中文日志消息", 5);
+        assert!(tiny.len() <= 5);
+        assert_eq!(tiny, "中");
     }
 }
