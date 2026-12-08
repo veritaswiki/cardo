@@ -15,6 +15,7 @@ use axum::response::Response;
 use bytes::Bytes;
 use cardo_core::config::{OutboundLane, classify_outbound_lane};
 use cardo_core::model::{ErrorClass, Severity, StreamKind};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -27,6 +28,7 @@ pub const MAX_SSE_FRAME_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const DROP_REQUEST_HEADERS: &[&str] = &[
     "authorization",
     "cookie",
+    "x-cardo-session",
     "host",
     "connection",
     "keep-alive",
@@ -140,10 +142,27 @@ pub(super) fn starts_with_ascii_ci(haystack: &str, prefix_lower: &str) -> bool {
         .is_some_and(|w| w.eq_ignore_ascii_case(prefix_lower.as_bytes()))
 }
 
+pub(super) fn collect_connection_hop_headers(headers: &HeaderMap) -> BTreeSet<String> {
+    let mut hops = BTreeSet::new();
+    for val in headers.get_all(header::CONNECTION) {
+        if let Ok(text) = val.to_str() {
+            for token in text.split(',') {
+                let trimmed = token.trim();
+                if !trimmed.is_empty() {
+                    hops.insert(trimmed.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    hops
+}
+
 pub(super) fn copy_safe_response_headers(src: &HeaderMap) -> HeaderMap {
+    let dynamic_hops = collect_connection_hop_headers(src);
     let mut out = HeaderMap::with_capacity(src.len());
     for (name, val) in src {
-        if DROP_RESPONSE_HEADERS.contains(&name.as_str()) {
+        let name_str = name.as_str();
+        if DROP_RESPONSE_HEADERS.contains(&name_str) || dynamic_hops.contains(name_str) {
             continue;
         }
         out.append(name.clone(), val.clone());
@@ -160,6 +179,9 @@ async fn read_reqwest_body_bounded(
     mut resp: reqwest::Response,
     max_bytes: usize,
 ) -> anyhow::Result<Vec<u8>> {
+    if resp.content_length().is_some_and(|n| n > max_bytes as u64) {
+        anyhow::bail!("upstream response content-length exceeded max limit");
+    }
     let hint = resp
         .content_length()
         .map(|n| (n as usize).min(max_bytes).min(1024 * 1024))
@@ -366,4 +388,80 @@ pub(super) fn stream_sse_response(spec: SseStreamSpec) -> Response {
     *response.status_mut() = status;
     *response.headers_mut() = out_headers;
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_request_headers_blocks_cardo_session_token() {
+        assert!(DROP_REQUEST_HEADERS.contains(&"x-cardo-session"));
+        assert!(DROP_REQUEST_HEADERS.contains(&"authorization"));
+        assert!(DROP_REQUEST_HEADERS.contains(&"cookie"));
+    }
+
+    #[test]
+    fn collect_connection_hop_headers_normalizes_multiline_values() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::CONNECTION,
+            HeaderValue::from_static(" X-Internal-Hop , , Keep-Alive "),
+        );
+        headers.append(
+            header::CONNECTION,
+            HeaderValue::from_static("X-Proxy-Trace, x-internal-hop"),
+        );
+
+        let hops = collect_connection_hop_headers(&headers);
+        let expected = BTreeSet::from([
+            "keep-alive".to_string(),
+            "x-internal-hop".to_string(),
+            "x-proxy-trace".to_string(),
+        ]);
+        assert_eq!(hops, expected);
+    }
+
+    #[test]
+    fn copy_safe_response_headers_strips_static_set_cookie_and_dynamic_hops() {
+        let mut src = HeaderMap::new();
+        src.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("x-internal-hop, keep-alive"),
+        );
+        src.insert(
+            HeaderName::from_static("keep-alive"),
+            HeaderValue::from_static("timeout=5"),
+        );
+        src.insert(
+            HeaderName::from_static("x-internal-hop"),
+            HeaderValue::from_static("secret-hop"),
+        );
+        src.insert(
+            header::SET_COOKIE,
+            HeaderValue::from_static("sid=abc; HttpOnly"),
+        );
+        src.insert(
+            HeaderName::from_static("x-request-id"),
+            HeaderValue::from_static("req-123"),
+        );
+        src.insert(
+            HeaderName::from_static("mcp-session-id"),
+            HeaderValue::from_static("mcp-456"),
+        );
+
+        let filtered = copy_safe_response_headers(&src);
+        assert!(!filtered.contains_key(header::CONNECTION));
+        assert!(!filtered.contains_key("keep-alive"));
+        assert!(!filtered.contains_key("x-internal-hop"));
+        assert!(!filtered.contains_key(header::SET_COOKIE));
+        assert_eq!(
+            filtered.get("x-request-id"),
+            Some(&HeaderValue::from_static("req-123"))
+        );
+        assert_eq!(
+            filtered.get("mcp-session-id"),
+            Some(&HeaderValue::from_static("mcp-456"))
+        );
+    }
 }
