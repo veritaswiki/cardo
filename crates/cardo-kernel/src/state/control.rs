@@ -1,6 +1,3 @@
-//! Redacted diagnostics export, atomic config hot-swap with auto-rollback,
-//! secret resolution, and runtime alert evaluation.
-
 use super::{ConfigTxGuard, KernelState, RollbackError, RuntimeState};
 use crate::store::DEFAULT_WORKSPACE_ID;
 use anyhow::{Context, Result, bail};
@@ -15,11 +12,54 @@ use cardo_core::model::{
 use cardo_core::module::{RollbackReceipt, SlotHealth};
 use cardo_core::redact::{redact_json_value, redact_text};
 use chrono::Utc;
+use std::path::Path;
 use std::sync::Arc;
+use tokio::io::AsyncReadExt;
 use tracing::info;
 
+const MAX_BACKUP_YAML_BYTES: u64 = 2 * 1024 * 1024;
+
+async fn read_backup_yaml_bounded(path: &Path) -> Result<String> {
+    let link_meta = tokio::fs::symlink_metadata(path)
+        .await
+        .context("failed inspecting backup snapshot metadata")?;
+    if !link_meta.file_type().is_file() {
+        bail!("backup snapshot must be a regular file");
+    }
+
+    let file = tokio::fs::File::open(path)
+        .await
+        .context("failed opening backup snapshot")?;
+    let opened_meta = file
+        .metadata()
+        .await
+        .context("failed reading opened backup snapshot metadata")?;
+    if !opened_meta.file_type().is_file() {
+        bail!("opened backup snapshot must be a regular file");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if link_meta.dev() != opened_meta.dev() || link_meta.ino() != opened_meta.ino() {
+            bail!("backup snapshot changed concurrently during open");
+        }
+    }
+
+    let mut bytes = Vec::new();
+    let mut limited = AsyncReadExt::take(file, MAX_BACKUP_YAML_BYTES + 1);
+    limited
+        .read_to_end(&mut bytes)
+        .await
+        .context("failed reading backup snapshot")?;
+    if bytes.len() as u64 > MAX_BACKUP_YAML_BYTES {
+        bail!("backup snapshot exceeds size limit");
+    }
+
+    String::from_utf8(bytes).context("backup snapshot is not valid utf-8")
+}
+
 impl KernelState {
-    /// Exports a fully redacted diagnostic bundle safe to share with any AI agent.
     pub async fn export_redacted_diagnostics(&self) -> Result<DiagnosticBundle> {
         let rt = self.runtime.load();
         let ctx = self
@@ -60,7 +100,6 @@ impl KernelState {
             Severity::max_severity(acc, a.severity)
         });
 
-        // Mandatory defense-in-depth redaction across entire serialized bundle.
         let mut val = serde_json::to_value(&bundle)?;
         rt.modules.vault_ref().redact_json(&mut val);
         redact_json_value(&mut val);
@@ -96,8 +135,6 @@ impl KernelState {
             }
         }
 
-        // Re-hydrate persisted default-workspace probe heartbeats preserving original
-        // received_at timestamps so dead edge nodes never resurrect as reachable after hot-reload or rollback.
         let persisted_hbs = self
             .with_store(|s| s.list_heartbeats(Some(DEFAULT_WORKSPACE_ID)))
             .await
@@ -120,12 +157,6 @@ impl KernelState {
         }
     }
 
-    /// Atomically builds a new `RuntimeState`, re-verifies `allow_apply` and
-    /// `expected_base_sha256` inside `config_tx_lock` (closing TOCTOU double-apply
-    /// and concurrent drift races), runs a mandatory self-check on all 8 Bagua slots,
-    /// writes ONE `0600` `snapshot-*.yaml` backup ONLY AFTER self-check passes,
-    /// persists active config (if configured), swaps `ArcSwap<RuntimeState>`,
-    /// finalizes plan status, and leaves zero phantom backups on failure.
     pub async fn apply_new_config(
         &self,
         new_cfg: CardoConfig,
@@ -140,8 +171,6 @@ impl KernelState {
         let old_rt = self.runtime.load_full();
         let old_sha = old_rt.config_sha256.clone();
 
-        // Re-check policy & base hash under exclusive `config_tx_lock` to eliminate
-        // concurrent double-apply and competing-plan drift races.
         if plan_id.is_some() || expected_base_sha256.is_some() {
             if !old_rt.config.control_mcp.allow_apply {
                 bail!("apply_plan is disabled by control_mcp.allow_apply=false");
@@ -167,7 +196,6 @@ impl KernelState {
             }
         }
 
-        // Build candidate modules & run 8-slot self-check BEFORE writing ANY backup or swapping.
         let new_rt = match self.build_and_verify_runtime(&new_cfg).await {
             Ok(rt) => rt,
             Err(err) => {
@@ -179,7 +207,6 @@ impl KernelState {
         };
         let new_sha = new_rt.config_sha256.clone();
 
-        // Single-owner 0600 backup (`data_dir/backups/snapshot-*.yaml`) written ONLY after self-check passes.
         let backup_file = write_config_backup(
             &self.data_dir,
             &old_rt.config,
@@ -188,7 +215,6 @@ impl KernelState {
         )?;
         let backup_path_str = backup_file.display().to_string();
 
-        // Persist active config file if configured; clean up backup and abort before swap on error.
         let new_yaml = new_cfg.to_yaml_string()?;
         if let Some(ref cfg_path) = self.config_path
             && let Err(err) = write_file_0600(cfg_path, new_yaml.as_bytes())
@@ -205,18 +231,15 @@ impl KernelState {
             });
         }
 
-        // Atomic lock-free swap of Yang-plane runtime snapshot.
         let _swapped_old = self.runtime.swap(Arc::clone(&new_rt));
         self.replay_guard
             .set_window_secs(new_rt.config.identity.probe_replay_window_secs);
         self.invalidate_snapshots();
 
-        // Finalize plan as `applied` on the active runtime (persisted to `0600` control-plans.json).
         if let Some(pid) = plan_id {
             let _ = new_rt.modules.control_mcp().finalize_plan(pid, true);
         }
 
-        // Record audit snapshot in SQLite and emit audit pulse.
         let sha_for_db = new_sha.clone();
         let action_owned = action.to_string();
         let plan_id_owned = plan_id.map(String::from);
@@ -263,10 +286,6 @@ impl KernelState {
         Ok((old_sha, new_sha, Some(backup_path_str)))
     }
 
-    /// Single canonical rollback path used by BOTH `/api/control/rollback` and `/cardo/mcp` `cardo_rollback`.
-    /// Enforces `control_mcp.allow_apply`, runs full 8-slot self-check, re-hydrates probe heartbeats,
-    /// consumes the `snapshot-*.yaml` backup ONLY after self-check passes, updates `ReplayGuard`,
-    /// records a SQLite audit snapshot, and emits an audit pulse.
     pub async fn rollback_config(
         &self,
         via: &str,
@@ -294,13 +313,12 @@ impl KernelState {
             .unwrap_or("snapshot.yaml")
             .to_string();
 
-        let prev_yaml = tokio::fs::read_to_string(&latest)
+        let prev_yaml = read_backup_yaml_bounded(&latest)
             .await
             .map_err(|_| RollbackError::Internal("failed reading backup snapshot".to_string()))?;
         let restored_cfg = CardoConfig::load_from_yaml_str(&prev_yaml)
             .map_err(|e| RollbackError::SelfCheckFailed(redact_text(&e.to_string())))?;
 
-        // Run full 8-slot self-check + heartbeat re-hydration BEFORE consuming backup or swapping.
         let new_rt = self
             .build_and_verify_runtime(&restored_cfg)
             .await
@@ -317,7 +335,6 @@ impl KernelState {
             })?;
         }
 
-        // Consume snapshot (`snapshot-*.yaml` -> `.yaml.restored`) to prevent A <-> B ping-pong.
         consume_config_backup(&latest).map_err(|e| {
             RollbackError::Internal(format!(
                 "failed archiving consumed backup: {}",
@@ -373,7 +390,6 @@ impl KernelState {
     }
 }
 
-/// Resolves a `SecretRef` strictly via `VaultRefSlot`.
 pub fn resolve_secret_value(rt: &RuntimeState, secret_ref: &SecretRef) -> Result<String> {
     match rt.modules.vault_ref().resolve_secret(secret_ref) {
         Ok(val) if !val.trim().is_empty() => Ok(val),
@@ -439,4 +455,49 @@ pub(super) fn evaluate_runtime_alerts(
     }
 
     alerts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_BACKUP_YAML_BYTES, read_backup_yaml_bounded};
+    use anyhow::Result;
+
+    #[tokio::test]
+    async fn read_backup_yaml_bounded_reads_regular_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("snapshot.yaml");
+        let expected = "version: 1\nname: cardo\n";
+        tokio::fs::write(&path, expected).await?;
+
+        let actual = read_backup_yaml_bounded(&path).await?;
+        assert_eq!(actual, expected);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_backup_yaml_bounded_rejects_symlink() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("target.yaml");
+        let link = dir.path().join("snapshot-link.yaml");
+        tokio::fs::write(&target, "version: 1\n").await?;
+        tokio::fs::symlink(&target, &link).await?;
+
+        let err = read_backup_yaml_bounded(&link).await;
+        assert!(err.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_backup_yaml_bounded_rejects_oversized_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("oversized.yaml");
+        let len = usize::try_from(MAX_BACKUP_YAML_BYTES + 1)?;
+        let payload = vec![b'a'; len];
+        tokio::fs::write(&path, &payload).await?;
+
+        let err = read_backup_yaml_bounded(&path).await;
+        assert!(err.is_err());
+        Ok(())
+    }
 }
