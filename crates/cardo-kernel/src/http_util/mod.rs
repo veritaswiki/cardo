@@ -1,11 +1,3 @@
-//! Shared HTTP helpers for `cardo-kernel` (`api/` and `proxy/`):
-//! - Mandatory `vault_ref` + built-in redaction on **100%** of HTTP & JSON-RPC error responses
-//! - Canonical `emit_gateway_pulse` & `emit_workspace_pulse` helpers
-//! - Dynamic `server.max_request_body_bytes` bounded request body reader
-//! - Unified multi-tenant caller authentication (`cardo_sid_` sessions, `cardo_pat_` tokens,
-//!   legacy `admin_bearer_token`/`admin_session_secret`, and backward-compatible open dev mode)
-//! - Secure HttpOnly cookie builders & RFC 8707 `WWW-Authenticate` helpers
-
 mod auth;
 pub use auth::*;
 
@@ -24,15 +16,11 @@ use std::collections::BTreeMap;
 pub const SESSION_COOKIE_NAME: &str = "cardo_session";
 pub const OAUTH_STATE_COOKIE_NAME: &str = "cardo_oauth_state";
 
-/// Scrubs text through BOTH the live `VaultRefSlot` (applying `vault.extra_redact_patterns`)
-/// and built-in `cardo_core::redact::redact_text`.
 pub fn scrub_text(rt: &RuntimeState, input: &str) -> String {
     let custom = rt.modules.vault_ref().redact_text(input);
     redact_text(&custom)
 }
 
-/// Emits a standardized `ApiEnvelope` error response whose `message` is ALWAYS
-/// scrubbed through `rt.modules.vault_ref().redact_text(...)` + `redact_text(...)`.
 pub fn api_err(
     rt: &RuntimeState,
     status: StatusCode,
@@ -50,8 +38,6 @@ pub fn api_err(
         .into_response()
 }
 
-/// Emits a standardized JSON-RPC 2.0 error response whose `message` is ALWAYS
-/// scrubbed through `rt.modules.vault_ref().redact_text(...)` + `redact_text(...)`.
 pub fn jsonrpc_err(
     rt: &RuntimeState,
     status: StatusCode,
@@ -83,7 +69,6 @@ pub fn jsonrpc_err(
     (status, Json(payload)).into_response()
 }
 
-/// Parameters for `emit_gateway_pulse` / `emit_workspace_pulse`.
 pub struct PulseParams<'a> {
     pub req_id: Option<String>,
     pub source: String,
@@ -98,14 +83,10 @@ pub struct PulseParams<'a> {
     pub summary: &'a str,
 }
 
-/// Emits a non-blocking Yang -> Yin `StreamEvent` pulse onto `KernelState::pulse_tx`
-/// scoped to the default workspace.
 pub fn emit_gateway_pulse(state: &KernelState, params: PulseParams<'_>) {
     emit_workspace_pulse(state, None, None, params);
 }
 
-/// Emits a non-blocking Yang -> Yin `StreamEvent` pulse tagged with a specific
-/// tenant `workspace_id` and optional `used_token_id` for async `last_used_at` updates.
 pub fn emit_workspace_pulse(
     state: &KernelState,
     workspace_id: Option<String>,
@@ -134,8 +115,6 @@ pub fn emit_workspace_pulse(
     );
 }
 
-/// Returns a standardized `503 Service Unavailable` response with `Retry-After: 1`
-/// when the bounded Yang-plane inflight stream semaphore is saturated.
 pub fn overloaded_503_response(rt: &RuntimeState) -> Response {
     let mut resp = api_err(
         rt,
@@ -149,8 +128,6 @@ pub fn overloaded_503_response(rt: &RuntimeState) -> Response {
     resp
 }
 
-/// Converts an Axum `HeaderMap` into a lowercase `BTreeMap<String, String>`.
-/// `http::HeaderName::as_str()` is already guaranteed lowercase ASCII.
 pub fn headers_to_btreemap(headers: &HeaderMap) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for (k, v) in headers {
@@ -161,7 +138,6 @@ pub fn headers_to_btreemap(headers: &HeaderMap) -> BTreeMap<String, String> {
     map
 }
 
-/// Extracts a named cookie value from all `Cookie` request headers.
 pub fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     for hv in headers.get_all(header::COOKIE) {
         let Ok(raw) = hv.to_str() else {
@@ -181,9 +157,13 @@ pub fn extract_cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
     None
 }
 
-/// Extracts an `Authorization: Bearer <token>` value from `headers`.
 pub fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
-    let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
+    let mut auth_headers = headers.get_all(header::AUTHORIZATION).iter();
+    let first = auth_headers.next()?;
+    if auth_headers.next().is_some() {
+        return None;
+    }
+    let raw = first.to_str().ok()?.trim();
     let (scheme, rest) = raw.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") {
         return None;
@@ -196,8 +176,6 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-/// Extracts a Cardo session token (`cardo_sid_...` or legacy admin session) from
-/// `Authorization: Bearer`, `X-Cardo-Session`, or `Cookie: cardo_session=...`.
 pub fn extract_session_token(headers: &HeaderMap) -> Option<String> {
     if let Some(bearer) = extract_bearer_token(headers) {
         return Some(bearer);
@@ -213,17 +191,18 @@ pub fn extract_session_token(headers: &HeaderMap) -> Option<String> {
     extract_cookie_value(headers, SESSION_COOKIE_NAME)
 }
 
-/// Determines whether cookies should carry the `Secure` attribute based on
-/// explicit `accounts.cookie_secure`, `public_base_url`, or `X-Forwarded-Proto`.
+fn first_forwarded_proto(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(',').map(str::trim).find(|part| !part.is_empty()))
+}
+
 pub fn should_set_secure_cookie(rt: &RuntimeState, headers: &HeaderMap) -> bool {
     if let Some(explicit) = rt.config.identity.accounts.cookie_secure {
         return explicit;
     }
-    if let Some(proto) = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        && proto.trim().eq_ignore_ascii_case("https")
-    {
+    if first_forwarded_proto(headers).is_some_and(|proto| proto.eq_ignore_ascii_case("https")) {
         return true;
     }
     rt.config
@@ -234,19 +213,32 @@ pub fn should_set_secure_cookie(rt: &RuntimeState, headers: &HeaderMap) -> bool 
         .is_some_and(|u| u.trim().starts_with("https://"))
 }
 
+fn is_valid_cookie_value_byte(b: u8) -> bool {
+    b.is_ascii_graphic() && !matches!(b, b';' | b'"' | b',' | b'\\')
+}
+
+fn sanitize_cookie_value(value: &str) -> &str {
+    if value.bytes().all(is_valid_cookie_value_byte) {
+        value
+    } else {
+        ""
+    }
+}
+
 pub fn build_session_cookie_header(
     rt: &RuntimeState,
     headers: &HeaderMap,
     value: &str,
     max_age_secs: u64,
 ) -> String {
+    let clean_value = sanitize_cookie_value(value);
     let secure = if should_set_secure_cookie(rt, headers) {
         "; Secure"
     } else {
         ""
     };
     format!(
-        "{SESSION_COOKIE_NAME}={value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}{secure}"
+        "{SESSION_COOKIE_NAME}={clean_value}; Path=/; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}{secure}"
     )
 }
 
@@ -260,17 +252,21 @@ pub fn build_oauth_state_cookie_header(
     value: &str,
     max_age_secs: u64,
 ) -> String {
+    let clean_value = sanitize_cookie_value(value);
     let secure = if should_set_secure_cookie(rt, headers) {
         "; Secure"
     } else {
         ""
     };
     format!(
-        "{OAUTH_STATE_COOKIE_NAME}={value}; Path=/api/auth/oauth; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}{secure}"
+        "{OAUTH_STATE_COOKIE_NAME}={clean_value}; Path=/api/auth/oauth; HttpOnly; SameSite=Lax; Max-Age={max_age_secs}{secure}"
     )
 }
 
 pub fn append_set_cookie(resp: &mut Response, cookie_val: &str) {
+    if cookie_val.is_empty() || cookie_val.bytes().any(|b| b.is_ascii_control()) {
+        return;
+    }
     if let Ok(hv) = HeaderValue::from_str(cookie_val) {
         resp.headers_mut().append(header::SET_COOKIE, hv);
     }
@@ -345,13 +341,8 @@ pub fn sanitize_host_header(raw: &str) -> Option<String> {
 }
 
 fn resolve_forwarded_proto(headers: &HeaderMap) -> &'static str {
-    match headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-    {
+    match first_forwarded_proto(headers) {
         Some(proto) if proto.eq_ignore_ascii_case("https") => "https",
-        Some(proto) if proto.eq_ignore_ascii_case("http") => "http",
         _ => "http",
     }
 }
@@ -397,7 +388,6 @@ pub fn resolve_public_base_url(rt: &RuntimeState, headers: &HeaderMap) -> String
     )
 }
 
-/// Formats an `AuthError` into a redacted HTTP error response preserving `WWW-Authenticate`.
 pub fn auth_error_response(rt: &RuntimeState, err: &AuthError) -> Response {
     let status = StatusCode::from_u16(err.http_status()).unwrap_or(StatusCode::UNAUTHORIZED);
     let mut resp = api_err(
@@ -420,8 +410,6 @@ pub fn has_admin_auth_configured(rt: &RuntimeState) -> bool {
         || rt.config.identity.admin_session_secret.is_some()
 }
 
-/// Returns the longest valid UTF-8 prefix of `s` whose byte length does not exceed `max_bytes`.
-/// Never panics on multi-byte UTF-8 boundaries or short strings.
 pub fn safe_utf8_prefix(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
@@ -437,8 +425,6 @@ pub fn safe_utf8_prefix(s: &str, max_bytes: usize) -> &str {
     s.get(..end).unwrap_or("")
 }
 
-/// Reads an HTTP request body dynamically capped by the live hot-reloaded
-/// `rt.config.server.max_request_body_bytes` (minimum 1024 bytes).
 pub async fn read_body_bounded(
     rt: &RuntimeState,
     headers: &HeaderMap,
@@ -504,12 +490,82 @@ mod tests {
         );
     }
 
+    #[test]
+    fn extract_bearer_token_rejects_duplicate_authorization_headers() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok_first"),
+        );
+        assert_eq!(extract_bearer_token(&headers).as_deref(), Some("tok_first"));
+
+        headers.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok_second"),
+        );
+        assert_eq!(extract_bearer_token(&headers), None);
+
+        let mut mixed_headers = HeaderMap::new();
+        mixed_headers.append(header::AUTHORIZATION, HeaderValue::from_static("Basic abc"));
+        mixed_headers.append(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer tok_valid"),
+        );
+        assert_eq!(extract_bearer_token(&mixed_headers), None);
+    }
+
     fn test_runtime_state() -> RuntimeState {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg = cardo_core::config::CardoConfig::default();
         let modules = cardo_modules::build_default_modules(&cfg, dir.path().to_path_buf())
             .expect("default modules");
         RuntimeState::new(cfg, modules).expect("runtime state")
+    }
+
+    #[test]
+    fn cookie_builders_and_append_set_cookie_prevent_attribute_injection() {
+        let rt = test_runtime_state();
+        let headers = HeaderMap::new();
+
+        assert_eq!(
+            build_session_cookie_header(&rt, &headers, "cardo_sid_valid123", 3600),
+            "cardo_session=cardo_sid_valid123; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600"
+        );
+        assert_eq!(
+            build_oauth_state_cookie_header(&rt, &headers, "state_abc_123", 300),
+            "cardo_oauth_state=state_abc_123; Path=/api/auth/oauth; HttpOnly; SameSite=Lax; Max-Age=300"
+        );
+
+        for malicious in [
+            "tok; Path=/evil; SameSite=None",
+            "tok\r\nSet-Cookie: evil=1",
+            "tok\nSet-Cookie: evil=1",
+            "tok with space",
+            "tok\twith\ttab",
+            "tok\x00null",
+        ] {
+            let session_cookie = build_session_cookie_header(&rt, &headers, malicious, 3600);
+            assert_eq!(
+                session_cookie,
+                "cardo_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=3600"
+            );
+
+            let oauth_cookie = build_oauth_state_cookie_header(&rt, &headers, malicious, 300);
+            assert_eq!(
+                oauth_cookie,
+                "cardo_oauth_state=; Path=/api/auth/oauth; HttpOnly; SameSite=Lax; Max-Age=300"
+            );
+        }
+
+        let mut resp = StatusCode::OK.into_response();
+        append_set_cookie(&mut resp, "");
+        append_set_cookie(&mut resp, "cardo_session=abc\r\nX-Inject: 1");
+        append_set_cookie(&mut resp, "cardo_session=abc\tbad");
+        assert_eq!(resp.headers().get_all(header::SET_COOKIE).iter().count(), 0);
+
+        let safe_cookie = build_session_cookie_header(&rt, &headers, "cardo_sid_ok", 60);
+        append_set_cookie(&mut resp, &safe_cookie);
+        assert_eq!(resp.headers().get_all(header::SET_COOKIE).iter().count(), 1);
     }
 
     #[test]
@@ -586,7 +642,7 @@ mod tests {
             "http://[::1]:3426"
         );
 
-        for bad_proto in ["javascript", "ftp", "https, http"] {
+        for bad_proto in ["javascript", "ftp", "http, https"] {
             let mut bad_proto_headers = HeaderMap::new();
             bad_proto_headers.insert(header::HOST, HeaderValue::from_static("cardo.example"));
             bad_proto_headers.insert(
@@ -601,6 +657,7 @@ mod tests {
                 resolve_public_base_url(&rt, &bad_proto_headers),
                 "http://cardo.example"
             );
+            assert!(!should_set_secure_cookie(&rt, &bad_proto_headers));
         }
 
         assert!(HeaderValue::from_bytes(b"https\r\nX-Inject: 1").is_err());
@@ -616,6 +673,33 @@ mod tests {
             assert_eq!(
                 resolve_public_base_url(&rt, &bad_host_headers),
                 expected_fallback_base
+            );
+        }
+    }
+
+    #[test]
+    fn multi_hop_forwarded_proto_resolves_first_hop_for_urls_and_secure_cookie() {
+        let rt = test_runtime_state();
+
+        for forwarded in ["https, http", " , HTTPS , http "] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, HeaderValue::from_static("cardo.example"));
+            headers.insert(
+                "x-forwarded-proto",
+                HeaderValue::from_str(forwarded).expect("header value"),
+            );
+            assert_eq!(
+                build_resource_uri(&rt, &headers, "/mcp"),
+                "https://cardo.example/mcp"
+            );
+            assert_eq!(
+                resolve_public_base_url(&rt, &headers),
+                "https://cardo.example"
+            );
+            assert!(should_set_secure_cookie(&rt, &headers));
+            assert!(
+                build_session_cookie_header(&rt, &headers, "cardo_sid_123", 3600)
+                    .ends_with("; Secure")
             );
         }
     }
