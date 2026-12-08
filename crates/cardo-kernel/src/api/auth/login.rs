@@ -1,5 +1,3 @@
-//! Password login, logout, and active user session list/revocation handlers.
-
 use super::{LoginBody, build_auth_session_state, map_tenant_store_error, user_agent_header};
 use crate::http_util::{
     PulseParams, api_err, append_set_cookie, build_clear_session_cookie_header,
@@ -19,6 +17,9 @@ use cardo_core::crypto::{
 use cardo_core::model::{ApiEnvelope, ErrorClass, Severity, StreamKind, UserSessionView};
 use chrono::{Duration as ChronoDuration, Utc};
 use std::sync::Arc;
+
+const MAX_LOGIN_IDENTIFIER_BYTES: usize = 256;
+const MAX_LOGIN_PASSWORD_BYTES: usize = 1024;
 
 pub(in crate::api) async fn api_auth_login_handler(
     State(state): State<Arc<KernelState>>,
@@ -61,6 +62,17 @@ pub(in crate::api) async fn api_auth_login_handler(
             "invalid_login_request",
             ErrorClass::ConfigInvalid,
             "username and password are required",
+        );
+    }
+    if identifier.len() > MAX_LOGIN_IDENTIFIER_BYTES
+        || parsed.password.len() > MAX_LOGIN_PASSWORD_BYTES
+    {
+        return api_err(
+            &rt,
+            StatusCode::BAD_REQUEST,
+            "invalid_login_request",
+            ErrorClass::ConfigInvalid,
+            "username or password exceeds maximum length",
         );
     }
 
@@ -107,17 +119,6 @@ pub(in crate::api) async fn api_auth_login_handler(
         );
     };
 
-    if user.disabled {
-        state.login_limiter.record_failure(&rate_key);
-        return api_err(
-            &rt,
-            StatusCode::FORBIDDEN,
-            "account_disabled",
-            ErrorClass::AuthDenied,
-            "account is disabled",
-        );
-    }
-
     let Some(phc_hash) = user.password_hash.clone() else {
         state.login_limiter.record_failure(&rate_key);
         return api_err(
@@ -158,6 +159,17 @@ pub(in crate::api) async fn api_auth_login_handler(
             "invalid_credentials",
             ErrorClass::AuthDenied,
             "invalid username or password",
+        );
+    }
+
+    if user.disabled {
+        state.login_limiter.record_failure(&rate_key);
+        return api_err(
+            &rt,
+            StatusCode::FORBIDDEN,
+            "account_disabled",
+            ErrorClass::AuthDenied,
+            "account is disabled",
         );
     }
 
@@ -229,7 +241,6 @@ pub(in crate::api) async fn api_auth_login_handler(
     resp
 }
 
-/// `POST /api/auth/logout` — revokes current user session, clears cookie, returns unauthenticated state.
 pub(in crate::api) async fn api_auth_logout_handler(
     State(state): State<Arc<KernelState>>,
     headers: HeaderMap,
@@ -251,7 +262,6 @@ pub(in crate::api) async fn api_auth_logout_handler(
     resp
 }
 
-/// `GET /api/auth/sessions` — lists active non-expired sessions for the authenticated user.
 pub(in crate::api) async fn api_auth_sessions_list_handler(
     State(state): State<Arc<KernelState>>,
     headers: HeaderMap,
@@ -278,7 +288,6 @@ pub(in crate::api) async fn api_auth_sessions_list_handler(
     }
 }
 
-/// `DELETE /api/auth/sessions/{id}` — revokes a session belonging to the authenticated user.
 pub(in crate::api) async fn api_auth_sessions_delete_handler(
     State(state): State<Arc<KernelState>>,
     Path(session_id): Path<String>,
@@ -326,6 +335,126 @@ pub(in crate::api) async fn api_auth_sessions_delete_handler(
     }
 }
 
-// ---------------------------------------------------------------------------
-// External OAuth / OIDC SSO (`Google`, `GitHub`, `OIDC`)
-// ---------------------------------------------------------------------------
+#[cfg(test)]
+mod tests {
+    use anyhow::Result;
+    use cardo_core::config::CardoConfig;
+    use reqwest::StatusCode;
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn login_rejects_oversized_username_and_password() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let mut cfg = CardoConfig::default();
+        cfg.server.data_dir = tmp.path().join("data");
+        cfg.identity.accounts.enabled = true;
+
+        let (addr, _state, shutdown_tx) = crate::spawn_test_server(cfg, None, None).await?;
+        let base_url = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        let resp_long_user = client
+            .post(format!("{base_url}/api/auth/login"))
+            .json(&json!({
+                "username": "a".repeat(257),
+                "password": "Valid-Password-2026!",
+            }))
+            .send()
+            .await?;
+        assert_eq!(resp_long_user.status(), StatusCode::BAD_REQUEST);
+        let body_long_user: Value = resp_long_user.json().await?;
+        assert_eq!(
+            body_long_user
+                .pointer("/error/code")
+                .and_then(Value::as_str),
+            Some("invalid_login_request")
+        );
+
+        let resp_long_pass = client
+            .post(format!("{base_url}/api/auth/login"))
+            .json(&json!({
+                "username": "alice",
+                "password": "p".repeat(1025),
+            }))
+            .send()
+            .await?;
+        assert_eq!(resp_long_pass.status(), StatusCode::BAD_REQUEST);
+        let body_long_pass: Value = resp_long_pass.json().await?;
+        assert_eq!(
+            body_long_pass
+                .pointer("/error/code")
+                .and_then(Value::as_str),
+            Some("invalid_login_request")
+        );
+
+        let _ = shutdown_tx.send(());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn login_does_not_enumerate_disabled_account_before_password_check() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let data_dir = tmp.path().join("data");
+        let mut cfg = CardoConfig::default();
+        cfg.server.data_dir = data_dir.clone();
+        cfg.identity.accounts.enabled = true;
+
+        let (addr, _state, shutdown_tx) = crate::spawn_test_server(cfg, None, None).await?;
+        let base_url = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        let register_resp = client
+            .post(format!("{base_url}/api/auth/register"))
+            .json(&json!({
+                "username": "alice",
+                "email": "alice@example.com",
+                "password": "Strong-Test-Password-2026!",
+                "display_name": "Alice Test"
+            }))
+            .send()
+            .await?;
+        assert_eq!(register_resp.status(), StatusCode::CREATED);
+
+        let db_path = data_dir.join("cardo.db");
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let conn = rusqlite::Connection::open(db_path)?;
+            conn.execute("UPDATE users SET disabled = 1 WHERE username = 'alice'", [])?;
+            Ok(())
+        })
+        .await??;
+
+        let wrong_pw_resp = client
+            .post(format!("{base_url}/api/auth/login"))
+            .json(&json!({
+                "username": "alice",
+                "password": "Wrong-Test-Password-2026!",
+            }))
+            .send()
+            .await?;
+        assert_eq!(wrong_pw_resp.status(), StatusCode::UNAUTHORIZED);
+        let wrong_pw_body: Value = wrong_pw_resp.json().await?;
+        assert_eq!(
+            wrong_pw_body.pointer("/error/code").and_then(Value::as_str),
+            Some("invalid_credentials")
+        );
+
+        let right_pw_resp = client
+            .post(format!("{base_url}/api/auth/login"))
+            .json(&json!({
+                "username": "alice",
+                "password": "Strong-Test-Password-2026!",
+            }))
+            .send()
+            .await?;
+        assert_eq!(right_pw_resp.status(), StatusCode::FORBIDDEN);
+        let right_pw_body: Value = right_pw_resp.json().await?;
+        assert_eq!(
+            right_pw_body.pointer("/error/code").and_then(Value::as_str),
+            Some("account_disabled")
+        );
+
+        let _ = shutdown_tx.send(());
+        Ok(())
+    }
+}

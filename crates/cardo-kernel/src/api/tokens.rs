@@ -1,6 +1,3 @@
-//! Single-operator scoped Personal Access Token endpoints (`GET/POST /api/tokens`,
-//! `DELETE /api/tokens/{token_id}`) backed by `operator_tokens` and lock-free `ArcSwap<OperatorTokenTable>`.
-
 use crate::api::auth::map_tenant_store_error;
 use crate::http_util::{
     CallerKind, PulseParams, api_err, emit_gateway_pulse, read_body_bounded, require_caller_auth,
@@ -16,6 +13,10 @@ use cardo_core::model::{
 use serde::Deserialize;
 use std::sync::Arc;
 
+const MAX_TOKEN_NAME_BYTES: usize = 128;
+const MAX_TOKEN_SCOPES: usize = 32;
+const MAX_TOKEN_ALLOWED_ROUTES: usize = 64;
+
 #[derive(Debug, Deserialize)]
 struct CreateTokenBody {
     name: String,
@@ -27,7 +28,6 @@ struct CreateTokenBody {
     expires_in_days: Option<u32>,
 }
 
-/// `GET /api/tokens`
 pub(in crate::api) async fn api_tokens_list_handler(
     State(state): State<Arc<KernelState>>,
     headers: HeaderMap,
@@ -72,7 +72,6 @@ pub(in crate::api) async fn api_tokens_list_handler(
     }
 }
 
-/// `POST /api/tokens`
 pub(in crate::api) async fn api_tokens_create_handler(
     State(state): State<Arc<KernelState>>,
     req: Request,
@@ -123,6 +122,20 @@ pub(in crate::api) async fn api_tokens_create_handler(
         }
     };
 
+    if parsed.name.trim().is_empty()
+        || parsed.name.len() > MAX_TOKEN_NAME_BYTES
+        || parsed.scopes.len() > MAX_TOKEN_SCOPES
+        || parsed.allowed_routes.len() > MAX_TOKEN_ALLOWED_ROUTES
+    {
+        return api_err(
+            &rt,
+            StatusCode::BAD_REQUEST,
+            "invalid_token_request",
+            ErrorClass::ConfigInvalid,
+            "token name, scopes, or allowed_routes exceeds bounds",
+        );
+    }
+
     let uid_db = user_id.clone();
     let res = state
         .with_store(move |s| {
@@ -150,7 +163,36 @@ pub(in crate::api) async fn api_tokens_create_handler(
         }
     };
 
-    let _ = state.refresh_operator_tokens().await;
+    if let Err(err) = state.refresh_operator_tokens().await {
+        let summary = format!(
+            "failed to refresh operator token table after minting PAT '{}': {err}",
+            created.token.id
+        );
+        emit_gateway_pulse(
+            &state,
+            PulseParams {
+                req_id: None,
+                source: "tokens".to_string(),
+                endpoint_id: Some(created.token.id.clone()),
+                kind: StreamKind::AuditEvent,
+                severity: Severity::Critical,
+                status: Some(StatusCode::INTERNAL_SERVER_ERROR.as_u16()),
+                err_class: ErrorClass::Internal,
+                ttft_ms: None,
+                total_ms: None,
+                bytes: None,
+                summary: &summary,
+            },
+        );
+        return api_err(
+            &rt,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "token_refresh_failed",
+            ErrorClass::Internal,
+            err.to_string(),
+        );
+    }
+
     let summary = format!(
         "operator '{}' minted scoped PAT '{}' ({})",
         actor_name, created.token.name, created.token.prefix
@@ -179,7 +221,6 @@ pub(in crate::api) async fn api_tokens_create_handler(
         .into_response()
 }
 
-/// `DELETE /api/tokens/{token_id}`
 pub(in crate::api) async fn api_tokens_delete_handler(
     State(state): State<Arc<KernelState>>,
     Path(token_id): Path<String>,
@@ -227,7 +268,34 @@ pub(in crate::api) async fn api_tokens_delete_handler(
         .await
     {
         Ok(true) => {
-            let _ = state.refresh_operator_tokens().await;
+            if let Err(err) = state.refresh_operator_tokens().await {
+                let summary = format!(
+                    "failed to refresh operator token table after revoking PAT '{token_id}': {err}"
+                );
+                emit_gateway_pulse(
+                    &state,
+                    PulseParams {
+                        req_id: None,
+                        source: "tokens".to_string(),
+                        endpoint_id: Some(token_id),
+                        kind: StreamKind::AuditEvent,
+                        severity: Severity::Critical,
+                        status: Some(StatusCode::INTERNAL_SERVER_ERROR.as_u16()),
+                        err_class: ErrorClass::Internal,
+                        ttft_ms: None,
+                        total_ms: None,
+                        bytes: None,
+                        summary: &summary,
+                    },
+                );
+                return api_err(
+                    &rt,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "token_refresh_failed",
+                    ErrorClass::Internal,
+                    err.to_string(),
+                );
+            }
             let summary = format!("operator '{}' revoked PAT '{token_id}'", actor_name);
             emit_gateway_pulse(
                 &state,
@@ -261,5 +329,143 @@ pub(in crate::api) async fn api_tokens_delete_handler(
             ErrorClass::Internal,
             err.to_string(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use anyhow::{Context, Result};
+    use cardo_core::config::CardoConfig;
+    use reqwest::StatusCode;
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    fn extract_session_cookie(resp: &reqwest::Response) -> Option<String> {
+        for val in resp.headers().get_all(reqwest::header::SET_COOKIE) {
+            let Ok(raw) = val.to_str() else {
+                continue;
+            };
+            let Some(first) = raw.split(';').next() else {
+                continue;
+            };
+            if let Some(tok) = first.trim().strip_prefix("cardo_session=")
+                && tok.starts_with("cardo_sid_")
+            {
+                return Some(tok.to_string());
+            }
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn create_token_rejects_out_of_bounds_fields() -> Result<()> {
+        let tmp = TempDir::new()?;
+        let mut cfg = CardoConfig::default();
+        cfg.server.data_dir = tmp.path().join("data");
+        cfg.identity.accounts.enabled = true;
+
+        let (addr, _state, shutdown_tx) = crate::spawn_test_server(cfg, None, None).await?;
+        let base_url = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        let register_resp = client
+            .post(format!("{base_url}/api/auth/register"))
+            .json(&json!({
+                "username": "alice",
+                "email": "alice@example.com",
+                "password": "Strong-Test-Password-2026!",
+                "display_name": "Alice Test"
+            }))
+            .send()
+            .await?;
+        assert_eq!(register_resp.status(), StatusCode::CREATED);
+        let session_token = extract_session_cookie(&register_resp)
+            .context("missing cardo_session cookie on register")?;
+
+        let oversized_name_resp = client
+            .post(format!("{base_url}/api/tokens"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {session_token}"),
+            )
+            .json(&json!({
+                "name": "n".repeat(129),
+                "scopes": ["logs:read"],
+            }))
+            .send()
+            .await?;
+        assert_eq!(oversized_name_resp.status(), StatusCode::BAD_REQUEST);
+        let oversized_name_body: Value = oversized_name_resp.json().await?;
+        assert_eq!(
+            oversized_name_body
+                .pointer("/error/code")
+                .and_then(Value::as_str),
+            Some("invalid_token_request")
+        );
+
+        let empty_name_resp = client
+            .post(format!("{base_url}/api/tokens"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {session_token}"),
+            )
+            .json(&json!({
+                "name": "   ",
+                "scopes": ["logs:read"],
+            }))
+            .send()
+            .await?;
+        assert_eq!(empty_name_resp.status(), StatusCode::BAD_REQUEST);
+        let empty_name_body: Value = empty_name_resp.json().await?;
+        assert_eq!(
+            empty_name_body
+                .pointer("/error/code")
+                .and_then(Value::as_str),
+            Some("invalid_token_request")
+        );
+
+        let too_many_scopes: Vec<&str> = vec!["logs:read"; 33];
+        let scopes_resp = client
+            .post(format!("{base_url}/api/tokens"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {session_token}"),
+            )
+            .json(&json!({
+                "name": "too-many-scopes",
+                "scopes": too_many_scopes,
+            }))
+            .send()
+            .await?;
+        assert_eq!(scopes_resp.status(), StatusCode::BAD_REQUEST);
+        let scopes_body: Value = scopes_resp.json().await?;
+        assert_eq!(
+            scopes_body.pointer("/error/code").and_then(Value::as_str),
+            Some("invalid_token_request")
+        );
+
+        let too_many_routes: Vec<&str> = vec!["/v1/models"; 65];
+        let routes_resp = client
+            .post(format!("{base_url}/api/tokens"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {session_token}"),
+            )
+            .json(&json!({
+                "name": "too-many-routes",
+                "scopes": ["logs:read"],
+                "allowed_routes": too_many_routes,
+            }))
+            .send()
+            .await?;
+        assert_eq!(routes_resp.status(), StatusCode::BAD_REQUEST);
+        let routes_body: Value = routes_resp.json().await?;
+        assert_eq!(
+            routes_body.pointer("/error/code").and_then(Value::as_str),
+            Some("invalid_token_request")
+        );
+
+        let _ = shutdown_tx.send(());
+        Ok(())
     }
 }
