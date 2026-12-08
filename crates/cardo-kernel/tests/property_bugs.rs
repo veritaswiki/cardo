@@ -214,17 +214,21 @@ ai_pipe:
     }
     assert_eq!(state.active_stream_count(), 0);
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let logs = state
-        .store
-        .query_logs(
-            &LogQuery {
-                source: Some("ai_pipe:sse-oom-prof".to_string()),
-                ..LogQuery::default()
-            },
-            20,
-        )
-        .expect("query logs");
+    let log_query = LogQuery {
+        source: Some("ai_pipe:sse-oom-prof".to_string()),
+        ..LogQuery::default()
+    };
+    let log_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut logs = state.store.query_logs(&log_query, 20).expect("query logs");
+    while !logs
+        .entries
+        .iter()
+        .any(|e| e.severity == Severity::Critical && e.err_class == ErrorClass::UpstreamError)
+        && tokio::time::Instant::now() < log_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        logs = state.store.query_logs(&log_query, 20).expect("query logs");
+    }
     assert!(
         logs.entries
             .iter()
