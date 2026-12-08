@@ -1,6 +1,6 @@
-//! Virtual MCP Streamable HTTP / SSE Data-Plane Proxy (global & multi-tenant workspaces).
-
-use crate::proxy::{DROP_REQUEST_HEADERS, PatScopeKind, authenticate_operator_pat};
+use crate::proxy::{
+    DROP_REQUEST_HEADERS, PatScopeKind, authenticate_operator_pat, collect_connection_hop_headers,
+};
 use crate::state::{KernelState, RuntimeState, resolve_secret_value};
 use axum::extract::Request;
 use axum::http::header::{HeaderName, HeaderValue};
@@ -13,8 +13,6 @@ use cardo_core::config::{
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-/// Handles a dynamically matched single-operator Virtual MCP Data-Plane request (Streamable HTTP + SSE).
-/// Supports lock-free `cardo_pat_` operator tokens as well as configured `IdentitySlot` schemes.
 pub async fn handle_mcp_proxy(
     state: Arc<KernelState>,
     rt: Arc<RuntimeState>,
@@ -43,6 +41,7 @@ fn build_upstream_headers(
     slot_stripped: &[String],
     slot_injected: &BTreeMap<String, String>,
 ) -> anyhow::Result<HeaderMap> {
+    let dynamic_hops = collect_connection_hop_headers(incoming);
     let mut out = HeaderMap::with_capacity(
         incoming
             .len()
@@ -53,6 +52,7 @@ fn build_upstream_headers(
     for (name, val) in incoming {
         let name_str = name.as_str();
         if DROP_REQUEST_HEADERS.contains(&name_str)
+            || dynamic_hops.contains(name_str)
             || profile
                 .strip_headers
                 .iter()
@@ -136,7 +136,6 @@ pub(in crate::proxy) fn find_sse_frame_end(buf: &[u8]) -> Option<(usize, usize)>
     None
 }
 
-/// Rewrites JSON-RPC `data:` frames inside an SSE event block via global `AiPipeSlot::rewrite_mcp_response`.
 pub fn rewrite_sse_frame(rt: &RuntimeState, profile_id: &str, raw_frame: &str) -> (String, bool) {
     rewrite_sse_frame_for_target(rt, profile_id, raw_frame)
 }
@@ -186,15 +185,6 @@ pub(in crate::proxy) fn rewrite_sse_frame_for_target(
     (out, rewrite.truncated)
 }
 
-/// Checks whether an authenticated principal satisfies a profile's required
-/// scopes.
-///
-/// - OAuth 2.1, StaticBearer, and other scoped schemes are strictly
-///   fail-closed: every required scope must appear in `held_scopes` (or `"*"`).
-/// - Standard RS256 Amp workload-identity JWTs authenticate via
-///   `iss` + `sub` + `aud` + `token_use: "mcp"` without a `scope` claim, so
-///   `AuthScheme::AmpJwt` with empty `held_scopes` is permitted; if an
-///   `AmpJwt` explicitly carries a `scope` claim, it is still enforced.
 pub fn principal_satisfies_profile_scopes(
     scheme: cardo_core::module::AuthScheme,
     held_scopes: &[String],
@@ -263,13 +253,11 @@ mod tests {
         let matching = vec!["mcp:tools".to_string()];
         let wildcard = vec!["*".to_string()];
 
-        // RS256 Amp JWT without a `scope` claim is accepted.
         assert!(principal_satisfies_profile_scopes(
             AuthScheme::AmpJwt,
             &empty,
             &req
         ));
-        // Amp JWT with an explicit `scope` claim is still enforced.
         assert!(!principal_satisfies_profile_scopes(
             AuthScheme::AmpJwt,
             &read_only,
@@ -281,7 +269,6 @@ mod tests {
             &req
         ));
 
-        // OAuth 2.1 and StaticBearer remain strictly fail-closed.
         assert!(!principal_satisfies_profile_scopes(
             AuthScheme::OAuth21,
             &empty,
@@ -307,7 +294,6 @@ mod tests {
             &wildcard,
             &req
         ));
-        // No required scopes -> always allowed.
         assert!(principal_satisfies_profile_scopes(
             AuthScheme::OAuth21,
             &empty,
