@@ -1,13 +1,74 @@
-//! Amp Workload-Identity RS256 JWT verification, remote JWKS TTL cache with
-//! proxy support, and offline injectable JWKS verification.
-
 use super::{AudienceClaim, DefaultIdentity, JWKS_CACHE_TTL_SECS, JWKS_REFRESH_COOLDOWN_SECS};
 use anyhow::{Context, Result, bail};
 use cardo_core::config::AmpJwtConfig;
 use cardo_core::module::{AuthError, AuthPrincipal, AuthRequest, AuthScheme};
+use cardo_core::update::is_loopback_host;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use serde::Deserialize;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
+use url::Url;
+
+const MAX_JWKS_BYTES: usize = 256 * 1024;
+
+fn is_metadata_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let normalized = unbracketed.trim_end_matches('.').to_ascii_lowercase();
+    if matches!(
+        normalized.as_str(),
+        "metadata.google.internal" | "metadata.goog"
+    ) {
+        return true;
+    }
+    if let Ok(ip) = normalized.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4 == Ipv4Addr::new(169, 254, 169, 254),
+            IpAddr::V6(v6) => {
+                v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+                    || v6
+                        .to_ipv4_mapped()
+                        .is_some_and(|v4| v4 == Ipv4Addr::new(169, 254, 169, 254))
+            }
+        };
+    }
+    false
+}
+
+pub(super) fn validate_jwks_url(raw: &str) -> std::result::Result<(), AuthError> {
+    let parsed = Url::parse(raw.trim()).map_err(|_| AuthError::ServiceUnavailable {
+        reason: "invalid jwks_url".to_string(),
+    })?;
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err(AuthError::ServiceUnavailable {
+            reason: "unsupported jwks_url scheme".to_string(),
+        });
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AuthError::ServiceUnavailable {
+            reason: "jwks_url must not contain embedded credentials".to_string(),
+        });
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(AuthError::ServiceUnavailable {
+            reason: "jwks_url missing host".to_string(),
+        });
+    };
+    if is_metadata_host(host) {
+        return Err(AuthError::ServiceUnavailable {
+            reason: "jwks_url targets disallowed metadata host".to_string(),
+        });
+    }
+    if parsed.scheme() == "http" && !is_loopback_host(host) {
+        return Err(AuthError::ServiceUnavailable {
+            reason: "non-loopback HTTP jwks_url is not allowed".to_string(),
+        });
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub(super) struct JwksDocument {
@@ -150,7 +211,9 @@ impl DefaultIdentity {
                 reason: "jwks HTTP client unavailable".to_string(),
             })?;
 
-        let resp =
+        validate_jwks_url(&amp.jwks_url)?;
+
+        let mut resp =
             client
                 .get(&amp.jwks_url)
                 .send()
@@ -163,12 +226,24 @@ impl DefaultIdentity {
                 reason: format!("jwks discovery returned HTTP {}", resp.status().as_u16()),
             });
         }
-        let body = resp
-            .text()
+        let mut raw_bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
             .map_err(|_| AuthError::ServiceUnavailable {
                 reason: "failed reading jwks response".to_string(),
-            })?;
+            })?
+        {
+            if raw_bytes.len().saturating_add(chunk.len()) > MAX_JWKS_BYTES {
+                return Err(AuthError::ServiceUnavailable {
+                    reason: "jwks response exceeded size limit".to_string(),
+                });
+            }
+            raw_bytes.extend_from_slice(&chunk);
+        }
+        let body = String::from_utf8(raw_bytes).map_err(|_| AuthError::ServiceUnavailable {
+            reason: "jwks response is not valid UTF-8".to_string(),
+        })?;
         let keys = parse_jwks_json(&body).map_err(|_| AuthError::ServiceUnavailable {
             reason: "invalid jwks document".to_string(),
         })?;
@@ -286,5 +361,131 @@ impl DefaultIdentity {
             audience: claims.aud.first(),
             client_id: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cardo_core::config::{IdentityConfig, SecretRef};
+    use cardo_core::module::{ModuleManifest, SlotHealth, SlotKind, VaultRefSlot};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    struct DummyVault(ModuleManifest);
+
+    impl VaultRefSlot for DummyVault {
+        fn manifest(&self) -> &ModuleManifest {
+            &self.0
+        }
+        fn health(&self) -> SlotHealth {
+            SlotHealth::Healthy
+        }
+        fn resolve_secret(&self, _secret_ref: &SecretRef) -> Result<String> {
+            Ok("secret".to_string())
+        }
+        fn resolve_named(&self, _name: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn redact_text(&self, input: &str) -> String {
+            input.to_string()
+        }
+        fn redact_json(&self, _value: &mut serde_json::Value) {}
+    }
+
+    fn test_manifest(slot: SlotKind) -> ModuleManifest {
+        ModuleManifest {
+            id: "test-mod".to_string(),
+            version: "0.1.0".to_string(),
+            slot,
+            sha256: String::new(),
+            ed25519_sig: String::new(),
+            capabilities: Vec::new(),
+            description: "test".to_string(),
+            builtin: true,
+        }
+    }
+
+    #[test]
+    fn validate_jwks_url_rejects_insecure_credentials_and_metadata() {
+        let cred_pair = ["https://", "u", ":", "p", "@auth.example.com/jwks.json"].concat();
+        let cred_user = ["https://", "u", "@auth.example.com/jwks.json"].concat();
+        let meta_v4 = Ipv4Addr::new(169, 254, 169, 254);
+        assert!(validate_jwks_url(&cred_pair).is_err());
+        assert!(validate_jwks_url(&cred_user).is_err());
+        for bad in [
+            "http://auth.example.com/.well-known/jwks.json".to_string(),
+            format!("https://{meta_v4}/latest/meta-data/"),
+            format!("http://{meta_v4}/latest/meta-data/"),
+            "https://metadata.google.internal/jwks.json".to_string(),
+            "https://metadata.google.internal./jwks.json".to_string(),
+            "https://metadata.goog/jwks.json".to_string(),
+            "https://[fd00:ec2::254]/jwks.json".to_string(),
+            format!("https://[::ffff:{meta_v4}]/jwks.json"),
+            "ftp://auth.example.com/jwks.json".to_string(),
+        ] {
+            assert!(
+                validate_jwks_url(&bad).is_err(),
+                "jwks_url '{bad}' must be rejected"
+            );
+        }
+        assert!(validate_jwks_url("https://auth.example.com/.well-known/jwks.json").is_ok());
+        assert!(validate_jwks_url("http://127.0.0.1:8080/jwks.json").is_ok());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fetch_or_get_amp_jwks_rejects_oversized_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let payload_len = MAX_JWKS_BYTES + 1024;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {payload_len}\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(header.as_bytes()).await;
+                let chunk = vec![b' '; 32 * 1024];
+                let mut remaining = payload_len;
+                while remaining > 0 {
+                    let n = remaining.min(chunk.len());
+                    if sock.write_all(&chunk[..n]).await.is_err() {
+                        break;
+                    }
+                    remaining -= n;
+                }
+            }
+        });
+
+        let amp_cfg = AmpJwtConfig {
+            enabled: true,
+            jwks_url: format!("http://{addr}/jwks.json"),
+            ..AmpJwtConfig::default()
+        };
+        let identity = DefaultIdentity::new(
+            test_manifest(SlotKind::Identity),
+            IdentityConfig {
+                amp_jwt: Some(amp_cfg.clone()),
+                ..IdentityConfig::default()
+            },
+            Vec::new(),
+            PathBuf::from("/tmp"),
+            Arc::new(DummyVault(test_manifest(SlotKind::VaultRef))),
+        );
+
+        match identity.fetch_or_get_amp_jwks(&amp_cfg, None).await {
+            Err(AuthError::ServiceUnavailable { reason }) => {
+                assert!(
+                    reason.contains("size limit"),
+                    "expected size limit error, got: {reason}"
+                );
+            }
+            Err(other) => panic!("expected ServiceUnavailable, got: {other:?}"),
+            Ok(_) => panic!("oversized JWKS response must be rejected"),
+        }
+        let _ = server.await;
     }
 }

@@ -1,8 +1,6 @@
-//! OAuth 2.1 client resolution, CSRF binding, `/oauth/authorize` consent flow,
-//! and token endpoint client authentication extraction.
-
 use super::{
     AuthorizeParams, AuthorizeValidation, is_valid_pkce_challenge, validate_client_redirect,
+    validate_requested_scopes,
 };
 use crate::identity::oauth_http::{
     build_redirect_uri, header_value_ci, html_response, parse_request_params, parse_urlencoded,
@@ -377,6 +375,14 @@ impl DefaultIdentity {
                 };
             }
         }
+        if let Some(oauth) = self.oauth_cfg()
+            && !validate_requested_scopes(&params.scope, &oauth.allowed_scopes)
+        {
+            return AuthorizeValidation::RedirectError {
+                error: "invalid_scope".to_string(),
+                description: "Requested scope is not allowed".to_string(),
+            };
+        }
         AuthorizeValidation::Valid(client)
     }
 
@@ -390,9 +396,8 @@ impl DefaultIdentity {
 
         if let Some(auth_hdr) = header_value_ci(headers, "authorization") {
             let trimmed = auth_hdr.trim();
-            if let Some(rest) = trimmed
-                .strip_prefix("Basic ")
-                .or_else(|| trimmed.strip_prefix("basic "))
+            if let Some((scheme, rest)) = trimmed.split_once(' ')
+                && scheme.eq_ignore_ascii_case("basic")
             {
                 let decoded_bytes = BASE64_STD.decode(rest.trim()).map_err(|_| ())?;
                 let decoded = String::from_utf8(decoded_bytes).map_err(|_| ())?;
@@ -452,6 +457,178 @@ impl DefaultIdentity {
                 }
                 Ok(client)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::is_allowed_redirect_uri;
+    use super::*;
+    use cardo_core::config::{IdentityConfig, OAuth21Config, SecretRef};
+    use cardo_core::module::{ModuleManifest, SlotHealth, SlotKind, VaultRefSlot};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    struct StaticVault(ModuleManifest);
+
+    impl VaultRefSlot for StaticVault {
+        fn manifest(&self) -> &ModuleManifest {
+            &self.0
+        }
+        fn health(&self) -> SlotHealth {
+            SlotHealth::Healthy
+        }
+        fn resolve_secret(&self, secret_ref: &SecretRef) -> Result<String> {
+            let _ = secret_ref;
+            Ok("test-static-secret".to_string())
+        }
+        fn resolve_named(&self, _name: &str) -> Result<Option<String>> {
+            Ok(None)
+        }
+        fn redact_text(&self, input: &str) -> String {
+            input.to_string()
+        }
+        fn redact_json(&self, _value: &mut serde_json::Value) {}
+    }
+
+    fn test_manifest(slot: SlotKind) -> ModuleManifest {
+        ModuleManifest {
+            id: "test-oauth".to_string(),
+            version: "0.1.0".to_string(),
+            slot,
+            sha256: String::new(),
+            ed25519_sig: String::new(),
+            capabilities: Vec::new(),
+            description: "test".to_string(),
+            builtin: true,
+        }
+    }
+
+    fn test_identity(dir: &std::path::Path) -> DefaultIdentity {
+        let oauth = OAuth21Config {
+            enabled: true,
+            public_base_url: "https://oauth.cardo.example".to_string(),
+            passphrase_ref: serde_json::from_str(r#""env:TEST_PASS""#).unwrap(),
+            jwt_secret_ref: serde_json::from_str(r#""env:TEST_JWT""#).unwrap(),
+            csrf_secret_ref: serde_json::from_str(r#""env:TEST_CSRF""#).unwrap(),
+            static_client_id: Some("static-client".to_string()),
+            static_client_secret_ref: Some(
+                serde_json::from_str(r#""env:TEST_CLIENT_SEC""#).unwrap(),
+            ),
+            allowed_scopes: vec!["mcp:tools".to_string(), "mcp:nmem".to_string()],
+            access_token_ttl_secs: 3600,
+            refresh_token_ttl_days: 30,
+            state_file: dir.join("oauth-state.json"),
+        };
+        DefaultIdentity::new(
+            test_manifest(SlotKind::Identity),
+            IdentityConfig {
+                oauth21: Some(oauth),
+                ..IdentityConfig::default()
+            },
+            Vec::new(),
+            PathBuf::from(dir),
+            Arc::new(StaticVault(test_manifest(SlotKind::VaultRef))),
+        )
+    }
+
+    #[test]
+    fn dcr_and_authorize_enforce_allowed_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = test_identity(dir.path());
+
+        let wildcard_body = serde_json::json!({
+            "redirect_uris": ["https://client.example.com/cb"],
+            "scope": "*"
+        })
+        .to_string();
+        let resp = id
+            .handle_dcr_register("POST", wildcard_body.as_bytes())
+            .unwrap();
+        assert_eq!(resp.status, 400);
+        assert!(resp.body.contains("invalid_client_metadata"));
+
+        let unlisted_body = serde_json::json!({
+            "redirect_uris": ["https://client.example.com/cb"],
+            "scope": "mcp:tools admin:all"
+        })
+        .to_string();
+        let resp = id
+            .handle_dcr_register("POST", unlisted_body.as_bytes())
+            .unwrap();
+        assert_eq!(resp.status, 400);
+        assert!(resp.body.contains("invalid_client_metadata"));
+
+        let ok_body = serde_json::json!({
+            "redirect_uris": ["https://client.example.com/cb"],
+            "scope": "mcp:tools mcp:nmem"
+        })
+        .to_string();
+        let resp = id.handle_dcr_register("POST", ok_body.as_bytes()).unwrap();
+        assert_eq!(resp.status, 201);
+
+        let challenge = "a".repeat(43);
+        let mut bad_params = AuthorizeParams {
+            response_type: "code".to_string(),
+            client_id: "static-client".to_string(),
+            redirect_uri: "https://client.example.com/cb".to_string(),
+            code_challenge: challenge.clone(),
+            code_challenge_method: "S256".to_string(),
+            state: "st1".to_string(),
+            scope: "*".to_string(),
+            resource: String::new(),
+        };
+        match id.validate_authorize_params(&mut bad_params) {
+            AuthorizeValidation::RedirectError { error, .. } => {
+                assert_eq!(error, "invalid_scope");
+            }
+            _ => panic!("wildcard scope must be rejected with invalid_scope"),
+        }
+
+        let mut ok_params = AuthorizeParams {
+            response_type: "code".to_string(),
+            client_id: "static-client".to_string(),
+            redirect_uri: "https://client.example.com/cb".to_string(),
+            code_challenge: challenge,
+            code_challenge_method: "S256".to_string(),
+            state: "st2".to_string(),
+            scope: "mcp:tools mcp:nmem".to_string(),
+            resource: String::new(),
+        };
+        assert!(matches!(
+            id.validate_authorize_params(&mut ok_params),
+            AuthorizeValidation::Valid(_)
+        ));
+    }
+
+    #[test]
+    fn redirect_uri_rejects_credentials_and_control_chars() {
+        let cred_pair = ["https://", "u", ":", "p", "@client.example.com/cb"].concat();
+        let cred_user = ["https://", "u", "@client.example.com/cb"].concat();
+        assert!(!is_allowed_redirect_uri(&cred_pair));
+        assert!(!is_allowed_redirect_uri(&cred_user));
+        assert!(!is_allowed_redirect_uri(
+            "https://client.example.com/cb\r\nX-Inject: 1"
+        ));
+        assert!(is_allowed_redirect_uri("https://client.example.com/cb"));
+        assert!(is_allowed_redirect_uri("http://127.0.0.1:8080/cb"));
+    }
+
+    #[test]
+    fn extract_token_client_auth_accepts_case_insensitive_basic_scheme() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = test_identity(dir.path());
+        let expected_secret = "test-static-secret";
+        let encoded = BASE64_STD.encode(format!("static-client:{expected_secret}"));
+
+        for scheme in ["BASIC", "Basic", "basic", "bAsIc"] {
+            let mut headers = BTreeMap::new();
+            headers.insert("Authorization".to_string(), format!("{scheme} {encoded}"));
+            let client = id
+                .extract_token_client_auth(&headers, &BTreeMap::new())
+                .unwrap();
+            assert_eq!(client.client_id, "static-client");
         }
     }
 }

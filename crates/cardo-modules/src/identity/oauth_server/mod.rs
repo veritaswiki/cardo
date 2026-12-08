@@ -1,7 +1,3 @@
-//! OAuth 2.1 server endpoints: RFC 9728/8414 `.well-known` discovery, RFC 7591 DCR,
-//! `/oauth/authorize` (PKCE S256 + CSRF + consent), `/oauth/token` (authorization_code
-//! & single-use refresh rotation), and RFC 8707 resource audience isolation.
-
 use super::oauth_http::{cors_no_content, json_response};
 use super::oauth_store::{ClientKind, OAuthJwtClaims, RegisteredClient, ResolvedClient};
 use super::{AudienceClaim, DefaultIdentity, MAX_DCR_CLIENTS, MAX_OAUTH_BODY_BYTES};
@@ -52,7 +48,6 @@ impl DefaultIdentity {
             .unwrap_or_else(|| base_url.to_string());
         let now_ms = Utc::now().timestamp_millis();
 
-        // 1. Check opaque OAuth 2.1 access token store
         let token_hash = sha256_hex(token.as_bytes());
         let opaque_hit = {
             let mut store =
@@ -94,7 +89,6 @@ impl DefaultIdentity {
             });
         }
 
-        // 2. Fallback: HS256 OAuth JWT signed with jwt_secret_ref
         if token.split('.').count() == 3
             && let Ok(jwt_secret) = self.vault.resolve_secret(&oauth.jwt_secret_ref)
         {
@@ -152,10 +146,6 @@ impl DefaultIdentity {
         })
     }
 
-    // -----------------------------------------------------------------------
-    // OAuth 2.1 HTTP Endpoint Handlers
-    // -----------------------------------------------------------------------
-
     pub(in crate::identity) fn handle_well_known(
         &self,
         method: &str,
@@ -190,7 +180,6 @@ impl DefaultIdentity {
             )));
         };
 
-        // RFC 8414 Authorization Server Metadata (root and path-inserted variants)
         if path == "/.well-known/oauth-authorization-server"
             || path.starts_with("/.well-known/oauth-authorization-server/")
         {
@@ -214,7 +203,6 @@ impl DefaultIdentity {
             return Ok(Some(json_response(200, &body, &[])));
         }
 
-        // RFC 9728 Protected Resource Metadata (root)
         if path == "/.well-known/oauth-protected-resource" {
             let body = serde_json::json!({
                 "resource": base,
@@ -225,7 +213,6 @@ impl DefaultIdentity {
             return Ok(Some(json_response(200, &body, &[])));
         }
 
-        // RFC 9728 Protected Resource Metadata (subpath)
         if let Some(sub) = path.strip_prefix("/.well-known/oauth-protected-resource") {
             let norm_sub = normalize_route_path(sub);
             if let Some(desc) = self.resources_by_path.get(&norm_sub) {
@@ -412,6 +399,18 @@ impl DefaultIdentity {
             .filter(|s| !s.is_empty())
             .map(|s| s.chars().take(200).collect::<String>())
             .unwrap_or_else(|| "mcp:tools".to_string());
+        if let Some(oauth) = self.oauth_cfg()
+            && !validate_requested_scopes(&scope, &oauth.allowed_scopes)
+        {
+            return Ok(json_response(
+                400,
+                &serde_json::json!({
+                    "error": "invalid_client_metadata",
+                    "error_description": "Requested scope is not allowed"
+                }),
+                &[],
+            ));
+        }
 
         let client_id = format!("dcr_{}", random_base64url(16));
         let issued_at = Utc::now().timestamp();
@@ -539,19 +538,31 @@ pub(in crate::identity) fn resource_matches_audience(
     if tok == exp {
         return true;
     }
-    // A token minted without a narrower RFC 8707 resource defaults to `base_url`.
-    // A token explicitly bound to Resource A (`base/mcp/a`) NEVER matches Resource B (`base/mcp/b`).
     tok == base && (exp == base || exp.starts_with(&format!("{base}/")))
 }
 
+pub(in crate::identity) fn validate_requested_scopes(
+    raw_scope: &str,
+    allowed_scopes: &[String],
+) -> bool {
+    if raw_scope.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    let mut tokens = raw_scope.split_ascii_whitespace().peekable();
+    if tokens.peek().is_none() {
+        return false;
+    }
+    allowed_scopes.is_empty() || tokens.all(|t| allowed_scopes.iter().any(|a| a == t))
+}
+
 pub(in crate::identity) fn is_allowed_redirect_uri(uri: &str) -> bool {
-    if uri.is_empty() || uri.len() > 2048 {
+    if uri.is_empty() || uri.len() > 2048 || uri.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return false;
     }
     let Ok(parsed) = Url::parse(uri) else {
         return false;
     };
-    if parsed.fragment().is_some() {
+    if parsed.fragment().is_some() || !parsed.username().is_empty() || parsed.password().is_some() {
         return false;
     }
     let Some(host) = parsed.host_str() else {
@@ -577,7 +588,6 @@ pub(in crate::identity) fn validate_client_redirect(
     if client.redirect_uris.iter().any(|u| u == candidate) {
         return true;
     }
-    // RFC 8252 §7.3: loopback HTTP redirect URIs allow dynamic port numbers.
     let Ok(cand_url) = Url::parse(candidate) else {
         return false;
     };
