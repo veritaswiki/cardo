@@ -1,6 +1,3 @@
-//! Constant-time comparisons, SHA-256 & Ed25519 helpers, HMAC-SHA256 anti-replay
-//! probe signing/verification, and strict `0700`/`0600` atomic file IO utilities.
-
 use anyhow::{Context, Result, bail};
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -20,13 +17,11 @@ use subtle::ConstantTimeEq;
 
 type HmacSha256 = Hmac<Sha256>;
 
-/// Default allowed timestamp skew window (in seconds) for probe HMAC payloads.
 pub const DEFAULT_PROBE_REPLAY_WINDOW_SECS: u64 = 300;
-/// Upper bound on in-memory entries retained by `ReplayGuard`.
 pub const MAX_REPLAY_ENTRIES: usize = 16_384;
+pub const MAX_REPLAY_NONCE_BYTES: usize = 128;
 const IO_BUF_BYTES: usize = 64 * 1024;
 
-/// Constant-time equality over byte slices.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
@@ -34,49 +29,38 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     bool::from(a.ct_eq(b))
 }
 
-/// Constant-time equality over UTF-8 strings using SHA-256 digests so token
-/// length differences cannot leak timing side-channels.
 pub fn constant_time_str_eq(a: &str, b: &str) -> bool {
     let ha = Sha256::digest(a.as_bytes());
     let hb = Sha256::digest(b.as_bytes());
     bool::from(ha.ct_eq(&hb)) && a.len() == b.len()
 }
 
-/// Computes lowercase hex SHA-256 over an in-memory slice.
 pub fn sha256_hex(data: &[u8]) -> String {
     let digest = Sha256::digest(data);
     hex::encode(digest)
 }
 
-/// Encodes bytes as unpadded URL-safe Base64 (RFC 4648 §5, used for JWT & PKCE S256).
 pub fn base64url_encode(data: &[u8]) -> String {
     URL_SAFE_NO_PAD.encode(data)
 }
 
-/// Decodes unpadded URL-safe Base64.
 pub fn base64url_decode(raw: &str) -> Result<Vec<u8>> {
     URL_SAFE_NO_PAD
         .decode(raw.trim())
         .context("invalid base64url payload")
 }
 
-/// Computes an OAuth 2.1 PKCE `S256` code challenge (`BASE64URL(SHA256(verifier))`).
 pub fn pkce_s256_challenge(code_verifier: &str) -> String {
     let digest = Sha256::digest(code_verifier.as_bytes());
     base64url_encode(&digest)
 }
 
-/// Generates `num_bytes` cryptographically secure random bytes encoded as unpadded base64url.
 pub fn random_base64url(num_bytes: usize) -> String {
     let mut buf = vec![0u8; num_bytes];
     rand::rngs::OsRng.fill_bytes(&mut buf);
     base64url_encode(&buf)
 }
 
-/// Generates a prefixed high-entropy opaque token (`<prefix>_<43-char base64url>`,
-/// 256 bits of OS entropy), such as `cardo_pat_<43-char>` or `cardo_sid_<43-char>`.
-///
-/// Accepts either `"cardo_pat"` or `"cardo_pat_"` without duplicating the separator.
 pub fn generate_prefixed_token(prefix: &str) -> String {
     let clean = prefix.trim();
     let secret = random_base64url(32);
@@ -89,8 +73,6 @@ pub fn generate_prefixed_token(prefix: &str) -> String {
     }
 }
 
-/// Computes lowercase hex SHA-256 over an opaque token string for constant-time DB lookup
-/// without persisting plaintext session or API token secrets.
 pub fn hash_token_sha256_hex(token: &str) -> String {
     sha256_hex(token.as_bytes())
 }
@@ -100,8 +82,6 @@ const ARGON2ID_ITERATIONS: u32 = 2;
 const ARGON2ID_PARALLELISM: u32 = 1;
 const MAX_PASSWORD_BYTES: usize = 1024;
 
-/// Hashes a user password with Argon2id (OWASP baseline: `m=19456 KiB`, `t=2`, `p=1`,
-/// fresh 128-bit CSPRNG salt) and returns a standard PHC string (`$argon2id$v=19$...`).
 pub fn hash_password_argon2id(password: &str) -> Result<String> {
     if password.is_empty() {
         bail!("password must not be empty");
@@ -127,8 +107,6 @@ pub fn hash_password_argon2id(password: &str) -> Result<String> {
     Ok(phc.to_string())
 }
 
-/// Verifies a plaintext password against an Argon2id PHC hash string in constant time.
-/// Rejects malformed hashes and non-Argon2id algorithms fail-closed.
 pub fn verify_password_argon2id(password: &str, phc_hash: &str) -> bool {
     if password.is_empty() || password.len() > MAX_PASSWORD_BYTES || phc_hash.trim().is_empty() {
         return false;
@@ -144,7 +122,6 @@ pub fn verify_password_argon2id(password: &str, phc_hash: &str) -> bool {
         .is_ok()
 }
 
-/// Computes HMAC-SHA256 over `data` using `key` and encodes the digest as unpadded base64url.
 pub fn hmac_sha256_b64url(key: &[u8], data: &[u8]) -> String {
     let mut mac =
         HmacSha256::new_from_slice(key).expect("HMAC-SHA256 accepts keys of any byte length"); // INVARIANT: HMAC accepts any key length
@@ -152,11 +129,6 @@ pub fn hmac_sha256_b64url(key: &[u8], data: &[u8]) -> String {
     base64url_encode(&mac.finalize().into_bytes())
 }
 
-// ---------------------------------------------------------------------------
-// Ed25519 Signing & Verification Helpers
-// ---------------------------------------------------------------------------
-
-/// Generates a fresh Ed25519 signing key and its lowercase hex-encoded 32-byte public key.
 pub fn generate_ed25519_keypair() -> (SigningKey, String) {
     let mut seed = [0u8; 32];
     rand::rngs::OsRng.fill_bytes(&mut seed);
@@ -165,7 +137,6 @@ pub fn generate_ed25519_keypair() -> (SigningKey, String) {
     (signing_key, pubkey_hex)
 }
 
-/// Validates and decodes a 32-byte lowercase/uppercase hex Ed25519 public key.
 pub fn verify_ed25519_pubkey_hex(pubkey_hex: &str) -> Result<VerifyingKey> {
     let raw = hex::decode(pubkey_hex.trim())
         .with_context(|| "invalid hex encoding in Ed25519 public key")?;
@@ -175,13 +146,11 @@ pub fn verify_ed25519_pubkey_hex(pubkey_hex: &str) -> Result<VerifyingKey> {
     VerifyingKey::from_bytes(&bytes).context("invalid Ed25519 public key point")
 }
 
-/// Signs arbitrary bytes with an Ed25519 `SigningKey` and returns the 64-byte hex signature.
 pub fn sign_ed25519_hex(signing_key: &SigningKey, payload: &[u8]) -> String {
     let sig = signing_key.sign(payload);
     hex::encode(sig.to_bytes())
 }
 
-/// Verifies a hex-encoded 64-byte Ed25519 signature strictly (`verify_strict`) over `payload`.
 pub fn verify_ed25519_hex(pubkey_hex: &str, payload: &[u8], sig_hex: &str) -> Result<()> {
     let vk = verify_ed25519_pubkey_hex(pubkey_hex)?;
     let sig_raw =
@@ -194,7 +163,6 @@ pub fn verify_ed25519_hex(pubkey_hex: &str, payload: &[u8], sig_hex: &str) -> Re
         .context("Ed25519 signature verification failed")
 }
 
-/// Computes lowercase hex SHA-256 and byte size of a file using bounded buffers.
 pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
     let mut file = File::open(path)
         .with_context(|| format!("failed to open {} for sha256", path.display()))?;
@@ -216,7 +184,6 @@ pub fn sha256_file(path: &Path) -> Result<(String, u64)> {
     Ok((hex::encode(hasher.finalize()), total))
 }
 
-/// Signs a probe payload with HMAC-SHA256 over `"{timestamp}.{nonce}." || body`.
 pub fn sign_probe_payload(
     secret: &[u8],
     timestamp: i64,
@@ -226,8 +193,14 @@ pub fn sign_probe_payload(
     if secret.is_empty() {
         bail!("probe HMAC secret must not be empty");
     }
-    if nonce.trim().is_empty() || nonce.contains('.') || nonce.len() > 128 {
-        bail!("probe nonce must be 1..=128 non-empty chars without '.'");
+    if nonce.trim().is_empty()
+        || nonce.contains('.')
+        || nonce.len() > MAX_REPLAY_NONCE_BYTES
+        || nonce.chars().any(char::is_control)
+    {
+        bail!(
+            "probe nonce must be 1..={MAX_REPLAY_NONCE_BYTES} non-empty chars without '.' or control characters"
+        );
     }
     let mut mac =
         HmacSha256::new_from_slice(secret).context("failed initializing HMAC-SHA256 key")?;
@@ -239,8 +212,6 @@ pub fn sign_probe_payload(
     Ok(hex::encode(mac.finalize().into_bytes()))
 }
 
-/// Verifies an HMAC-SHA256 probe payload signature and checks timestamp skew
-/// within `max_skew_secs` (pass `DEFAULT_PROBE_REPLAY_WINDOW_SECS` for 300s).
 pub fn verify_probe_payload(
     secret: &[u8],
     timestamp: i64,
@@ -267,8 +238,6 @@ pub fn verify_probe_payload(
     Ok(())
 }
 
-/// Thread-safe, memory-bounded anti-replay cache tracking seen `(timestamp, nonce)`
-/// tokens within a dynamically updatable sliding replay window.
 #[derive(Debug)]
 pub struct ReplayGuard {
     window_secs: AtomicU64,
@@ -293,13 +262,11 @@ impl ReplayGuard {
         self.window_secs.load(Ordering::Acquire)
     }
 
-    /// Dynamically updates the allowed replay timestamp window (e.g. on config hot-reload).
     pub fn set_window_secs(&self, window_secs: u64) {
         self.window_secs
             .store(window_secs.max(1), Ordering::Release);
     }
 
-    /// Verifies both HMAC signature freshness and single-use nonce uniqueness.
     pub fn verify_and_record(
         &self,
         secret: &[u8],
@@ -309,6 +276,14 @@ impl ReplayGuard {
         signature_hex: &str,
         now_ts: i64,
     ) -> Result<()> {
+        if nonce.trim().is_empty()
+            || nonce.len() > MAX_REPLAY_NONCE_BYTES
+            || nonce.chars().any(char::is_control)
+        {
+            bail!(
+                "probe nonce must be 1..={MAX_REPLAY_NONCE_BYTES} non-empty bytes without control characters"
+            );
+        }
         let window = self.window_secs();
         verify_probe_payload(
             secret,
@@ -344,7 +319,6 @@ impl ReplayGuard {
     }
 }
 
-/// Creates directory (including parents) and sets mode `0700` on Unix.
 pub fn ensure_dir_0700(path: &Path) -> Result<()> {
     std::fs::create_dir_all(path)
         .with_context(|| format!("failed creating directory {}", path.display()))?;
@@ -357,7 +331,6 @@ pub fn ensure_dir_0700(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Enforces `0600` permissions on an existing non-symlink file on Unix (no-op on non-Unix).
 pub fn set_file_0600(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
@@ -377,8 +350,6 @@ pub fn set_file_0600(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Atomically writes `bytes` to `path` via a sibling temp file, fsyncing and
-/// enforcing Unix file `mode` (e.g. `0o600` or `0o755`) before rename.
 pub fn atomic_write_file_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let parent = path
         .parent()
@@ -444,12 +415,10 @@ pub fn atomic_write_file_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()
     write_res
 }
 
-/// Atomically writes `data` to `path` with strict `0600` permissions on Unix.
 pub fn write_file_0600(path: &Path, data: &[u8]) -> Result<()> {
     atomic_write_file_mode(path, data, 0o600)
 }
 
-/// Verifies on Unix that `path` has no group or world permission bits (`mode & 0o077 == 0`).
 pub fn verify_mode_0600(path: &Path) -> Result<()> {
     let meta =
         std::fs::metadata(path).with_context(|| format!("failed stat on {}", path.display()))?;
@@ -472,7 +441,6 @@ pub fn verify_mode_0600(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Computes raw SHA-256 digest bytes (used for PKCE S256 challenges).
 pub fn sha256_digest(input: &[u8]) -> [u8; 32] {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
@@ -492,7 +460,6 @@ mod tests {
         assert!(constant_time_str_eq("token-abc", "token-abc"));
         assert!(!constant_time_str_eq("token-abc", "token-abd"));
 
-        // RFC 7636 Appendix B test vector
         assert_eq!(
             pkce_s256_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
             "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
@@ -525,7 +492,6 @@ mod tests {
             let emode = std::fs::metadata(&exec_file).unwrap().permissions().mode() & 0o777;
             assert_eq!(emode, 0o755);
 
-            // Symlink refusal: set_file_0600 must reject symlinks and not chmod the target
             let link_target = secure_dir.join("target.txt");
             std::fs::write(&link_target, b"target").unwrap();
             std::fs::set_permissions(&link_target, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -559,7 +525,6 @@ mod tests {
         assert_eq!(mac1, mac2);
         assert_ne!(mac1, mac3);
 
-        // ReplayGuard: dynamic window update + bounded memory cap evicting oldest timestamp
         let guard = ReplayGuard::with_max_entries(300, 3);
         let secret = b"probe-secret";
         let body = b"{}";
@@ -573,7 +538,6 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(guard.seen.lock().unwrap().len(), 3);
-        // Most recent entries remain protected against replay
         let recent_sig = sign_probe_payload(secret, now + 4, "n-4", body).unwrap();
         assert!(
             guard
@@ -581,7 +545,6 @@ mod tests {
                 .is_err()
         );
 
-        // Dynamic window shrinkage rejects previously acceptable skew
         guard.set_window_secs(10);
         assert_eq!(guard.window_secs(), 10);
         let old_sig = sign_probe_payload(secret, now - 30, "n-skew", body).unwrap();
@@ -590,6 +553,46 @@ mod tests {
                 .verify_and_record(secret, now - 30, "n-skew", body, &old_sig, now)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn replay_guard_rejects_oversized_and_control_char_nonces() {
+        let guard = ReplayGuard::with_max_entries(300, 8);
+        let secret = b"probe-secret";
+        let body = b"{}";
+        let now = 1_760_000_000i64;
+
+        let oversized = "a".repeat(MAX_REPLAY_NONCE_BYTES + 1);
+        assert!(
+            guard
+                .verify_and_record(secret, now, &oversized, body, "00", now)
+                .is_err()
+        );
+        assert!(
+            guard
+                .verify_and_record(secret, now, "", body, "00", now)
+                .is_err()
+        );
+        assert!(
+            guard
+                .verify_and_record(secret, now, "   ", body, "00", now)
+                .is_err()
+        );
+        for bad_nonce in ["bad\nnonce", "bad\rnonce", "bad\0nonce", "bad\tnonce"] {
+            assert!(
+                guard
+                    .verify_and_record(secret, now, bad_nonce, body, "00", now)
+                    .is_err()
+            );
+        }
+        assert!(guard.seen.lock().unwrap().is_empty());
+
+        let max_valid = "n".repeat(MAX_REPLAY_NONCE_BYTES);
+        let valid_sig = sign_probe_payload(secret, now, &max_valid, body).unwrap();
+        guard
+            .verify_and_record(secret, now, &max_valid, body, &valid_sig, now)
+            .unwrap();
+        assert_eq!(guard.seen.lock().unwrap().len(), 1);
     }
 
     #[test]
@@ -615,14 +618,12 @@ mod tests {
         assert!(hash_password_argon2id("").is_err());
         assert!(hash_password_argon2id(&"a".repeat(MAX_PASSWORD_BYTES + 1)).is_err());
 
-        // Reject algorithm downgrade from argon2id to argon2i
         let downgraded = phc1.replacen("$argon2id$", "$argon2i$", 1);
         assert!(!verify_password_argon2id(
             "correct horse battery staple",
             &downgraded
         ));
 
-        // Prefixed tokens (`cardo_pat_` / `cardo_sid_`) + SHA-256 hex digest
         let pat_a = generate_prefixed_token("cardo_pat");
         let pat_b = generate_prefixed_token("cardo_pat_");
         let sid_a = generate_prefixed_token("cardo_sid");
