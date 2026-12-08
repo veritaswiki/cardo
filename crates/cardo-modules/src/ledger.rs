@@ -1,8 +1,3 @@
-//! 艮 (`LedgerSlot`) — Ring-buffered unified redacted log & pulse pipeline,
-//! allowlisted local file tailing & systemd journal reading via
-//! `cardo_core::exec::run_cmd`, edge `ProbeLogBatch` ingestion with mandatory
-//! redaction, full `LogQuery` filtering, and redacted `DiagnosticBundle` export.
-
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use cardo_core::CARDO_VERSION;
@@ -21,6 +16,8 @@ use cardo_core::module::{
 use cardo_core::telemetry::is_valid_unit_name;
 use chrono::Utc;
 use std::collections::{BTreeSet, HashSet, VecDeque};
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,8 +28,11 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 const MAX_LOG_RING_ENTRIES: usize = 10_000;
 const TAIL_READ_BYTES: u64 = 128 * 1024;
 const MAX_TAIL_LINES_PER_FILE: usize = 200;
+const MAX_LOG_LINE_BYTES: usize = 4096;
+const MAX_PROBE_NODE_ID_BYTES: usize = 128;
+const MAX_PROBE_SERVICE_BYTES: usize = 128;
+const TRUNCATED_SUFFIX: &str = "...[truncated]";
 
-/// Builtin 艮 (`LedgerSlot`) implementation.
 pub struct DefaultLedger {
     manifest: ModuleManifest,
     guard: CapabilityGuard,
@@ -165,7 +165,9 @@ impl DefaultLedger {
                     if trimmed.is_empty() {
                         continue;
                     }
-                    let redacted = self.vault.redact_text(trimmed);
+                    let bounded =
+                        truncate_utf8_bytes(trimmed, MAX_LOG_LINE_BYTES, TRUNCATED_SUFFIX);
+                    let redacted = self.vault.redact_text(&bounded);
                     let severity = Severity::infer_from_log_line(&redacted);
                     out.push(LogEntry {
                         id: Some((idx + 1) as i64),
@@ -191,23 +193,45 @@ impl DefaultLedger {
     }
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize, suffix: &str) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = 0usize;
+    for (idx, ch) in s.char_indices() {
+        let next = idx + ch.len_utf8();
+        if next > max_bytes {
+            break;
+        }
+        end = next;
+    }
+    let prefix = s.get(..end).unwrap_or("");
+    let mut out = String::with_capacity(prefix.len() + suffix.len());
+    out.push_str(prefix);
+    out.push_str(suffix);
+    out
+}
+
 async fn tail_file_lines(
     path: &Path,
     max_bytes: u64,
     max_lines: usize,
 ) -> Result<(Vec<String>, Option<SystemTime>)> {
-    let pre_meta = tokio::fs::metadata(path).await?;
-    let pre_modified = pre_meta.modified().ok();
-    if !pre_meta.is_file() {
-        return Ok((Vec::new(), pre_modified));
+    let link_meta = tokio::fs::symlink_metadata(path).await?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        bail!("tail log source must be a regular non-symlink file");
     }
     let mut file = File::open(path).await?;
-    let meta = file.metadata().await?;
-    let modified = meta.modified().ok();
-    if !meta.is_file() {
-        return Ok((Vec::new(), modified));
+    let opened_meta = file.metadata().await?;
+    if !opened_meta.file_type().is_file() {
+        bail!("opened tail log source is not a regular file");
     }
-    let len = meta.len();
+    #[cfg(unix)]
+    if link_meta.dev() != opened_meta.dev() || link_meta.ino() != opened_meta.ino() {
+        bail!("tail log source changed between metadata check and open");
+    }
+    let modified = opened_meta.modified().ok();
+    let len = opened_meta.len();
     let truncated_head = len > max_bytes;
     if truncated_head {
         file.seek(SeekFrom::Start(len - max_bytes)).await?;
@@ -227,7 +251,7 @@ async fn tail_file_lines(
         .lines()
         .map(str::trim_end)
         .filter(|l| !l.is_empty())
-        .map(String::from)
+        .map(|l| truncate_utf8_bytes(l, MAX_LOG_LINE_BYTES, TRUNCATED_SUFFIX))
         .collect();
     if lines.len() > max_lines {
         let start = lines.len() - max_lines;
@@ -286,21 +310,25 @@ impl LedgerSlot for DefaultLedger {
         if !self.config.accept_probe_logs {
             bail!("probe log ingestion is disabled in ledger configuration");
         }
-        let node_id = batch.node_id.trim();
-        if node_id.is_empty() {
+        let raw_node_id = batch.node_id.trim();
+        if raw_node_id.is_empty() {
             bail!("probe log batch node_id must not be empty");
         }
+        let node_id = truncate_utf8_bytes(raw_node_id, MAX_PROBE_NODE_ID_BYTES, "");
 
         let mut ingested = 0usize;
         for rec in batch.records {
-            let redacted = self.vault.redact_text(&rec.message);
+            let service = truncate_utf8_bytes(rec.service.trim(), MAX_PROBE_SERVICE_BYTES, "");
+            let bounded_msg =
+                truncate_utf8_bytes(&rec.message, MAX_LOG_LINE_BYTES, TRUNCATED_SUFFIX);
+            let redacted = self.vault.redact_text(&bounded_msg);
             self.push_entry(LogEntry {
                 id: Some(self.alloc_id()),
                 ts: rec.ts,
                 req_id: None,
                 source: format!("probe:{node_id}"),
-                node_id: Some(node_id.to_string()),
-                service: Some(rec.service),
+                node_id: Some(node_id.clone()),
+                service: Some(service),
                 kind: StreamKind::ProbeLog,
                 severity: rec.severity,
                 status: None,
@@ -587,7 +615,6 @@ mod tests {
             .unwrap();
         assert_eq!(count, 2);
 
-        // Query only_errors
         let errs = ledger
             .query_logs(&LogQuery {
                 only_errors: true,
@@ -595,14 +622,13 @@ mod tests {
             })
             .await
             .unwrap();
-        assert_eq!(errs.total_matched, 3); // 1 pulse + 1 probe critical + 1 file ERROR
+        assert_eq!(errs.total_matched, 3);
         for e in &errs.entries {
             assert!(!e.message.contains(&leaked_tok));
             assert!(!e.message.contains(&leaked_email));
             assert!(!e.message.contains("987654"));
         }
 
-        // Filter by node_id + keyword
         let edge_only = ledger
             .query_logs(&LogQuery {
                 node_id: Some("edge-1".to_string()),
@@ -614,7 +640,6 @@ mod tests {
         assert_eq!(edge_only.total_matched, 1);
         assert!(edge_only.entries[0].message.contains("[REDACTED_CUSTOM]"));
 
-        // Export fully redacted diagnostic bundle
         let ctx = RuntimeContext {
             config: CardoConfig::default(),
             active_streams: 1,
@@ -710,10 +735,11 @@ mod tests {
     async fn tail_file_lines_bounds_read_discards_split_utf8_and_skips_non_regular_files() {
         let dir = tempfile::tempdir().unwrap();
 
-        let (dir_lines, _) = tail_file_lines(dir.path(), TAIL_READ_BYTES, 50)
-            .await
-            .unwrap();
-        assert!(dir_lines.is_empty());
+        assert!(
+            tail_file_lines(dir.path(), TAIL_READ_BYTES, 50)
+                .await
+                .is_err()
+        );
 
         let log_path = dir.path().join("utf8-large.log");
         let unit_line = "INFO 节点同步完成-🔥-status=ok\n";
@@ -748,5 +774,99 @@ mod tests {
                 .unwrap()
                 .starts_with(&format!("line-{:05}:", idx - 1))
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn tail_file_lines_rejects_symlink_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.log");
+        let link = dir.path().join("link.log");
+        std::fs::write(&target, b"INFO target line\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(tail_file_lines(&link, TAIL_READ_BYTES, 50).await.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn tail_file_lines_truncates_overlong_multibyte_utf8_lines_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("long-utf8.log");
+        let long_line = format!("INFO {}\n", "界🔥".repeat(1200));
+        assert!(long_line.len() > MAX_LOG_LINE_BYTES);
+        std::fs::write(&log_path, long_line.as_bytes()).unwrap();
+
+        let (lines, _) = tail_file_lines(&log_path, TAIL_READ_BYTES, 50)
+            .await
+            .unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].starts_with("INFO 界🔥"));
+        assert!(lines[0].ends_with(TRUNCATED_SUFFIX));
+        assert!(lines[0].len() <= MAX_LOG_LINE_BYTES + TRUNCATED_SUFFIX.len());
+        assert!(!lines[0].contains('\u{FFFD}'));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ingest_probe_logs_truncates_overlong_fields_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault: Arc<dyn VaultRefSlot> = Arc::new(DefaultVaultRef::new(
+            test_manifest(
+                SlotKind::VaultRef,
+                vec![Capability::ReadConfig, Capability::ReadSecretsRef],
+            ),
+            VaultConfig::default(),
+        ));
+        let ledger = DefaultLedger::new(
+            test_manifest(
+                SlotKind::Ledger,
+                vec![
+                    Capability::ReadConfig,
+                    Capability::ReadLogs,
+                    Capability::WriteLogs,
+                ],
+            ),
+            LedgerConfig {
+                accept_probe_logs: true,
+                ..LedgerConfig::default()
+            },
+            dir.path().to_path_buf(),
+            "hub-local".to_string(),
+            vault,
+        );
+
+        let now = Utc::now();
+        let overlong_node = "节".repeat(60);
+        let overlong_service = "服".repeat(60);
+        let overlong_message = "日🔥".repeat(1200);
+        assert!(overlong_node.len() > MAX_PROBE_NODE_ID_BYTES);
+        assert!(overlong_service.len() > MAX_PROBE_SERVICE_BYTES);
+        assert!(overlong_message.len() > MAX_LOG_LINE_BYTES);
+
+        let ingested = ledger
+            .ingest_probe_logs(ProbeLogBatch {
+                node_id: overlong_node,
+                sent_at: now,
+                records: vec![ProbeLogRecord {
+                    ts: now,
+                    service: overlong_service,
+                    severity: Severity::Warn,
+                    message: overlong_message,
+                }],
+            })
+            .unwrap();
+        assert_eq!(ingested, 1);
+
+        let resp = ledger.query_logs(&LogQuery::default()).await.unwrap();
+        assert_eq!(resp.entries.len(), 1);
+        let entry = &resp.entries[0];
+        let node_id = entry.node_id.as_deref().unwrap();
+        let service = entry.service.as_deref().unwrap();
+        assert!(!node_id.is_empty());
+        assert!(node_id.len() <= MAX_PROBE_NODE_ID_BYTES);
+        assert!(!service.is_empty());
+        assert!(service.len() <= MAX_PROBE_SERVICE_BYTES);
+        assert_eq!(entry.source, format!("probe:{node_id}"));
+        assert!(entry.message.ends_with(TRUNCATED_SUFFIX));
+        assert!(entry.message.len() <= MAX_LOG_LINE_BYTES + TRUNCATED_SUFFIX.len());
     }
 }
