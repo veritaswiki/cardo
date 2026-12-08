@@ -1,6 +1,3 @@
-//! Health & 4-page Desktop UI read endpoints (`/healthz`, `/api/{hub,network,ai-connect,logs,diagnostics,diagnostics/export,modules,outbound,update/status}`)
-//! served directly from single-operator `ArcSwap<RuntimeState>`.
-
 use crate::http_util::{api_err, require_caller_auth, scrub_text};
 use crate::state::KernelState;
 use crate::updater::{build_update_status_view, evaluate_current_idle_gate};
@@ -20,7 +17,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::warn;
 
-/// Hard upper bound (in bytes) for log filter query parameters (`keyword`, `source`, `node_id`, `service`).
 pub const MAX_LOG_FILTER_LEN: usize = 256;
 
 pub(super) async fn healthz_handler(
@@ -59,11 +55,19 @@ pub(super) async fn api_hub_handler(
     headers: HeaderMap,
 ) -> Response {
     let rt = state.runtime.load();
-    let _caller =
-        match require_caller_auth(&state, &rt, &Method::GET, "/api/hub", &headers, None).await {
-            Ok(c) => c,
-            Err(resp) => return resp,
-        };
+    let _caller = match require_caller_auth(
+        &state,
+        &rt,
+        &Method::GET,
+        "/api/hub",
+        &headers,
+        Some("admin:read"),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
 
     let cached = state.hub_snapshot.read().ok().and_then(|g| g.clone());
     let mut hub: HubSnapshot = match cached {
@@ -87,7 +91,7 @@ pub(super) async fn api_network_handler(
         &Method::GET,
         "/api/network",
         &headers,
-        None,
+        Some("admin:read"),
     )
     .await
     {
@@ -108,13 +112,19 @@ pub(super) async fn api_ai_connect_handler(
     headers: HeaderMap,
 ) -> Response {
     let rt = state.runtime.load();
-    let _caller =
-        match require_caller_auth(&state, &rt, &Method::GET, "/api/ai-connect", &headers, None)
-            .await
-        {
-            Ok(c) => c,
-            Err(resp) => return resp,
-        };
+    let _caller = match require_caller_auth(
+        &state,
+        &rt,
+        &Method::GET,
+        "/api/ai-connect",
+        &headers,
+        Some("admin:read"),
+    )
+    .await
+    {
+        Ok(c) => c,
+        Err(resp) => return resp,
+    };
 
     let recent_plans = rt.modules.control_mcp().recent_plans();
     let can_rollback = state.can_rollback();
@@ -254,8 +264,15 @@ pub(super) async fn api_modules_handler(
     headers: HeaderMap,
 ) -> Response {
     let rt = state.runtime.load();
-    if let Err(resp) =
-        require_caller_auth(&state, &rt, &Method::GET, "/api/modules", &headers, None).await
+    if let Err(resp) = require_caller_auth(
+        &state,
+        &rt,
+        &Method::GET,
+        "/api/modules",
+        &headers,
+        Some("admin:read"),
+    )
+    .await
     {
         return resp;
     }
@@ -268,8 +285,15 @@ pub(super) async fn api_outbound_handler(
     headers: HeaderMap,
 ) -> Response {
     let rt = state.runtime.load();
-    if let Err(resp) =
-        require_caller_auth(&state, &rt, &Method::GET, "/api/outbound", &headers, None).await
+    if let Err(resp) = require_caller_auth(
+        &state,
+        &rt,
+        &Method::GET,
+        "/api/outbound",
+        &headers,
+        Some("admin:read"),
+    )
+    .await
     {
         return resp;
     }
@@ -314,7 +338,7 @@ pub(super) async fn api_update_status_handler(
         &Method::GET,
         "/api/update/status",
         &headers,
-        None,
+        Some("admin:read"),
     )
     .await
     {

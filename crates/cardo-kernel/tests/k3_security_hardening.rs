@@ -590,3 +590,126 @@ async fn auth_store_failure_fails_closed_instead_of_granting_open_dev() -> Resul
     let _ = shutdown_tx.send(());
     Ok(())
 }
+
+#[tokio::test]
+async fn admin_read_endpoints_enforce_pat_scope_matrix_and_canonical_whitelist() -> Result<()> {
+    const ADMIN_READ_ENDPOINTS: [&str; 6] = [
+        "/api/hub",
+        "/api/network",
+        "/api/ai-connect",
+        "/api/modules",
+        "/api/outbound",
+        "/api/update/status",
+    ];
+
+    let tmp = TempDir::new()?;
+    let mut cfg = CardoConfig::default();
+    cfg.server.data_dir = tmp.path().join("data");
+    cfg.identity.accounts.enabled = true;
+    cfg.identity.accounts.require_auth = false;
+
+    let (addr, _state, shutdown_tx) = spawn_test_server(cfg, None, None).await?;
+    let base_url = format!("http://{addr}");
+    let client = reqwest::Client::new();
+
+    let session_token = register_operator(&client, &base_url).await?;
+
+    for (name, invalid_scopes) in [
+        ("empty-scopes", vec![]),
+        ("blank-scopes", vec!["   "]),
+        ("unknown-admin-write", vec!["admin:write"]),
+        ("unknown-root", vec!["root"]),
+        ("mixed-invalid", vec!["admin:read", "custom:scope"]),
+    ] {
+        let resp = client
+            .post(format!("{base_url}/api/tokens"))
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bearer {session_token}"),
+            )
+            .json(&json!({
+                "name": name,
+                "scopes": invalid_scopes,
+            }))
+            .send()
+            .await?;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected fail-closed 400 for {name}"
+        );
+    }
+
+    let models_pat = mint_pat(
+        &client,
+        &base_url,
+        &session_token,
+        "models-only",
+        &["models:invoke"],
+    )
+    .await?;
+    let mcp_read_pat = mint_pat(
+        &client,
+        &base_url,
+        &session_token,
+        "mcp-read-only",
+        &["mcp:read"],
+    )
+    .await?;
+    let admin_read_pat = mint_pat(
+        &client,
+        &base_url,
+        &session_token,
+        "admin-read",
+        &["admin:read"],
+    )
+    .await?;
+    let wildcard_pat = mint_pat(&client, &base_url, &session_token, "wildcard", &["*"]).await?;
+
+    for endpoint in ADMIN_READ_ENDPOINTS {
+        for (label, pat) in [("models:invoke", &models_pat), ("mcp:read", &mcp_read_pat)] {
+            let resp = client
+                .get(format!("{base_url}{endpoint}"))
+                .header(reqwest::header::AUTHORIZATION, format!("Bearer {pat}"))
+                .send()
+                .await?;
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "{label} PAT must be rejected on {endpoint}"
+            );
+            let body: Value = resp.json().await?;
+            assert_eq!(
+                body.pointer("/error/code").and_then(Value::as_str),
+                Some("insufficient_scope"),
+                "expected insufficient_scope for {label} on {endpoint}"
+            );
+        }
+
+        for (label, bearer) in [
+            ("admin:read PAT", &admin_read_pat),
+            ("wildcard PAT", &wildcard_pat),
+            ("operator session", &session_token),
+        ] {
+            let resp = client
+                .get(format!("{base_url}{endpoint}"))
+                .header(reqwest::header::AUTHORIZATION, format!("Bearer {bearer}"))
+                .send()
+                .await?;
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "{label} must be allowed on {endpoint}"
+            );
+            let body: Value = resp.json().await?;
+            assert_eq!(
+                body.get("ok").and_then(Value::as_bool),
+                Some(true),
+                "expected ok=true for {label} on {endpoint}"
+            );
+        }
+    }
+
+    let _ = shutdown_tx.send(());
+    Ok(())
+}

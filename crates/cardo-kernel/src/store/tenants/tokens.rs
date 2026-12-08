@@ -1,8 +1,6 @@
-//! Lightweight single-operator scoped PAT (`operator_tokens`) CRUD and lock-free loader.
-//! Stores ONLY SHA-256 token digests + display prefix + scopes + route allowlist (zero plaintext).
-
 use super::{ActiveOperatorTokenRow, TenantStoreError};
 use crate::store::{KernelStore, format_utc_ts, parse_utc_ts};
+use crate::tenant::normalize_pat_scopes;
 use anyhow::Result;
 use cardo_core::crypto::{generate_prefixed_token, hash_token_sha256_hex};
 use cardo_core::model::{ApiTokenCreated, ApiTokenView};
@@ -90,16 +88,7 @@ impl KernelStore {
             ));
         }
 
-        let clean_scopes: Vec<String> = scopes
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if clean_scopes.is_empty() {
-            return Err(TenantStoreError::InvalidInput(
-                "at least one token scope is required".to_string(),
-            ));
-        }
+        let clean_scopes = normalize_pat_scopes(scopes).map_err(TenantStoreError::InvalidInput)?;
 
         let clean_routes: Vec<String> = allowed_routes
             .into_iter()
