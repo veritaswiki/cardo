@@ -1,6 +1,3 @@
-//! Background pulse consumer, periodic telemetry collector, merged log queries,
-//! and module runtime context builders.
-
 use super::control::evaluate_runtime_alerts;
 use super::{KernelState, PulseEnvelope, RuntimeState};
 use crate::store::{DEFAULT_WORKSPACE_ID, KernelStore, MetricPoint};
@@ -21,10 +18,6 @@ use tokio::sync::mpsc;
 use tracing::warn;
 
 impl KernelState {
-    /// Spawns the Yin-plane bounded pulse consumer task that micro-batches up to
-    /// 256 queued pulses into a single `BEGIN IMMEDIATE ... COMMIT` SQLite
-    /// transaction via `insert_pulses_batch_for_node_with_workspace` and flushes
-    /// all remaining buffered pulses cleanly on shutdown.
     pub fn spawn_pulse_consumer(
         self: &Arc<Self>,
         mut pulse_rx: mpsc::Receiver<PulseEnvelope>,
@@ -103,7 +96,6 @@ impl KernelState {
 
             if !*pulse_shutdown_rx.borrow_and_update() {
                 loop {
-                    // Dispatch next SQLite batch whenever the writer is idle and pulses are staged.
                     if in_flight.is_none() {
                         if !pending.is_empty() {
                             let take_n = pending.len().min(PULSE_BATCH_MAX);
@@ -124,8 +116,6 @@ impl KernelState {
 
                     match in_flight.as_mut() {
                         Some(handle) if pending.len() < PULSE_STAGING_CAP => {
-                            // Pipeline: keep draining `pulse_rx` into bounded `pending` while
-                            // the blocking SQLite transaction commits, preventing Yang drops.
                             tokio::select! {
                                 biased;
                                 res = handle => {
@@ -159,8 +149,6 @@ impl KernelState {
                             }
                         }
                         Some(_) => {
-                            // Staging buffer hit hard memory cap: wait for current batch to commit
-                            // so bounded backpressure engages cleanly.
                             if let Some(handle) = in_flight.take() {
                                 await_persist(handle).await;
                             }
@@ -201,7 +189,6 @@ impl KernelState {
                 await_persist(handle).await;
             }
 
-            // Always drain all remaining buffered pulses in batches into SQLite before exiting.
             loop {
                 while pending.len() < PULSE_BATCH_MAX {
                     match pulse_rx.try_recv() {
@@ -219,7 +206,6 @@ impl KernelState {
         })
     }
 
-    /// Runs one Yin-plane telemetry/network/portal collection cycle and updates caches.
     pub async fn collect_snapshots_once(&self) -> (HubSnapshot, NetworkSnapshot) {
         let rt = self.runtime.load();
 
@@ -333,7 +319,6 @@ impl KernelState {
             .iter()
             .fold(hub_base, |acc, a| Severity::max_severity(acc, a.severity));
 
-        // Persist local node metric point to SQLite (7-day retention).
         if let Some(local) = net_snap
             .nodes
             .iter()
@@ -388,19 +373,30 @@ impl KernelState {
 
     pub fn spawn_periodic_collector(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let state = Arc::clone(self);
+        let mut shutdown_rx = self.subscribe_shutdown();
         tokio::spawn(async move {
+            if *shutdown_rx.borrow_and_update() {
+                return;
+            }
             loop {
                 let interval_secs = state.runtime.load().config.mesh.sample_interval_secs.max(5);
-                tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
+                }
+                if *shutdown_rx.borrow() {
+                    break;
+                }
                 let _ = state.collect_snapshots_once().await;
             }
         })
     }
 
-    /// Queries merged, deduplicated redacted logs from canonical SQLite `KernelStore`
-    /// and live `LedgerSlot` (tailed local files & journalctl).
-    /// Non-default tenant workspaces are strictly isolated to SQLite rows tagged with
-    /// their own `workspace_id` and NEVER see host `LedgerSlot` streams.
     pub async fn query_merged_logs(&self, query: &LogQuery) -> Result<LogsResponse> {
         let rt = self.runtime.load();
         let max_limit = rt.config.ledger.max_query_limit.max(1);
@@ -478,17 +474,6 @@ impl KernelState {
         })
     }
 
-    /// Builds a `RuntimeContext` snapshot for `ControlMcpSlot` and `LedgerSlot::export_diagnostics`.
-    pub async fn build_runtime_context(&self) -> RuntimeContext {
-        self.build_runtime_context_for_logs(Some(LogQuery {
-            limit: 100,
-            ..LogQuery::default()
-        }))
-        .await
-    }
-
-    /// Builds a `RuntimeContext` with an optional custom `LogQuery` (allowing `cardo_logs_query`
-    /// to query the full merged SQLite + Ledger store instead of a truncated 100-row slice).
     pub async fn build_runtime_context_for_logs(
         &self,
         log_query: Option<LogQuery>,
@@ -528,5 +513,38 @@ impl KernelState {
             recent_pulses,
             modules,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cardo_core::config::CardoConfig;
+
+    #[tokio::test]
+    async fn periodic_collector_exits_cleanly_on_shutdown() -> Result<()> {
+        let unique = format!(
+            "cardo-collector-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        );
+        let data_dir = std::env::temp_dir().join(unique);
+        tokio::fs::create_dir_all(&data_dir).await?;
+
+        let mut cfg = CardoConfig::default();
+        cfg.server.data_dir = data_dir.clone();
+        cfg.mesh.sample_interval_secs = 60;
+        let (state, _pulse_rx) = KernelState::initialize(cfg, None)?;
+
+        let handle = state.spawn_periodic_collector();
+        tokio::task::yield_now().await;
+        state.trigger_shutdown();
+
+        let finished = tokio::time::timeout(Duration::from_secs(1), handle).await;
+        assert!(finished.is_ok());
+        assert!(finished.is_ok_and(|res| res.is_ok()));
+
+        let _ = tokio::fs::remove_dir_all(&data_dir).await;
+        Ok(())
     }
 }

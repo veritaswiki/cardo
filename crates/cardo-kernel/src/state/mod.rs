@@ -1,7 +1,3 @@
-//! Dual-plane kernel runtime state (`ArcSwap<RuntimeState>` Yang snapshot +
-//! Yin-plane SQLite store, bounded non-blocking pulse channel, collector, and
-//! atomic self-checked config hot-swap with auto-rollback).
-
 use crate::store::{DEFAULT_WORKSPACE_ID, KernelStore};
 use crate::tenant::{LoginRateLimiter, OperatorTokenTable};
 use crate::updater::build_update_status_view;
@@ -18,12 +14,10 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{Mutex as TokioMutex, OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Mutex as TokioMutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 pub type ModuleBuilder = Arc<dyn Fn(&CardoConfig, PathBuf) -> Result<CardoModules> + Send + Sync>;
 
-/// Typed failure classification for `KernelState::rollback_config` so HTTP and
-/// Control MCP callers map policy blocks, missing backups, and self-check errors consistently.
 #[derive(Debug, Clone)]
 pub enum RollbackError {
     PolicyBlocked(String),
@@ -49,7 +43,9 @@ fn build_proxy_http_client(
     proxy_url: Option<&str>,
     disable_keepalive: bool,
 ) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none());
     if disable_keepalive {
         builder = builder.pool_max_idle_per_host(0);
     }
@@ -69,10 +65,6 @@ fn build_proxy_http_client(
         .context("failed building outbound proxy HTTP client")
 }
 
-/// 3-lane outbound HTTP client pool swapped atomically via `ArcSwap<RuntimeState>`.
-/// - Lane 1 (`LoopbackOrLan`): always direct (`no_proxy`), zero loop risk
-/// - Lane 2 (`Tailnet`): optional loopback SOCKS5/HTTP userspace `tsnet` bridge
-/// - Lane 3 (`External`): optional loopback proxy (e.g. Bettbox/Mihomo mixed port)
 pub struct OutboundClients {
     loopback_no_keepalive: reqwest::Client,
     loopback_keepalive: reqwest::Client,
@@ -135,7 +127,6 @@ impl OutboundClients {
     }
 }
 
-/// Immutable Yang-plane snapshot swapped atomically via `ArcSwap`.
 pub struct RuntimeState {
     pub config: CardoConfig,
     pub modules: CardoModules,
@@ -161,13 +152,11 @@ impl RuntimeState {
     }
 }
 
-/// RAII guard tracking an active Yang-plane request or SSE stream.
-/// Decrements `active_streams`, releases any bounded inflight semaphore permit,
-/// and updates monotonic `last_activity_offset_ms` on drop.
 pub struct ActiveStreamGuard {
     active_streams: Arc<AtomicUsize>,
     boot_instant: Instant,
     last_activity_offset_ms: Arc<AtomicU64>,
+    streams_drained: Option<Arc<Notify>>,
     _permit: Option<OwnedSemaphorePermit>,
 }
 
@@ -177,13 +166,20 @@ impl ActiveStreamGuard {
         boot_instant: Instant,
         last_activity_offset_ms: Arc<AtomicU64>,
     ) -> Self {
-        Self::acquire_with_permit(active_streams, boot_instant, last_activity_offset_ms, None)
+        Self::acquire_with_permit(
+            active_streams,
+            boot_instant,
+            last_activity_offset_ms,
+            None,
+            None,
+        )
     }
 
     fn acquire_with_permit(
         active_streams: Arc<AtomicUsize>,
         boot_instant: Instant,
         last_activity_offset_ms: Arc<AtomicU64>,
+        streams_drained: Option<Arc<Notify>>,
         permit: Option<OwnedSemaphorePermit>,
     ) -> Self {
         active_streams.fetch_add(1, Ordering::AcqRel);
@@ -192,6 +188,7 @@ impl ActiveStreamGuard {
             active_streams,
             boot_instant,
             last_activity_offset_ms,
+            streams_drained,
             _permit: permit,
         }
     }
@@ -199,14 +196,16 @@ impl ActiveStreamGuard {
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
-        // Release the concurrency permit BEFORE decrementing `active_streams` so observing
-        // `active_stream_count() == 0` strictly guarantees permit availability.
         self._permit.take();
         self.last_activity_offset_ms.store(
             self.boot_instant.elapsed().as_millis() as u64,
             Ordering::Release,
         );
-        self.active_streams.fetch_sub(1, Ordering::AcqRel);
+        if self.active_streams.fetch_sub(1, Ordering::AcqRel) == 1
+            && let Some(notify) = &self.streams_drained
+        {
+            notify.notify_waiters();
+        }
     }
 }
 
@@ -239,6 +238,7 @@ pub struct KernelState {
     pub operator_tokens: Arc<ArcSwap<OperatorTokenTable>>,
     pub login_limiter: Arc<LoginRateLimiter>,
     pub active_streams: Arc<AtomicUsize>,
+    streams_drained: Arc<Notify>,
     boot_instant: Instant,
     pub last_activity_offset_ms: Arc<AtomicU64>,
     pub dropped_events: Arc<AtomicU64>,
@@ -315,6 +315,7 @@ impl KernelState {
             operator_tokens: Arc::new(ArcSwap::from(initial_operator_tokens)),
             login_limiter: Arc::new(LoginRateLimiter::default()),
             active_streams: Arc::new(AtomicUsize::new(0)),
+            streams_drained: Arc::new(Notify::new()),
             boot_instant: Instant::now(),
             last_activity_offset_ms: Arc::new(AtomicU64::new(0)),
             dropped_events: Arc::new(AtomicU64::new(0)),
@@ -336,8 +337,6 @@ impl KernelState {
         Ok((state, pulse_rx))
     }
 
-    /// Reloads all active operator PATs from SQLite and atomically swaps
-    /// `ArcSwap<OperatorTokenTable>` so Yang proxy traffic reflects changes lock-free.
     pub async fn refresh_operator_tokens(&self) -> Result<()> {
         let tokens = self.with_store(|s| s.load_active_operator_tokens()).await?;
         self.operator_tokens
@@ -345,8 +344,6 @@ impl KernelState {
         Ok(())
     }
 
-    /// Runs a blocking SQLite `KernelStore` operation on Tokio's dedicated blocking pool
-    /// so async Yin/Yang worker threads never stall on SQLite I/O or mutex locks.
     pub async fn with_store<T, F>(&self, f: F) -> Result<T>
     where
         T: Send + 'static,
@@ -366,36 +363,52 @@ impl KernelState {
         let _ = self.shutdown_tx.send(true);
     }
 
-    /// Signals the Yin-plane pulse consumer to drain all remaining queued pulses
-    /// and exit. MUST only be called AFTER HTTP/SSE streams have finished emitting
-    /// their final `StreamEvent`s so zero final pulses are lost on shutdown.
     pub fn trigger_pulse_shutdown(&self) {
         let _ = self.pulse_shutdown_tx.send(true);
     }
 
     pub fn acquire_stream_guard(&self) -> ActiveStreamGuard {
-        ActiveStreamGuard::acquire(
+        ActiveStreamGuard::acquire_with_permit(
             Arc::clone(&self.active_streams),
             self.boot_instant,
             Arc::clone(&self.last_activity_offset_ms),
+            Some(Arc::clone(&self.streams_drained)),
+            None,
         )
     }
 
-    /// Acquires a bounded Yang-plane inflight stream permit from the live
-    /// `RuntimeState::inflight_limiter` semaphore. Returns `None` immediately
-    /// without blocking when `server.max_inflight_streams` is saturated.
     pub fn try_acquire_stream_guard(&self, rt: &RuntimeState) -> Option<ActiveStreamGuard> {
         let permit = Arc::clone(&rt.inflight_limiter).try_acquire_owned().ok()?;
         Some(ActiveStreamGuard::acquire_with_permit(
             Arc::clone(&self.active_streams),
             self.boot_instant,
             Arc::clone(&self.last_activity_offset_ms),
+            Some(Arc::clone(&self.streams_drained)),
             Some(permit),
         ))
     }
 
     pub fn active_stream_count(&self) -> usize {
         self.active_streams.load(Ordering::Acquire)
+    }
+
+    pub async fn wait_for_streams_drained(&self, timeout: Duration) -> bool {
+        if self.active_stream_count() == 0 {
+            return true;
+        }
+        tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.streams_drained.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.active_stream_count() == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await
+        .is_ok()
     }
 
     pub fn dropped_event_count(&self) -> u64 {
@@ -415,14 +428,10 @@ impl KernelState {
         self.config_tx_active.load(Ordering::Acquire)
     }
 
-    /// Non-blocking Yang -> Yin pulse emission on the default workspace. On full bounded
-    /// channel, increments `dropped_events` and NEVER blocks the Yang data plane.
     pub fn emit_pulse(&self, event: StreamEvent) {
         self.emit_pulse_for_workspace(event, None, None);
     }
 
-    /// Non-blocking Yang -> Yin pulse emission tagged with an optional tenant `workspace_id`
-    /// and optional API `used_token_id` for asynchronous `last_used_at` tracking.
     pub fn emit_pulse_for_workspace(
         &self,
         mut event: StreamEvent,
@@ -447,3 +456,126 @@ mod control;
 mod telemetry;
 
 pub use control::resolve_secret_value;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Router;
+    use axum::http::{StatusCode, header};
+    use axum::routing::get;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn build_proxy_http_client_does_not_follow_302_redirect() -> Result<()> {
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_route = Arc::clone(&target_hits);
+
+        let app = Router::new()
+            .route(
+                "/redirect",
+                get(|| async { (StatusCode::FOUND, [(header::LOCATION, "/target")]) }),
+            )
+            .route(
+                "/target",
+                get(move || {
+                    let hits = Arc::clone(&hits_for_route);
+                    async move {
+                        hits.fetch_add(1, Ordering::AcqRel);
+                        StatusCode::OK
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = build_proxy_http_client(None, true)?;
+        let resp = client.get(format!("http://{addr}/redirect")).send().await?;
+
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            resp.headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/target")
+        );
+        assert_eq!(target_hits.load(Ordering::Acquire), 0);
+
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wait_for_streams_drained_wakes_immediately_without_lost_wakeup() -> Result<()> {
+        let unique = format!(
+            "cardo-drain-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        );
+        let data_dir = std::env::temp_dir().join(unique);
+        tokio::fs::create_dir_all(&data_dir).await?;
+
+        let mut cfg = CardoConfig::default();
+        cfg.server.data_dir = data_dir.clone();
+        let (state, _pulse_rx) = KernelState::initialize(cfg, None)?;
+
+        assert!(
+            state
+                .wait_for_streams_drained(Duration::from_millis(50))
+                .await
+        );
+
+        let guard_one = state.acquire_stream_guard();
+        let guard_two = state.acquire_stream_guard();
+        assert_eq!(state.active_stream_count(), 2);
+
+        let state_waiter = Arc::clone(&state);
+        let waiter = tokio::spawn(async move {
+            let started = Instant::now();
+            let drained = state_waiter
+                .wait_for_streams_drained(Duration::from_secs(5))
+                .await;
+            (drained, started.elapsed())
+        });
+
+        tokio::task::yield_now().await;
+        drop(guard_one);
+        assert_eq!(state.active_stream_count(), 1);
+        assert!(!waiter.is_finished());
+
+        drop(guard_two);
+        let (drained, elapsed) = waiter.await?;
+        assert!(drained);
+        assert!(elapsed < Duration::from_millis(500));
+
+        let guard_timeout = state.acquire_stream_guard();
+        assert!(
+            !state
+                .wait_for_streams_drained(Duration::from_millis(20))
+                .await
+        );
+        drop(guard_timeout);
+        assert!(
+            state
+                .wait_for_streams_drained(Duration::from_millis(50))
+                .await
+        );
+
+        for _ in 0..32 {
+            let guard_race = state.acquire_stream_guard();
+            let dropper = tokio::spawn(async move {
+                tokio::task::yield_now().await;
+                drop(guard_race);
+            });
+            let drained_race = state.wait_for_streams_drained(Duration::from_secs(2)).await;
+            dropper.await?;
+            assert!(drained_race);
+        }
+
+        let _ = tokio::fs::remove_dir_all(&data_dir).await;
+        Ok(())
+    }
+}
