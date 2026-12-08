@@ -1,6 +1,3 @@
-//! 震 (`IngressSlot`) — Declarative dual-track ingress route table,
-//! longest-prefix matching, and optional upstream health probe reconciliation.
-
 use anyhow::Result;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
@@ -13,10 +10,11 @@ use cardo_core::update::build_http_client;
 use futures_util::future::join_all;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
 const PROBE_TIMEOUT_SECS: u64 = 2;
+const MAX_CONCURRENT_PROBES: usize = 8;
 
-/// Builtin 震 (`IngressSlot`) implementation.
 pub struct DefaultIngress {
     manifest: ModuleManifest,
     guard: CapabilityGuard,
@@ -43,7 +41,6 @@ impl DefaultIngress {
             })
             .collect();
 
-        // Bypass environment proxies so local loopback upstreams are probed directly.
         let http_client = build_http_client(
             &format!("cardo-ingress/{}", cardo_core::CARDO_VERSION),
             None,
@@ -80,13 +77,20 @@ async fn probe_route_health(
     client: &reqwest::Client,
     mut route: IngressRouteView,
 ) -> IngressRouteView {
+    let valid_scheme = reqwest::Url::parse(&route.target)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https"));
+    if !valid_scheme {
+        route.health = HealthStatus::Unhealthy;
+        route.latency_ms = Some(0);
+        return route;
+    }
+
     let start = Instant::now();
     match client.get(&route.target).send().await {
         Ok(resp) => {
             let status = resp.status().as_u16();
+            drop(resp);
             route.latency_ms = Some(start.elapsed().as_millis() as u64);
-            // 2xx/3xx and expected auth/method guards (401/403/405/404 on bare GET) confirm
-            // the local service is listening and responsive; 5xx signals degradation.
             route.health = if status < 500 {
                 HealthStatus::Healthy
             } else {
@@ -162,7 +166,19 @@ impl IngressSlot for DefaultIngress {
             return Ok(snapshot);
         };
 
-        let futs = snapshot.into_iter().map(|r| probe_route_health(client, r));
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_PROBES));
+        let futs = snapshot.into_iter().map(|r| {
+            let sem = Arc::clone(&semaphore);
+            async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    let mut failed = r;
+                    failed.health = HealthStatus::Unhealthy;
+                    failed.latency_ms = Some(0);
+                    return failed;
+                };
+                probe_route_health(client, r).await
+            }
+        });
         let updated = join_all(futs).await;
 
         self.routes.store(Arc::new(updated.clone()));
@@ -259,26 +275,22 @@ mod tests {
         assert_eq!(listed.iter().filter(|r| r.track == "primary").count(), 3);
         assert_eq!(listed.iter().filter(|r| r.track == "dual_track").count(), 1);
 
-        // Longest prefix match with port stripping
         let r1 = ingress
             .resolve_route(Some("MEM.CARDO.EXAMPLE:443"), "/mcp/nmem/ro/stream")
             .unwrap();
         assert_eq!(r1.id, "mcp-nmem");
 
-        // Segment boundary guard: /mcp2 must fall back to root (/), NOT /mcp
         let r2 = ingress
             .resolve_route(Some("mem.cardo.example"), "/mcp2")
             .unwrap();
         assert_eq!(r2.id, "root");
 
-        // Dual-track host resolves cleanly
         let r3 = ingress
             .resolve_route(Some("legacy.cardo.example"), "/mcp/ov")
             .unwrap();
         assert_eq!(r3.id, "legacy-mcp");
         assert_eq!(r3.track, "dual_track");
 
-        // Live health reconciliation marks listening loopback healthy and dead port unhealthy
         let reconciled = ingress.reconcile_status().await.unwrap();
         let root_view = reconciled.iter().find(|r| r.id == "root").unwrap();
         assert_eq!(root_view.health, HealthStatus::Healthy);
@@ -320,5 +332,45 @@ mod tests {
                 .resolve_route(Some("evil.cardo.example"), "/v1/items")
                 .is_none()
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn reconcile_status_rejects_non_http_schemes_fail_closed() {
+        let cfg = IngressConfig {
+            routes: vec![
+                IngressRouteConfig {
+                    id: "file-scheme".to_string(),
+                    host: "files.cardo.example".to_string(),
+                    path_prefix: "/file".to_string(),
+                    exposure: ExposureKind::CloudflarePublic,
+                    auth_mode: AuthSchemeRequirement::None,
+                    target_url: "file:///etc/passwd".to_string(),
+                    endpoint_id: None,
+                    track: "primary".to_string(),
+                },
+                IngressRouteConfig {
+                    id: "ftp-scheme".to_string(),
+                    host: "files.cardo.example".to_string(),
+                    path_prefix: "/ftp".to_string(),
+                    exposure: ExposureKind::CloudflarePublic,
+                    auth_mode: AuthSchemeRequirement::None,
+                    target_url: "ftp://127.0.0.1/".to_string(),
+                    endpoint_id: None,
+                    track: "primary".to_string(),
+                },
+            ],
+            ..IngressConfig::default()
+        };
+
+        let ingress = DefaultIngress::new(test_manifest(), cfg);
+        let reconciled = ingress.reconcile_status().await.unwrap();
+
+        let file_view = reconciled.iter().find(|r| r.id == "file-scheme").unwrap();
+        assert_eq!(file_view.health, HealthStatus::Unhealthy);
+        assert_eq!(file_view.latency_ms, Some(0));
+
+        let ftp_view = reconciled.iter().find(|r| r.id == "ftp-scheme").unwrap();
+        assert_eq!(ftp_view.health, HealthStatus::Unhealthy);
+        assert_eq!(ftp_view.latency_ms, Some(0));
     }
 }

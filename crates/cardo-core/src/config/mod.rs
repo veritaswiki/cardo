@@ -1,7 +1,3 @@
-//! Declarative YAML configuration for Cardo, zero-plaintext secret guard,
-//! bind/conflict validation, structured configuration diffing, and single-owner
-//! `0600` configuration backup helpers.
-
 mod diff;
 mod schema;
 mod secret_ref;
@@ -20,14 +16,14 @@ pub use secret_ref::{ClavisLeaseMode, SecretFileExtractor, SecretRef, SecretRefK
 pub use validate::{ValidationReport, validate_bind_host};
 
 use crate::crypto::{ensure_dir_0700, sha256_hex, write_file_0600};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Builds the upstream authentication `(header_name, header_value)` pair for the
-/// configured [`UpstreamAuthMode`], trimming blank inputs and defaulting to
-/// `Authorization` (`Bearer <secret>`) or `X-Api-Key` when no custom header name
-/// is configured.
+pub const MAX_CONFIG_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
 pub fn build_upstream_auth_header(
     auth_mode: UpstreamAuthMode,
     auth_header: Option<&str>,
@@ -55,7 +51,6 @@ pub fn build_upstream_auth_header(
     }
 }
 
-/// Returns the normalized route path slice without allocating.
 pub fn normalize_route_path_str(raw: &str) -> &str {
     let trimmed = raw.trim();
     if trimmed.len() > 1 {
@@ -70,7 +65,6 @@ pub fn normalize_route_path(raw: &str) -> String {
     normalize_route_path_str(raw).to_string()
 }
 
-/// Segment-boundary prefix matcher shared by Ingress, Identity ACL, AiPipe, and Kernel.
 pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
     let norm_path = normalize_route_path_str(path);
     let norm_prefix = normalize_route_path_str(prefix);
@@ -85,8 +79,6 @@ pub fn path_matches_prefix(path: &str, prefix: &str) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-/// Resolves a configured path relative to `data_dir`, mapping `./data/...` and `data/...`
-/// into `data_dir` while preserving absolute paths unchanged.
 pub fn resolve_data_path(data_dir: &Path, configured: &str) -> PathBuf {
     let raw = Path::new(configured.trim());
     if raw.is_absolute() {
@@ -117,8 +109,45 @@ impl CardoConfig {
     }
 
     pub fn load_from_file(path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(path)
+        let meta = std::fs::symlink_metadata(path)
+            .with_context(|| format!("failed inspecting config file {}", path.display()))?;
+        if !meta.file_type().is_file() {
+            bail!(
+                "refusing to load non-regular config file {}",
+                path.display()
+            );
+        }
+        let file = File::open(path)
+            .with_context(|| format!("failed opening config file {}", path.display()))?;
+        let file_meta = file
+            .metadata()
+            .with_context(|| format!("failed inspecting opened config file {}", path.display()))?;
+        if !file_meta.file_type().is_file() {
+            bail!(
+                "refusing to load non-regular config file {}",
+                path.display()
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.ino() != file_meta.ino() || meta.dev() != file_meta.dev() {
+                bail!("config file changed during open {}", path.display());
+            }
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_CONFIG_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
             .with_context(|| format!("failed reading config file {}", path.display()))?;
+        if bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
+            bail!(
+                "config file {} exceeds maximum size of {} bytes",
+                path.display(),
+                MAX_CONFIG_FILE_BYTES
+            );
+        }
+        let raw = String::from_utf8(bytes)
+            .with_context(|| format!("config file {} is not valid UTF-8", path.display()))?;
         Self::load_from_yaml_str(&raw)
             .with_context(|| format!("invalid config in {}", path.display()))
     }
@@ -134,13 +163,8 @@ impl CardoConfig {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Canonical Single-Owner Config Backup Helpers (`data_dir/backups/snapshot-*.yaml`)
-// ---------------------------------------------------------------------------
-
 static BACKUP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-/// Lists active (unconsumed) `data_dir/backups/snapshot-*.yaml` files sorted oldest-first.
 pub fn list_config_backups(data_dir: &Path) -> Vec<PathBuf> {
     let backup_dir = data_dir.join("backups");
     let Ok(entries) = std::fs::read_dir(&backup_dir) else {
@@ -150,7 +174,7 @@ pub fn list_config_backups(data_dir: &Path) -> Vec<PathBuf> {
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
-            p.is_file()
+            std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file())
                 && p.file_name()
                     .and_then(|s| s.to_str())
                     .is_some_and(|n| n.starts_with("snapshot-") && n.ends_with(".yaml"))
@@ -160,8 +184,6 @@ pub fn list_config_backups(data_dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Writes a single `0600` `snapshot-*.yaml` backup inside `0700` `data_dir/backups/`
-/// and prunes older active `snapshot-*.yaml` files beyond `max_backups`.
 pub fn write_config_backup(
     data_dir: &Path,
     cfg: &CardoConfig,
@@ -189,18 +211,19 @@ pub fn write_config_backup(
     Ok(path)
 }
 
-/// Marks a consumed `snapshot-*.yaml` backup as `.yaml.restored` so audit history
-/// stays intact while preventing `A <-> B` rollback ping-pong.
 pub fn consume_config_backup(path: &Path) -> Result<PathBuf> {
+    let backup_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("backup");
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("failed inspecting backup {backup_name}"))?;
+    if !meta.file_type().is_file() {
+        bail!("refusing to consume non-regular backup {backup_name}");
+    }
     let archived = path.with_extension("yaml.restored");
-    std::fs::rename(path, &archived).with_context(|| {
-        format!(
-            "failed archiving restored backup {}",
-            path.file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("backup")
-        )
-    })?;
+    std::fs::rename(path, &archived)
+        .with_context(|| format!("failed archiving restored backup {backup_name}"))?;
     Ok(archived)
 }
 
@@ -291,11 +314,9 @@ mod tests {
             serde_yaml::from_str::<AuthSchemeRequirement>("\"oauth21_or_bearer\"").unwrap(),
             AuthSchemeRequirement::OAuth21OrBearer
         );
-        // Typo MUST fail parse cleanly instead of silently downgrading
         assert!(serde_yaml::from_str::<AuthSchemeRequirement>("\"amp_jtw\"").is_err());
         assert!(serde_yaml::from_str::<AuthSchemeRequirement>("\"oath21\"").is_err());
 
-        // UpstreamAuthMode aliases & header builder consistency
         assert_eq!(
             serde_yaml::from_str::<UpstreamAuthMode>("\"strip\"").unwrap(),
             UpstreamAuthMode::None
@@ -355,14 +376,12 @@ mod tests {
             "env-val-03"
         );
 
-        // Missing file error must NEVER leak raw file path
         let missing = dir.path().join("secret-missing-file.key");
         let err = SecretRef::new(format!("file:{}", missing.display()))
             .resolve(true)
             .unwrap_err();
         assert!(!err.to_string().contains("secret-missing-file.key"));
 
-        // Path prefix matching & data path resolution
         assert!(path_matches_prefix("/mcp/nmem/ro", "/mcp/nmem/ro"));
         assert!(path_matches_prefix("/mcp/nmem/ro/sse", "/mcp/nmem/ro"));
         assert!(!path_matches_prefix("/mcp/nmem/ro2", "/mcp/nmem/ro"));
@@ -385,5 +404,56 @@ mod tests {
             resolve_data_path(data, "oauth-state.json"),
             PathBuf::from("/var/lib/cardo/oauth-state.json")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_file_rejects_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_path = dir.path().join("cardo.yaml");
+        let link_path = dir.path().join("cardo-link.yaml");
+        let yaml = CardoConfig::default().to_yaml_string().unwrap();
+        std::fs::write(&real_path, yaml).unwrap();
+        std::os::unix::fs::symlink(&real_path, &link_path).unwrap();
+
+        assert!(CardoConfig::load_from_file(&real_path).is_ok());
+        assert!(CardoConfig::load_from_file(&link_path).is_err());
+    }
+
+    #[test]
+    fn load_from_file_rejects_oversized_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let big_path = dir.path().join("oversized.yaml");
+        let oversized = vec![b' '; (MAX_CONFIG_FILE_BYTES as usize) + 64];
+        std::fs::write(&big_path, oversized).unwrap();
+
+        let err = CardoConfig::load_from_file(&big_path).unwrap_err();
+        assert!(err.to_string().contains("exceeds maximum size"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_backup_list_and_consume_reject_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let backups_dir = data_dir.join("backups");
+        std::fs::create_dir_all(&backups_dir).unwrap();
+
+        let outside = dir.path().join("outside.yaml");
+        let yaml = CardoConfig::default().to_yaml_string().unwrap();
+        std::fs::write(&outside, yaml).unwrap();
+
+        let symlink_backup = backups_dir.join("snapshot-0000000000000001-000001-abcdef123456.yaml");
+        std::os::unix::fs::symlink(&outside, &symlink_backup).unwrap();
+
+        let real_backup =
+            write_config_backup(&data_dir, &CardoConfig::default(), "abcdef123456", 5).unwrap();
+
+        let listed = list_config_backups(&data_dir);
+        assert_eq!(listed, vec![real_backup.clone()]);
+        assert!(!listed.contains(&symlink_backup));
+
+        assert!(consume_config_backup(&symlink_backup).is_err());
+        assert!(consume_config_backup(&real_backup).is_ok());
     }
 }
