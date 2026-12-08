@@ -1,11 +1,3 @@
-//! Yin-plane SQLite WAL persistence store for Cardo:
-//! - Strict `0700` data directory and `0600` SQLite file permissions
-//! - Multi-tenant users, OAuth identities, workspaces, RBAC members, invites, sessions, and scoped PATs
-//! - Edge probe heartbeats (survives restarts, workspace-scoped)
-//! - 7-day rolling metric history
-//! - Unified redacted stream logs & gateway pulses (workspace-scoped)
-//! - Declarative configuration audit snapshots
-
 mod events;
 mod tenants;
 #[cfg(test)]
@@ -17,8 +9,6 @@ pub use tenants::{
 };
 
 pub const DEFAULT_WORKSPACE_ID: &str = "default";
-/// Hard upper bound on SQLite `LIMIT` clauses to prevent `usize::MAX as i64 == -1`
-/// (which SQLite interprets as unlimited rows) and unbounded read amplification.
 pub const MAX_STORE_QUERY_LIMIT: usize = 5_000;
 
 pub(super) fn clamp_store_limit(limit: usize) -> i64 {
@@ -29,7 +19,7 @@ use anyhow::{Context, Result};
 use cardo_core::crypto::{ensure_dir_0700, set_file_0600};
 use cardo_core::model::ProbeHeartbeat;
 use chrono::{DateTime, Datelike, Duration, SecondsFormat, Timelike, Utc};
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -88,8 +78,6 @@ fn write_2digits(buf: &mut [u8], pos: usize, val: u32) {
     buf[pos + 1] = b'0' + (val % 10) as u8;
 }
 
-/// Zero-allocation RFC-3339 millisecond UTC formatter (`YYYY-MM-DDTHH:MM:SS.mmmZ`)
-/// matching `DateTime::to_rfc3339_opts(SecondsFormat::Millis, true)` bit-for-bit.
 #[inline]
 fn format_utc_ts_buf(ts: DateTime<Utc>, buf: &mut [u8; 24]) -> Option<&str> {
     let year = ts.year();
@@ -170,7 +158,6 @@ impl KernelStore {
         let conn = Connection::open(&db_path)
             .with_context(|| format!("failed opening sqlite database {}", db_path.display()))?;
 
-        // Enforce 0600 on database file before creating WAL files.
         set_file_0600(&db_path)?;
 
         conn.execute_batch(
@@ -308,8 +295,6 @@ impl KernelStore {
         )
         .context("failed initializing Cardo SQLite schema")?;
 
-        // Backward-compatible upgrade for pre-existing v0.2.0 databases:
-        // guarded ALTER TABLE adding `workspace_id` to `stream_logs`, `probe_heartbeats`, `config_snapshots`.
         for table in ["stream_logs", "probe_heartbeats", "config_snapshots"] {
             let has_ws = {
                 let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
@@ -325,8 +310,6 @@ impl KernelStore {
             }
         }
 
-        // Backward-compatible upgrade for pre-existing databases lacking the
-        // virtual `is_error` column (`table_xinfo` includes generated columns).
         let has_is_error = {
             let mut stmt = conn.prepare("PRAGMA table_xinfo(stream_logs)")?;
             stmt.query_map([], |r| r.get::<_, String>(1))?
@@ -345,8 +328,6 @@ impl KernelStore {
             .context("failed adding virtual is_error column to stream_logs")?;
         }
 
-        // Lean, high-selectivity index set minimizing write amplification while
-        // giving <1ms indexed plans for unfiltered, source, node, workspace, and only_errors queries.
         conn.execute_batch(
             "DROP INDEX IF EXISTS idx_stream_logs_err_source_ts;
              DROP INDEX IF EXISTS idx_stream_logs_kind;
@@ -536,23 +517,23 @@ impl KernelStore {
         Ok(())
     }
 
-    /// Periodic retention pruning executed outside per-row write hot paths.
     pub fn prune_expired(&self, now: DateTime<Utc>) -> Result<(usize, usize)> {
-        let conn = self.lock_conn();
+        let mut conn = self.lock_conn();
         let cutoff = format_utc_ts(now - Duration::days(self.retention_days));
         let now_str = format_utc_ts(now);
-        let deleted_logs =
-            conn.execute("DELETE FROM stream_logs WHERE ts < ?1", params![cutoff])?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted_logs = tx.execute("DELETE FROM stream_logs WHERE ts < ?1", params![cutoff])?;
         let deleted_metrics =
-            conn.execute("DELETE FROM metrics_history WHERE ts < ?1", params![cutoff])?;
-        let _ = conn.execute(
+            tx.execute("DELETE FROM metrics_history WHERE ts < ?1", params![cutoff])?;
+        tx.execute(
             "DELETE FROM oauth_login_states WHERE expires_at < ?1",
             params![now_str],
-        );
-        let _ = conn.execute(
+        )?;
+        tx.execute(
             "DELETE FROM user_sessions WHERE expires_at < ?1",
             params![now_str],
-        );
+        )?;
+        tx.commit()?;
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
         Ok((deleted_logs, deleted_metrics))
     }
