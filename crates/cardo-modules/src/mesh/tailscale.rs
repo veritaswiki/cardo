@@ -1,6 +1,10 @@
 use super::*;
 
-/// Summary of a Tailscale peer parsed from `tailscale status --json`.
+pub const MAX_TAILSCALE_PEERS: usize = 1024;
+pub const MAX_TAILSCALE_EXPOSURES: usize = 256;
+const MAX_TAILSCALE_RAW_PEERS: usize = MAX_TAILSCALE_PEERS * 4;
+const MAX_TAILSCALE_RAW_EXPOSURES: usize = MAX_TAILSCALE_EXPOSURES * 4;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TailscalePeerInfo {
     pub hostname: String,
@@ -19,7 +23,8 @@ pub fn parse_tailscale_status(v: &Value) -> (bool, Option<String>, Vec<Tailscale
 
     let mut peers = Vec::new();
     if let Some(peer_map) = v.get("Peer").and_then(Value::as_object) {
-        for p in peer_map.values() {
+        peers.reserve(peer_map.len().min(MAX_TAILSCALE_RAW_PEERS));
+        for p in peer_map.values().take(MAX_TAILSCALE_RAW_PEERS) {
             let relay = p
                 .get("Relay")
                 .and_then(Value::as_str)
@@ -42,18 +47,22 @@ pub fn parse_tailscale_status(v: &Value) -> (bool, Option<String>, Vec<Tailscale
                 relay,
             });
         }
-        peers.sort_by(|a, b| b.online.cmp(&a.online).then(a.hostname.cmp(&b.hostname)));
+        peers.sort_by(|a, b| {
+            b.online
+                .cmp(&a.online)
+                .then_with(|| a.hostname.cmp(&b.hostname))
+                .then_with(|| a.tailscale_ip.cmp(&b.tailscale_ip))
+        });
+        peers.truncate(MAX_TAILSCALE_PEERS);
     }
 
     (online, self_ip, peers)
 }
 
-/// Parses `tailscale serve status --json`, explicitly distinguishing public
-/// `TailscaleFunnel` (`AllowFunnel=true`) from `TailnetOnly`.
 pub fn parse_tailscale_serve_exposures(v: &Value) -> Vec<TailscaleExposure> {
     let mut funnel_hosts = HashSet::new();
     if let Some(af) = v.get("AllowFunnel").and_then(Value::as_object) {
-        for (host_port, enabled) in af {
+        for (host_port, enabled) in af.iter().take(MAX_TAILSCALE_RAW_EXPOSURES) {
             if enabled.as_bool() == Some(true) {
                 funnel_hosts.insert(host_port.clone());
             }
@@ -62,7 +71,8 @@ pub fn parse_tailscale_serve_exposures(v: &Value) -> Vec<TailscaleExposure> {
 
     let mut entries = Vec::new();
     if let Some(web) = v.get("Web").and_then(Value::as_object) {
-        for (host_port, cfg) in web {
+        entries.reserve(web.len().min(MAX_TAILSCALE_RAW_EXPOSURES));
+        for (host_port, cfg) in web.iter().take(MAX_TAILSCALE_RAW_EXPOSURES) {
             let (dns_name, port) = match host_port.rsplit_once(':') {
                 Some((host, port_str)) => (
                     Some(host.to_string()),
@@ -98,6 +108,12 @@ pub fn parse_tailscale_serve_exposures(v: &Value) -> Vec<TailscaleExposure> {
             });
         }
     }
-    entries.sort_by_key(|e| e.port);
+    entries.sort_by(|a, b| {
+        a.port
+            .cmp(&b.port)
+            .then_with(|| a.dns_name.cmp(&b.dns_name))
+            .then_with(|| a.target.cmp(&b.target))
+    });
+    entries.truncate(MAX_TAILSCALE_EXPOSURES);
     entries
 }
