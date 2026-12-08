@@ -1,6 +1,3 @@
-//! Idle-aware incremental self-updater, release packer, and Ed25519 manifest
-//! verifier for `cardo` CLI and Yin-plane status reporting.
-
 use anyhow::{Context, Result, bail};
 use cardo_core::CARDO_VERSION;
 use cardo_core::config::UpdateConfig;
@@ -23,8 +20,115 @@ use cardo_modules::sandbox::verify_signed_manifest;
 use chrono::Utc;
 use ed25519_dalek::SigningKey;
 use serde::{Deserialize, Serialize};
+use std::io::Read;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+const MAX_SIGNING_KEY_BYTES: u64 = 256;
+const MAX_MANIFEST_FILE_BYTES: u64 = 512 * 1024;
+const MAX_HEALTHZ_BODY_BYTES: usize = 64 * 1024;
+
+struct ZeroizingBytes(Vec<u8>);
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&self.0);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        self.0.clear();
+    }
+}
+
+struct ZeroizingSeed([u8; 32]);
+
+impl Drop for ZeroizingSeed {
+    fn drop(&mut self) {
+        self.0.fill(0);
+        std::hint::black_box(&self.0);
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn read_regular_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let link_meta =
+        std::fs::symlink_metadata(path) // ASYNC-SYNC-OK: sync CLI-only path
+            .with_context(|| format!("failed reading metadata for {}", path.display()))?;
+    if link_meta.file_type().is_symlink() {
+        bail!("refusing to read symlink {}", path.display());
+    }
+    if !link_meta.file_type().is_file() {
+        bail!("refusing to read non-regular file {}", path.display());
+    }
+    if link_meta.len() > max_bytes {
+        bail!(
+            "file {} size {} exceeds maximum allowed {} bytes",
+            path.display(),
+            link_meta.len(),
+            max_bytes
+        );
+    }
+    let file = std::fs::File::open(path) // ASYNC-SYNC-OK: sync CLI-only path
+        .with_context(|| format!("failed opening file {}", path.display()))?;
+    let opened_meta = file
+        .metadata()
+        .with_context(|| format!("failed reading opened metadata for {}", path.display()))?;
+    if !opened_meta.file_type().is_file() {
+        bail!("refusing to read non-regular file {}", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if link_meta.dev() != opened_meta.dev() || link_meta.ino() != opened_meta.ino() {
+            bail!("file identity changed while opening {}", path.display());
+        }
+    }
+    if opened_meta.len() > max_bytes {
+        bail!(
+            "file {} size {} exceeds maximum allowed {} bytes",
+            path.display(),
+            opened_meta.len(),
+            max_bytes
+        );
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .with_context(|| format!("failed reading file {}", path.display()))?;
+    if buf.len() as u64 > max_bytes {
+        bail!(
+            "file {} exceeds maximum allowed {} bytes",
+            path.display(),
+            max_bytes
+        );
+    }
+    Ok(buf)
+}
+
+fn resolve_loopback_probe_host(bind_host: &str) -> Option<String> {
+    if bind_host.is_empty()
+        || bind_host
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '@' | '/' | '?' | '#' | '\\'))
+    {
+        return None;
+    }
+    if bind_host.eq_ignore_ascii_case("localhost") {
+        return Some("localhost".to_string());
+    }
+    let unbracketed = bind_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(bind_host);
+    let ip: IpAddr = unbracketed.parse().ok()?;
+    match ip {
+        IpAddr::V4(v4) if v4.is_loopback() => Some(v4.to_string()),
+        IpAddr::V4(v4) if v4.is_unspecified() => Some("127.0.0.1".to_string()),
+        IpAddr::V6(v6) if v6.is_loopback() => Some(format!("[{v6}]")),
+        IpAddr::V6(v6) if v6.is_unspecified() => Some("[::1]".to_string()),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct PackReleaseParams {
@@ -136,25 +240,28 @@ fn load_or_generate_signing_key(path: Option<&Path>) -> Result<(SigningKey, Stri
     let Some(key_path) = path else {
         return Ok(generate_ed25519_keypair());
     };
-    let raw = std::fs::read(key_path) // ASYNC-SYNC-OK: sync CLI-only path
-        .with_context(|| format!("failed reading signing key file {}", key_path.display()))?;
-    let seed: [u8; 32] = if raw.len() == 32 {
-        raw.try_into()
-            .map_err(|_| anyhow::anyhow!("invalid 32-byte signing key"))?
+    let raw = ZeroizingBytes(
+        read_regular_file_bounded(key_path, MAX_SIGNING_KEY_BYTES)
+            .with_context(|| format!("failed reading signing key file {}", key_path.display()))?,
+    );
+    let mut seed = ZeroizingSeed([0u8; 32]);
+    if raw.0.len() == 32 {
+        seed.0.copy_from_slice(&raw.0);
     } else {
-        let text = String::from_utf8(raw).context("signing key must be 32 raw bytes or hex")?;
-        let decoded = hex::decode(text.trim()).context("invalid hex in signing key file")?;
-        decoded
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("signing key hex must decode to exactly 32 bytes"))?
-    };
-    let sk = SigningKey::from_bytes(&seed);
+        let text =
+            std::str::from_utf8(&raw.0).context("signing key must be 32 raw bytes or hex")?;
+        let decoded =
+            ZeroizingBytes(hex::decode(text.trim()).context("invalid hex in signing key file")?);
+        if decoded.0.len() != 32 {
+            bail!("signing key hex must decode to exactly 32 bytes");
+        }
+        seed.0.copy_from_slice(&decoded.0);
+    }
+    let sk = SigningKey::from_bytes(&seed.0);
     let pk_hex = hex::encode(sk.verifying_key().to_bytes());
     Ok((sk, pk_hex))
 }
 
-/// Packages a signed Cardo release bundle with optional `qbsdiff` (`bsdiff40`)
-/// incremental delta, SHA-256 + Ed25519 signatures, and roundtrip self-verification.
 pub fn pack_signed_release(params: &PackReleaseParams) -> Result<PackReleaseOutput> {
     let target_ver = parse_stable_semver(&params.version)?;
     let (signing_key, pubkey_hex) =
@@ -168,13 +275,10 @@ pub fn pack_signed_release(params: &PackReleaseParams) -> Result<PackReleaseOutp
             )
         })?;
 
-    let new_bytes = std::fs::read(&params.new_bin) // ASYNC-SYNC-OK: sync CLI-only path
+    let new_bytes = read_regular_file_bounded(&params.new_bin, MAX_BINARY_BYTES)
         .with_context(|| format!("failed reading new binary {}", params.new_bin.display()))?;
-    if new_bytes.is_empty() || new_bytes.len() as u64 > MAX_BINARY_BYTES {
-        bail!(
-            "new binary size {} out of bounds (1..={MAX_BINARY_BYTES})",
-            new_bytes.len()
-        );
+    if new_bytes.is_empty() {
+        bail!("new binary size 0 out of bounds (1..={MAX_BINARY_BYTES})");
     }
 
     let asset_name = format!("{}-{}", params.component, params.platform);
@@ -203,7 +307,7 @@ pub fn pack_signed_release(params: &PackReleaseParams) -> Result<PackReleaseOutp
 
     let mut deltas = Vec::new();
     if let Some(ref old_path) = params.old_bin {
-        let old_bytes = std::fs::read(old_path) // ASYNC-SYNC-OK: sync CLI-only path
+        let old_bytes = read_regular_file_bounded(old_path, MAX_BINARY_BYTES)
             .with_context(|| format!("failed reading old binary {}", old_path.display()))?;
         let from_sha256 = sha256_hex(&old_bytes);
         if from_sha256 != to_sha256 {
@@ -212,7 +316,6 @@ pub fn pack_signed_release(params: &PackReleaseParams) -> Result<PackReleaseOutp
             let patch_size = patch_bytes.len() as u64;
             let patch_ed25519_sig = sign_ed25519_hex(&signing_key, &patch_bytes);
 
-            // Mandatory roundtrip cryptographic self-check before emitting manifest.
             let verified = apply_delta(
                 &old_bytes,
                 &patch_bytes,
@@ -262,8 +365,9 @@ pub fn pack_signed_release(params: &PackReleaseParams) -> Result<PackReleaseOutp
     };
 
     let manifest_path = params.out_dir.join(MANIFEST_ASSET_NAME);
-    if params.merge && manifest_path.exists() {
-        let existing_bytes = std::fs::read(&manifest_path) // ASYNC-SYNC-OK: sync CLI-only path
+    let has_manifest = std::fs::symlink_metadata(&manifest_path).is_ok(); // ASYNC-SYNC-OK: sync
+    if params.merge && has_manifest {
+        let existing_bytes = read_regular_file_bounded(&manifest_path, MAX_MANIFEST_FILE_BYTES)
             .with_context(|| format!("failed reading existing {}", manifest_path.display()))?;
         let existing: SignedReleaseManifest = serde_json::from_slice(&existing_bytes)
             .context("failed parsing existing release-manifest.json for merge")?;
@@ -307,14 +411,15 @@ pub fn pack_signed_release(params: &PackReleaseParams) -> Result<PackReleaseOutp
     })
 }
 
-/// Verifies a module manifest's Ed25519 signature and optional binary SHA-256.
 pub fn verify_module_manifest_file(
     manifest_path: &Path,
     pubkey_hex: &str,
     artifact_path: Option<&Path>,
 ) -> Result<ModuleManifest> {
-    let raw = std::fs::read_to_string(manifest_path) // ASYNC-SYNC-OK: sync CLI-only path
+    let raw_bytes = read_regular_file_bounded(manifest_path, MAX_MANIFEST_FILE_BYTES)
         .with_context(|| format!("failed reading manifest {}", manifest_path.display()))?;
+    let raw = String::from_utf8(raw_bytes)
+        .with_context(|| format!("manifest {} is not valid UTF-8", manifest_path.display()))?;
     let manifest: ModuleManifest = if raw.trim_start().starts_with('{') {
         serde_json::from_str(&raw).context("failed parsing JSON module manifest")?
     } else {
@@ -337,24 +442,17 @@ pub fn verify_module_manifest_file(
     Ok(manifest)
 }
 
-/// Live IdleGate snapshot queried from a running local `cardo` daemon's `/healthz` endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LiveDaemonIdleState {
     pub active_streams: usize,
     pub idle_gate_ready: bool,
 }
 
-/// Queries local `http://{bind_host}:{port}/healthz` with a short 2s timeout (bypassing proxies)
-/// to inspect live `active_streams` and `idle_gate_ready`. Returns `None` when no daemon is listening.
 pub async fn probe_local_daemon_health(bind_host: &str, port: u16) -> Option<LiveDaemonIdleState> {
-    let host = if bind_host.contains(':') && !bind_host.starts_with('[') {
-        format!("[{bind_host}]")
-    } else {
-        bind_host.trim().to_string()
-    };
-    if host.is_empty() || port == 0 {
+    if port == 0 {
         return None;
     }
+    let host = resolve_loopback_probe_host(bind_host)?;
     let url = format!("http://{host}:{port}/healthz");
     let client = build_http_client(
         &format!("cardo/{CARDO_VERSION}"),
@@ -364,11 +462,24 @@ pub async fn probe_local_daemon_health(bind_host: &str, port: u16) -> Option<Liv
         true,
     )
     .ok()?;
-    let resp = client.get(&url).send().await.ok()?;
+    let mut resp = client.get(&url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let env: ApiEnvelope<HealthzResponse> = resp.json().await.ok()?;
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_HEALTHZ_BODY_BYTES as u64)
+    {
+        return None;
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if body.len().saturating_add(chunk.len()) > MAX_HEALTHZ_BODY_BYTES {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    let env: ApiEnvelope<HealthzResponse> = serde_json::from_slice(&body).ok()?;
     let data = env.data?;
     Some(LiveDaemonIdleState {
         active_streams: data.active_streams,
@@ -376,8 +487,6 @@ pub async fn probe_local_daemon_health(bind_host: &str, port: u16) -> Option<Liv
     })
 }
 
-/// Runs `cardo self-update` supporting `--check`, `--apply`, and `--rollback`
-/// by delegating to the unified `cardo_core::update::run_component_self_update`.
 pub async fn run_self_update(opts: &SelfUpdateOptions) -> Result<SelfUpdateOutcome> {
     let component_opts = ComponentUpdateOptions {
         component: opts.component.clone(),
@@ -418,5 +527,143 @@ impl std::fmt::Debug for SelfUpdateOptions {
                 &self.github_token.as_ref().map(|_| "[REDACTED]"),
             )
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn signing_key_rejects_oversized_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let key_path = dir.path().join("oversized.key");
+        let payload = vec![b'a'; (MAX_SIGNING_KEY_BYTES + 1) as usize];
+        std::fs::write(&key_path, payload)?;
+
+        let err = load_or_generate_signing_key(Some(&key_path)).err();
+        assert!(err.is_some());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signing_key_rejects_symlink() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let real_path = dir.path().join("real.key");
+        std::fs::write(&real_path, [7u8; 32])?;
+        let link_path = dir.path().join("link.key");
+        std::os::unix::fs::symlink(&real_path, &link_path)?;
+
+        let err = load_or_generate_signing_key(Some(&link_path)).err();
+        assert!(err.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_file_rejects_oversized_file() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let manifest_path = dir.path().join("oversized.json");
+        let payload = vec![b'{'; (MAX_MANIFEST_FILE_BYTES + 1) as usize];
+        std::fs::write(&manifest_path, payload)?;
+        let pubkey_hex = "00".repeat(32);
+
+        let err = verify_module_manifest_file(&manifest_path, &pubkey_hex, None).err();
+        assert!(err.is_some());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifest_file_rejects_symlink() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let real_path = dir.path().join("real.json");
+        std::fs::write(&real_path, "{}")?;
+        let link_path = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&real_path, &link_path)?;
+        let pubkey_hex = "00".repeat(32);
+
+        let err = verify_module_manifest_file(&link_path, &pubkey_hex, None).err();
+        assert!(err.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_loopback_probe_host_allows_loopback_and_unspecified() {
+        assert_eq!(
+            resolve_loopback_probe_host("127.0.0.1").as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(
+            resolve_loopback_probe_host("localhost").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(
+            resolve_loopback_probe_host("LOCALHOST").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(resolve_loopback_probe_host("::1").as_deref(), Some("[::1]"));
+        assert_eq!(
+            resolve_loopback_probe_host("[::1]").as_deref(),
+            Some("[::1]")
+        );
+        assert_eq!(
+            resolve_loopback_probe_host("0.0.0.0").as_deref(),
+            Some("127.0.0.1")
+        );
+        assert_eq!(resolve_loopback_probe_host("::").as_deref(), Some("[::1]"));
+        assert_eq!(
+            resolve_loopback_probe_host("[::]").as_deref(),
+            Some("[::1]")
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_local_daemon_health_rejects_non_loopback_and_injection() {
+        let rejected_hosts = [
+            "",
+            "example.com",
+            "192.168.1.1",
+            "100.64.0.1",
+            "127.0.0.1@example.com",
+            "localhost/admin",
+            "127.0.0.1?next=1",
+            "127.0.0.1#frag",
+            "127.0.0.1 ",
+            "127.0.0.1\\path",
+        ];
+        for host in rejected_hosts {
+            assert!(
+                probe_local_daemon_health(host, 8080).await.is_none(),
+                "expected rejection for host: {host}"
+            );
+        }
+        assert!(probe_local_daemon_health("127.0.0.1", 0).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn probe_local_daemon_health_rejects_oversized_response() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 512];
+                let _ = socket.read(&mut req_buf).await;
+                let oversized = "x".repeat(MAX_HEALTHZ_BODY_BYTES + 1024);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    oversized.len(),
+                    oversized
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let result = probe_local_daemon_health("127.0.0.1", port).await;
+        assert!(result.is_none());
+        let _ = server.await;
+        Ok(())
     }
 }
