@@ -1,6 +1,7 @@
 use super::{
-    DefaultControlMcp, MAX_PROPOSED_YAML_BYTES, MAX_STORED_PLANS, MCP_PROTOCOL_VERSION, StoredPlan,
-    load_persisted_plans, load_persisted_plans_async,
+    DefaultControlMcp, MAX_CONTROL_MCP_FILE_BYTES, MAX_PROPOSED_YAML_BYTES, MAX_STORED_PLANS,
+    MCP_PROTOCOL_VERSION, StoredPlan, load_persisted_plans, load_persisted_plans_async,
+    read_regular_text_bounded_async,
 };
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -451,7 +452,7 @@ impl ControlMcpSlot for DefaultControlMcp {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("no configuration backup snapshot available"))?;
 
-        let raw = tokio::fs::read_to_string(&latest)
+        let raw = read_regular_text_bounded_async(&latest, MAX_CONTROL_MCP_FILE_BYTES)
             .await
             .with_context(|| "failed reading configuration backup snapshot")?;
         let restored_cfg = CardoConfig::load_from_yaml_str(&raw)

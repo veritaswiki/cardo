@@ -630,3 +630,207 @@ async fn unknown_jsonrpc_method_and_unknown_tool_fail_closed_with_structured_err
         .unwrap();
     assert!(!unknown_tool.ok);
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn load_persisted_plans_rejects_oversized_files_sync_and_async() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault: Arc<dyn VaultRefSlot> = Arc::new(DefaultVaultRef::new(
+        test_manifest(
+            SlotKind::VaultRef,
+            vec![Capability::ReadConfig, Capability::ReadSecretsRef],
+        ),
+        VaultConfig::default(),
+    ));
+    let control = DefaultControlMcp::new(
+        test_manifest(
+            SlotKind::ControlMcp,
+            vec![
+                Capability::ReadConfig,
+                Capability::ProposeConfig,
+                Capability::ApplyConfig,
+            ],
+        ),
+        ControlMcpConfig::default(),
+        dir.path().to_path_buf(),
+        vault,
+    );
+
+    let base_cfg =
+        CardoConfig::load_from_yaml_str(include_str!("../../../../cardo.example.yaml")).unwrap();
+    let mut next_cfg = base_cfg.clone();
+    next_cfg.server.port = 18111;
+    let receipt = control
+        .plan_config(&base_cfg, &next_cfg.to_yaml_string().unwrap())
+        .await
+        .unwrap();
+
+    let plans_path = dir.path().join(PLANS_STATE_FILENAME);
+    assert!(load_persisted_plans(&plans_path).contains_key(&receipt.plan_id));
+    assert!(
+        load_persisted_plans_async(&plans_path)
+            .await
+            .contains_key(&receipt.plan_id)
+    );
+
+    let valid_json = std::fs::read_to_string(&plans_path).unwrap();
+    let pad_len = (MAX_CONTROL_MCP_FILE_BYTES as usize)
+        .saturating_sub(valid_json.len())
+        .saturating_add(16);
+    let oversized_json = format!("{}{}", " ".repeat(pad_len), valid_json);
+    assert!(oversized_json.len() as u64 > MAX_CONTROL_MCP_FILE_BYTES);
+    let oversized_path = dir.path().join("oversized-plans.json");
+    std::fs::write(&oversized_path, oversized_json).unwrap();
+
+    assert!(read_regular_text_bounded_sync(&oversized_path, MAX_CONTROL_MCP_FILE_BYTES).is_err());
+    assert!(
+        read_regular_text_bounded_async(&oversized_path, MAX_CONTROL_MCP_FILE_BYTES)
+            .await
+            .is_err()
+    );
+    assert!(load_persisted_plans(&oversized_path).is_empty());
+    assert!(load_persisted_plans_async(&oversized_path).await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn load_persisted_plans_rejects_symlinks_sync_and_async() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault: Arc<dyn VaultRefSlot> = Arc::new(DefaultVaultRef::new(
+        test_manifest(
+            SlotKind::VaultRef,
+            vec![Capability::ReadConfig, Capability::ReadSecretsRef],
+        ),
+        VaultConfig::default(),
+    ));
+    let control = DefaultControlMcp::new(
+        test_manifest(
+            SlotKind::ControlMcp,
+            vec![
+                Capability::ReadConfig,
+                Capability::ProposeConfig,
+                Capability::ApplyConfig,
+            ],
+        ),
+        ControlMcpConfig::default(),
+        dir.path().to_path_buf(),
+        vault,
+    );
+
+    let base_cfg =
+        CardoConfig::load_from_yaml_str(include_str!("../../../../cardo.example.yaml")).unwrap();
+    let mut next_cfg = base_cfg.clone();
+    next_cfg.server.port = 18112;
+    control
+        .plan_config(&base_cfg, &next_cfg.to_yaml_string().unwrap())
+        .await
+        .unwrap();
+
+    let plans_path = dir.path().join(PLANS_STATE_FILENAME);
+    let target_path = dir.path().join("real-plans.json");
+    std::fs::rename(&plans_path, &target_path).unwrap();
+    std::os::unix::fs::symlink(&target_path, &plans_path).unwrap();
+
+    assert!(read_regular_text_bounded_sync(&plans_path, MAX_CONTROL_MCP_FILE_BYTES).is_err());
+    assert!(
+        read_regular_text_bounded_async(&plans_path, MAX_CONTROL_MCP_FILE_BYTES)
+            .await
+            .is_err()
+    );
+    assert!(load_persisted_plans(&plans_path).is_empty());
+    assert!(load_persisted_plans_async(&plans_path).await.is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn rollback_rejects_oversized_backup_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault: Arc<dyn VaultRefSlot> = Arc::new(DefaultVaultRef::new(
+        test_manifest(
+            SlotKind::VaultRef,
+            vec![Capability::ReadConfig, Capability::ReadSecretsRef],
+        ),
+        VaultConfig::default(),
+    ));
+    let control = DefaultControlMcp::new(
+        test_manifest(
+            SlotKind::ControlMcp,
+            vec![
+                Capability::ReadConfig,
+                Capability::ProposeConfig,
+                Capability::ApplyConfig,
+            ],
+        ),
+        ControlMcpConfig {
+            allow_apply: true,
+            ..Default::default()
+        },
+        dir.path().to_path_buf(),
+        vault,
+    );
+
+    let base_cfg =
+        CardoConfig::load_from_yaml_str(include_str!("../../../../cardo.example.yaml")).unwrap();
+    let base_sha = base_cfg.canonical_sha256().unwrap();
+    let backup_path =
+        cardo_core::config::write_config_backup(dir.path(), &base_cfg, &base_sha, 2).unwrap();
+
+    let valid_yaml = std::fs::read_to_string(&backup_path).unwrap();
+    let pad_len = (MAX_CONTROL_MCP_FILE_BYTES as usize)
+        .saturating_sub(valid_yaml.len())
+        .saturating_add(16);
+    let oversized_yaml = format!("{valid_yaml}\n# {}", "x".repeat(pad_len));
+    assert!(oversized_yaml.len() as u64 > MAX_CONTROL_MCP_FILE_BYTES);
+    std::fs::write(&backup_path, oversized_yaml).unwrap();
+
+    let err = control.rollback().await.unwrap_err();
+    let chain = format!("{err:#}");
+    assert!(
+        chain.contains("maximum allowed size"),
+        "expected size limit error, got: {chain}"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn rollback_rejects_symlink_backup_fail_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault: Arc<dyn VaultRefSlot> = Arc::new(DefaultVaultRef::new(
+        test_manifest(
+            SlotKind::VaultRef,
+            vec![Capability::ReadConfig, Capability::ReadSecretsRef],
+        ),
+        VaultConfig::default(),
+    ));
+    let control = DefaultControlMcp::new(
+        test_manifest(
+            SlotKind::ControlMcp,
+            vec![
+                Capability::ReadConfig,
+                Capability::ProposeConfig,
+                Capability::ApplyConfig,
+            ],
+        ),
+        ControlMcpConfig {
+            allow_apply: true,
+            ..Default::default()
+        },
+        dir.path().to_path_buf(),
+        vault,
+    );
+
+    let base_cfg =
+        CardoConfig::load_from_yaml_str(include_str!("../../../../cardo.example.yaml")).unwrap();
+    let base_sha = base_cfg.canonical_sha256().unwrap();
+    let backup_path =
+        cardo_core::config::write_config_backup(dir.path(), &base_cfg, &base_sha, 2).unwrap();
+
+    let external_target = dir.path().join("external-backup.yaml");
+    std::fs::rename(&backup_path, &external_target).unwrap();
+    std::os::unix::fs::symlink(&external_target, &backup_path).unwrap();
+
+    let err = control.rollback().await.unwrap_err();
+    let chain = format!("{err:#}");
+    assert!(
+        chain.contains("symlink") || chain.contains("non-regular"),
+        "expected symlink rejection error, got: {chain}"
+    );
+}
