@@ -88,6 +88,10 @@ pub fn build_router(state: Arc<KernelState>) -> Router {
         .route("/api/modules", get(admin::api_modules_handler))
         .route("/api/outbound", get(admin::api_outbound_handler))
         .route("/api/update/status", get(admin::api_update_status_handler))
+        .route(
+            "/api/release/status",
+            get(admin::api_release_status_handler),
+        )
         .route("/api/control/plan", post(control::api_control_plan_handler))
         .route(
             "/api/control/apply",

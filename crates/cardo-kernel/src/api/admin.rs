@@ -13,6 +13,7 @@ use cardo_core::model::{
 };
 use cardo_core::telemetry::read_self_rss_kib;
 use cardo_core::update::current_platform;
+use cardo_modules::{ReleaseSupervisorSnapshot, project_readonly_snapshot};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -379,4 +380,55 @@ pub(super) async fn api_update_status_handler(
         cached.last_checked_at,
     );
     Json(ApiEnvelope::ok(view)).into_response()
+}
+
+pub(super) async fn api_release_status_handler(
+    State(state): State<Arc<KernelState>>,
+    headers: HeaderMap,
+) -> Response {
+    let rt = state.runtime.load();
+    if let Err(resp) = require_caller_auth(
+        &state,
+        &rt,
+        &Method::GET,
+        "/api/release/status",
+        &headers,
+        Some("admin:read"),
+    )
+    .await
+    {
+        return resp;
+    }
+    let release_root = state.data_dir.join("runtime");
+    let active_streams = state.active_stream_count();
+    let mut snapshot: ReleaseSupervisorSnapshot = match tokio::task::spawn_blocking(move || {
+        project_readonly_snapshot(&release_root, active_streams)
+    })
+    .await
+    {
+        Ok(s) => s,
+        Err(err) => {
+            return api_err(
+                &rt,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "release_status_failed",
+                ErrorClass::Internal,
+                err.to_string(),
+            );
+        }
+    };
+    snapshot.root.checksum_errors = snapshot
+        .root
+        .checksum_errors
+        .into_iter()
+        .map(|m| scrub_text(&rt, &m))
+        .collect();
+    snapshot.root.dirty_entries = snapshot
+        .root
+        .dirty_entries
+        .into_iter()
+        .map(|m| scrub_text(&rt, &m))
+        .collect();
+    snapshot.error = snapshot.error.map(|m| scrub_text(&rt, &m));
+    Json(ApiEnvelope::ok(snapshot)).into_response()
 }

@@ -6,6 +6,7 @@ pub mod ledger;
 pub mod mesh;
 pub mod portal;
 pub mod registry;
+pub mod release_supervisor;
 pub mod sandbox;
 pub mod snippets;
 pub mod vault_ref;
@@ -19,6 +20,11 @@ pub use crate::mesh::DefaultMesh;
 pub use crate::portal::DefaultPortal;
 pub use crate::registry::{
     CardoModules, DualSlot, InflightGuard, ModuleRegistry, SlotEntry, VaultRefHandle,
+};
+pub use crate::release_supervisor::{
+    PromoteOutcome, PromotePlan, PromoteRequest, ReleaseRootSnapshot, ReleaseSupervisorSnapshot,
+    RollbackOutcome, RollbackRequest, apply_promote, inspect_release_root, plan_promote,
+    project_readonly_snapshot, rollback,
 };
 pub use crate::snippets::{AiPipeSnippetContext, generate_client_snippets};
 pub use crate::vault_ref::DefaultVaultRef;
