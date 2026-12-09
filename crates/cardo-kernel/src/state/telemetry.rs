@@ -363,6 +363,7 @@ impl KernelState {
         let hub_arc = Arc::new(hub_snap);
         self.network_snapshot.store(Some(Arc::clone(&net_arc)));
         self.hub_snapshot.store(Some(Arc::clone(&hub_arc)));
+        let _ = self.publish_yin_health_projection(&hub_arc, &net_arc);
 
         (hub_arc, net_arc)
     }

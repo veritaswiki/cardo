@@ -65,6 +65,10 @@ pub fn redact_text(input: &str) -> String {
     redact_text_cow(input).into_owned()
 }
 
+pub fn scrub_text(input: &str) -> String {
+    redact_text(input)
+}
+
 /// Scrubs text using built-in rules plus caller-supplied compiled extra patterns.
 pub fn redact_text_with_extra(input: &str, extra_patterns: &[Regex]) -> String {
     let mut out = redact_text_cow(input);

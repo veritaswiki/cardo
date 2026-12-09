@@ -1,5 +1,3 @@
-//! Exponential backoff state machine preventing hub reconnect storms.
-
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -23,6 +21,13 @@ impl BackoffState {
         self.consecutive_failures
     }
 
+    pub fn next_retry_secs(&self) -> u64 {
+        if self.consecutive_failures == 0 {
+            return self.base_secs;
+        }
+        self.delay_secs_for(self.consecutive_failures.saturating_add(1))
+    }
+
     pub fn on_success(&mut self) -> Duration {
         self.consecutive_failures = 0;
         Duration::from_secs(self.base_secs)
@@ -30,12 +35,14 @@ impl BackoffState {
 
     pub fn on_failure(&mut self) -> Duration {
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        let shift = (self.consecutive_failures - 1).min(10);
-        let delay = self
-            .base_secs
+        Duration::from_secs(self.delay_secs_for(self.consecutive_failures))
+    }
+
+    fn delay_secs_for(&self, failure_count: u32) -> u64 {
+        let shift = failure_count.saturating_sub(1).min(10);
+        self.base_secs
             .saturating_mul(1u64 << shift)
-            .min(self.max_secs);
-        Duration::from_secs(delay)
+            .min(self.max_secs)
     }
 }
 
@@ -46,12 +53,15 @@ mod tests {
     #[test]
     fn exponential_backoff_caps_and_resets_cleanly() {
         let mut b = BackoffState::new(15, 120);
+        assert_eq!(b.next_retry_secs(), 15);
         assert_eq!(b.on_failure().as_secs(), 15);
+        assert_eq!(b.next_retry_secs(), 30);
         assert_eq!(b.on_failure().as_secs(), 30);
         assert_eq!(b.on_failure().as_secs(), 60);
         assert_eq!(b.on_failure().as_secs(), 120);
         assert_eq!(b.on_failure().as_secs(), 120);
         assert_eq!(b.on_success().as_secs(), 15);
         assert_eq!(b.consecutive_failures(), 0);
+        assert_eq!(b.next_retry_secs(), 15);
     }
 }
