@@ -19,6 +19,7 @@ use tracing::info;
 pub use api::build_router;
 pub use state::{
     ActiveStreamGuard, KernelState, ModuleBuilder, PulseEnvelope, RollbackError, RuntimeState,
+    YinHealthProjection, YinNodeHealthSummary,
 };
 pub use store::{ConfigAuditRow, DEFAULT_WORKSPACE_ID, KernelStore, MetricPoint};
 pub use tenant::{LoginRateLimiter, OperatorTokenEntry, OperatorTokenTable};

@@ -5,7 +5,9 @@ use anyhow::{Context, Result};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use cardo_core::config::{CardoConfig, OutboundConfig, OutboundLane};
 use cardo_core::crypto::{ReplayGuard, ensure_dir_0700};
-use cardo_core::model::{HubSnapshot, NetworkSnapshot, StreamEvent, UpdateStatusView};
+use cardo_core::model::{
+    HubSnapshot, NetworkSnapshot, ProbeHeartbeat, StreamEvent, UpdateStatusView,
+};
 use cardo_core::redact::{redact_text, redact_text_cow};
 use cardo_modules::{CardoModules, build_default_modules};
 use chrono::Utc;
@@ -253,6 +255,8 @@ pub struct KernelState {
     pulse_shutdown_tx: watch::Sender<bool>,
     pub hub_snapshot: Arc<ArcSwapOption<HubSnapshot>>,
     pub network_snapshot: Arc<ArcSwapOption<NetworkSnapshot>>,
+    pub yin_health_snapshot: Arc<ArcSwap<YinHealthProjection>>,
+    yin_health_seq: Arc<AtomicU64>,
     pub update_status: Arc<ArcSwap<UpdateStatusView>>,
     module_builder: ModuleBuilder,
 }
@@ -330,6 +334,10 @@ impl KernelState {
             pulse_shutdown_tx,
             hub_snapshot: Arc::new(ArcSwapOption::empty()),
             network_snapshot: Arc::new(ArcSwapOption::empty()),
+            yin_health_snapshot: Arc::new(ArcSwap::from_pointee(YinHealthProjection::initial(
+                cardo_core::telemetry::read_self_rss_kib(),
+            ))),
+            yin_health_seq: Arc::new(AtomicU64::new(0)),
             update_status: Arc::new(ArcSwap::from_pointee(initial_update)),
             module_builder,
         });
@@ -455,12 +463,49 @@ impl KernelState {
             self.dropped_events.fetch_add(1, Ordering::Relaxed);
         }
     }
+    pub fn load_yin_health_snapshot(&self) -> Arc<YinHealthProjection> {
+        self.yin_health_snapshot.load_full()
+    }
+
+    pub fn publish_yin_health_projection(
+        &self,
+        hub: &HubSnapshot,
+        net: &NetworkSnapshot,
+    ) -> Arc<YinHealthProjection> {
+        let seq = self.yin_health_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let snap = Arc::new(YinHealthProjection::from_snapshots(
+            seq,
+            hub,
+            net,
+            self.active_stream_count(),
+            self.dropped_event_count(),
+            cardo_core::telemetry::read_self_rss_kib(),
+        ));
+        self.yin_health_snapshot.store(Arc::clone(&snap));
+        snap
+    }
+
+    pub fn publish_yin_heartbeat(&self, hb: &ProbeHeartbeat) -> Arc<YinHealthProjection> {
+        let seq = self.yin_health_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let current = self.yin_health_snapshot.load();
+        let next = Arc::new(current.with_ingested_heartbeat(
+            seq,
+            hb,
+            self.active_stream_count(),
+            self.dropped_event_count(),
+            cardo_core::telemetry::read_self_rss_kib(),
+        ));
+        self.yin_health_snapshot.store(Arc::clone(&next));
+        next
+    }
 }
 
 mod control;
 mod telemetry;
+mod yin_health;
 
 pub use control::resolve_secret_value;
+pub use yin_health::{YinHealthProjection, YinNodeHealthSummary};
 
 #[cfg(test)]
 mod tests {

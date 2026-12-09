@@ -14,6 +14,7 @@ mod control;
 mod oauth;
 mod probe;
 mod tokens;
+mod yin_health;
 
 pub use cardo_core::model::{HealthzResponse, ProbeHeartbeatAck, ProbeLogsAck};
 
@@ -102,6 +103,10 @@ pub fn build_router(state: Arc<KernelState>) -> Router {
             post(probe::api_probe_heartbeat_handler),
         )
         .route("/api/probe/logs", post(probe::api_probe_logs_handler))
+        .route(
+            "/api/probe/health",
+            get(yin_health::api_probe_health_handler),
+        )
         // Fail-Closed unknown /api/*
         .route("/api", any(fail_closed_not_found))
         .route("/api/{*rest}", any(fail_closed_not_found))
