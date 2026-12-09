@@ -7,17 +7,35 @@ use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use cardo_core::CARDO_VERSION;
 use cardo_core::model::{
-    AiConnectSnapshot, ApiEnvelope, DiagnosticBundle, ErrorClass, HealthzResponse, HubSnapshot,
-    LogQuery, LogsResponse, ModuleStatusView, NetworkSnapshot, StreamKind, UpdateStatusView,
+    AiConnectSnapshot, AlertBannerItem, ApiEnvelope, DiagnosticBundle, ErrorClass, HealthzResponse,
+    LogQuery, LogsResponse, ModuleStatusView, PortalGroupView, Severity, StreamKind,
+    UpdateStatusView,
 };
 use cardo_core::telemetry::read_self_rss_kib;
 use cardo_core::update::current_platform;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::warn;
 
 pub const MAX_LOG_FILTER_LEN: usize = 256;
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+struct HubSnapshotWireView<'a> {
+    version: &'a str,
+    generated_at: DateTime<Utc>,
+    overall: Severity,
+    active_streams: usize,
+    dropped_events: u64,
+    alerts: &'a [AlertBannerItem],
+    groups: &'a [PortalGroupView],
+    modules: Vec<ModuleStatusView>,
+    update: &'a UpdateStatusView,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_id: Option<&'a str>,
+}
 
 pub(super) async fn healthz_handler(
     State(state): State<Arc<KernelState>>,
@@ -69,15 +87,23 @@ pub(super) async fn api_hub_handler(
         Err(resp) => return resp,
     };
 
-    let cached = state.hub_snapshot.read().ok().and_then(|g| g.clone());
-    let mut hub: HubSnapshot = match cached {
+    let hub = match state.hub_snapshot.load_full() {
         Some(snap) => snap,
-        None => state.collect_snapshots_once().await.0,
+        None => state.collect_snapshots_arc().await.0,
     };
-    hub.active_streams = state.active_stream_count();
-    hub.dropped_events = state.dropped_event_count();
-    hub.modules = rt.modules.status_views();
-    Json(ApiEnvelope::ok(hub)).into_response()
+    let view = HubSnapshotWireView {
+        version: &hub.version,
+        generated_at: hub.generated_at,
+        overall: hub.overall,
+        active_streams: state.active_stream_count(),
+        dropped_events: state.dropped_event_count(),
+        alerts: &hub.alerts,
+        groups: &hub.groups,
+        modules: rt.modules.status_views(),
+        update: &hub.update,
+        workspace_id: hub.workspace_id.as_deref(),
+    };
+    Json(ApiEnvelope::ok(view)).into_response()
 }
 
 pub(super) async fn api_network_handler(
@@ -99,12 +125,11 @@ pub(super) async fn api_network_handler(
         Err(resp) => return resp,
     };
 
-    let cached = state.network_snapshot.read().ok().and_then(|g| g.clone());
-    let net: NetworkSnapshot = match cached {
+    let net = match state.network_snapshot.load_full() {
         Some(snap) => snap,
-        None => state.collect_snapshots_once().await.1,
+        None => state.collect_snapshots_arc().await.1,
     };
-    Json(ApiEnvelope::ok(net)).into_response()
+    Json(ApiEnvelope::ok(net.as_ref())).into_response()
 }
 
 pub(super) async fn api_ai_connect_handler(
@@ -344,14 +369,14 @@ pub(super) async fn api_update_status_handler(
     {
         return resp;
     }
-    let cached = state.update_status.read().ok().map(|u| u.clone());
+    let cached = state.update_status.load();
     let view: UpdateStatusView = build_update_status_view(
         &rt.config.update,
         state.active_stream_count(),
         state.idle_for_secs(),
         state.is_config_tx_active(),
-        cached.as_ref().and_then(|u| u.latest_version.clone()),
-        cached.as_ref().and_then(|u| u.last_checked_at),
+        cached.latest_version.clone(),
+        cached.last_checked_at,
     );
     Json(ApiEnvelope::ok(view)).into_response()
 }

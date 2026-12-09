@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 use arc_swap::ArcSwap;
 use cardo_core::ZeroizingString;
-use cardo_core::config::{SecretRef, SecretRefKind, VaultConfig};
+use cardo_core::config::{SecretFileExtractor, SecretRef, SecretRefKind, VaultConfig};
 use cardo_core::module::{
     Capability, CapabilityGuard, ModuleManifest, SandboxGuard, SlotHealth, VaultRefSlot,
 };
@@ -9,17 +9,48 @@ use cardo_core::redact::{
     compile_extra_patterns, redact_json_value_with_extra, redact_text_with_extra,
 };
 use regex::Regex;
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 pub const DEFAULT_STAT_COOLDOWN: Duration = Duration::from_millis(500);
 pub const MAX_VAULT_CACHE_ENTRIES: usize = 256;
+pub const MAX_SECRET_FILE_BYTES: u64 = 256 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileIdentity {
+    mtime: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileIdentity {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                mtime: meta.modified().ok(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                mtime: meta.modified().ok(),
+            }
+        }
+    }
+}
 
 #[derive(Clone)]
 struct CachedSecret {
     key: String,
-    mtime: Option<SystemTime>,
+    identity: FileIdentity,
     expires_at: Instant,
     value: ZeroizingString,
 }
@@ -28,7 +59,7 @@ impl std::fmt::Debug for CachedSecret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CachedSecret")
             .field("key", &"[REDACTED]")
-            .field("mtime", &self.mtime)
+            .field("mtime", &self.identity.mtime)
             .field("expires_at", &self.expires_at)
             .field("value", &"[REDACTED]")
             .finish()
@@ -45,6 +76,76 @@ fn metadata_has_strict_0600(meta: &std::fs::Metadata) -> bool {
     {
         let _ = meta;
         true
+    }
+}
+
+fn extract_secret_from_text(
+    content: &str,
+    extractor: Option<SecretFileExtractor<'_>>,
+) -> Result<String> {
+    match extractor {
+        Some(SecretFileExtractor::JsonKey(dot_path)) => {
+            let root: serde_json::Value = serde_json::from_str(content)
+                .map_err(|_| anyhow::anyhow!("secret file reference contains invalid json"))?;
+            let mut cur = &root;
+            for segment in dot_path.split('.') {
+                let Some(next) = cur.get(segment) else {
+                    bail!("secret key not found in secret file reference");
+                };
+                cur = next;
+            }
+            let extracted = match cur {
+                serde_json::Value::String(s) => s.trim().to_string(),
+                serde_json::Value::Number(n) => n.to_string(),
+                serde_json::Value::Bool(b) => b.to_string(),
+                _ => bail!("secret key in secret file reference has unsupported type"),
+            };
+            if extracted.is_empty() {
+                bail!("secret file reference value is empty");
+            }
+            Ok(extracted)
+        }
+        Some(SecretFileExtractor::EnvKey(target_key)) => {
+            for raw_line in content.lines() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let line = line
+                    .strip_prefix("export ")
+                    .or_else(|| line.strip_prefix("export\t"))
+                    .map(str::trim_start)
+                    .unwrap_or(line);
+                let Some((k, v)) = line.split_once('=') else {
+                    continue;
+                };
+                if k.trim() != target_key {
+                    continue;
+                }
+                let trimmed = v.trim();
+                let unquoted = trimmed
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .or_else(|| {
+                        trimmed
+                            .strip_prefix('\'')
+                            .and_then(|s| s.strip_suffix('\''))
+                    })
+                    .unwrap_or(trimmed);
+                if unquoted.is_empty() {
+                    bail!("secret file reference value is empty");
+                }
+                return Ok(unquoted.to_string());
+            }
+            bail!("secret key not found in secret file reference");
+        }
+        None | Some(_) => {
+            let trimmed = content.trim();
+            if trimmed.is_empty() {
+                bail!("secret file reference is empty");
+            }
+            Ok(trimmed.to_string())
+        }
     }
 }
 
@@ -98,20 +199,29 @@ impl DefaultVaultRef {
         }
     }
 
-    fn resolve_file_secret(&self, secret_ref: &SecretRef, raw_path: &str) -> Result<String> {
+    fn resolve_file_secret(
+        &self,
+        secret_ref: &SecretRef,
+        raw_path: &str,
+        extractor: Option<SecretFileExtractor<'_>>,
+    ) -> Result<String> {
         let cache_key = secret_ref.as_str();
         let now = Instant::now();
 
         let path = Path::new(raw_path);
-        let meta = match std::fs::metadata(path) {
+        let link_meta = match std::fs::symlink_metadata(path) {
             Ok(m) => m,
             Err(_) => {
                 self.evict_cache_key(cache_key);
                 bail!("secret file reference is unavailable");
             }
         };
+        if !link_meta.file_type().is_file() {
+            self.evict_cache_key(cache_key);
+            bail!("secret file reference must be a regular file");
+        }
 
-        if !metadata_has_strict_0600(&meta) {
+        if !metadata_has_strict_0600(&link_meta) {
             if self.config.enforce_mode_0600 {
                 self.evict_cache_key(cache_key);
                 bail!("secret file reference failed strict 0600 permission policy");
@@ -121,12 +231,12 @@ impl DefaultVaultRef {
             );
         }
 
-        let mtime = meta.modified().ok();
+        let identity = FileIdentity::from_metadata(&link_meta);
         let expires_at = now + self.stat_cooldown;
-        if mtime.is_some()
+        if identity.mtime.is_some()
             && let Ok(mut entries) = self.cache_writer.lock()
             && let Some(hit) = entries.iter_mut().find(|e| e.key == cache_key)
-            && hit.mtime == mtime
+            && hit.identity == identity
         {
             hit.expires_at = expires_at;
             let val = hit.value.as_str().to_string();
@@ -134,7 +244,58 @@ impl DefaultVaultRef {
             return Ok(val);
         }
 
-        let extracted = match secret_ref.resolve(self.config.enforce_mode_0600) {
+        let file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(_) => {
+                self.evict_cache_key(cache_key);
+                bail!("secret file reference is unavailable");
+            }
+        };
+        let opened_meta = match file.metadata() {
+            Ok(m) => m,
+            Err(_) => {
+                self.evict_cache_key(cache_key);
+                bail!("secret file reference is unavailable");
+            }
+        };
+        if !opened_meta.file_type().is_file() {
+            self.evict_cache_key(cache_key);
+            bail!("secret file reference must be a regular file");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if link_meta.dev() != opened_meta.dev() || link_meta.ino() != opened_meta.ino() {
+                self.evict_cache_key(cache_key);
+                bail!("secret file reference changed concurrently during open");
+            }
+        }
+        if !metadata_has_strict_0600(&opened_meta) && self.config.enforce_mode_0600 {
+            self.evict_cache_key(cache_key);
+            bail!("secret file reference failed strict 0600 permission policy");
+        }
+
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_SECRET_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            self.evict_cache_key(cache_key);
+            bail!("secret file reference is unavailable");
+        }
+        if bytes.len() as u64 > MAX_SECRET_FILE_BYTES {
+            self.evict_cache_key(cache_key);
+            bail!("secret file reference exceeds maximum size limit");
+        }
+        let content_str = match String::from_utf8(bytes) {
+            Ok(s) => ZeroizingString::new(s),
+            Err(_) => {
+                self.evict_cache_key(cache_key);
+                bail!("secret file reference is not valid utf-8");
+            }
+        };
+        let extracted = match extract_secret_from_text(content_str.as_str(), extractor) {
             Ok(v) => v,
             Err(err) => {
                 self.evict_cache_key(cache_key);
@@ -142,9 +303,10 @@ impl DefaultVaultRef {
             }
         };
 
+        let opened_identity = FileIdentity::from_metadata(&opened_meta);
         if let Ok(mut entries) = self.cache_writer.lock() {
             if let Some(hit) = entries.iter_mut().find(|e| e.key == cache_key) {
-                hit.mtime = mtime;
+                hit.identity = opened_identity;
                 hit.expires_at = expires_at;
                 hit.value = ZeroizingString::new(extracted.clone());
             } else {
@@ -162,7 +324,7 @@ impl DefaultVaultRef {
                 }
                 entries.push(CachedSecret {
                     key: cache_key.to_string(),
-                    mtime,
+                    identity: opened_identity,
                     expires_at,
                     value: ZeroizingString::new(extracted.clone()),
                 });
@@ -203,8 +365,10 @@ impl VaultRefSlot for DefaultVaultRef {
 
         match secret_ref.parse_kind()? {
             SecretRefKind::Env(_) => secret_ref.resolve(self.config.enforce_mode_0600),
-            SecretRefKind::File { path, .. } => self.resolve_file_secret(secret_ref, path),
-            SecretRefKind::Vault { path } => self.resolve_file_secret(secret_ref, path),
+            SecretRefKind::File { path, extractor } => {
+                self.resolve_file_secret(secret_ref, path, Some(extractor))
+            }
+            SecretRefKind::Vault { path } => self.resolve_file_secret(secret_ref, path, None),
             SecretRefKind::Clavis { .. }
             | SecretRefKind::OnePassword { .. }
             | SecretRefKind::Bitwarden { .. } => {
@@ -384,7 +548,13 @@ mod tests {
     fn cached_secret_debug_redacts_key_and_value() {
         let entry = CachedSecret {
             key: "file:/var/private/super_secret_path.key".to_string(),
-            mtime: Some(SystemTime::UNIX_EPOCH),
+            identity: FileIdentity {
+                mtime: Some(SystemTime::UNIX_EPOCH),
+                #[cfg(unix)]
+                dev: 1,
+                #[cfg(unix)]
+                ino: 2,
+            },
             expires_at: Instant::now() + Duration::from_secs(60),
             value: ZeroizingString::new("ultra_sensitive_token_987654"),
         };
@@ -449,6 +619,59 @@ mod tests {
         ] {
             let err = vault.resolve_secret(&SecretRef::new(uri)).unwrap_err();
             assert_eq!(err.to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn rejects_symlink_directory_fifo_and_oversized_secret_files_without_leaking_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = DefaultVaultRef::new(
+            test_manifest(vec![Capability::ReadConfig, Capability::ReadSecretsRef]),
+            VaultConfig::default(),
+        )
+        .with_stat_cooldown(Duration::ZERO);
+
+        let dir_ref = SecretRef::new(format!("file:{}", dir.path().display()));
+        let dir_err = vault.resolve_secret(&dir_ref).unwrap_err().to_string();
+        assert!(dir_err.contains("regular file"));
+        assert!(!dir_err.contains(&dir.path().display().to_string()));
+
+        let oversized_path = dir.path().join("oversized.secret");
+        let oversized_bytes = vec![b's'; usize::try_from(MAX_SECRET_FILE_BYTES + 1).unwrap()];
+        write_file_0600(&oversized_path, &oversized_bytes).unwrap();
+        let oversized_ref = SecretRef::new(format!("file:{}", oversized_path.display()));
+        let size_err = vault
+            .resolve_secret(&oversized_ref)
+            .unwrap_err()
+            .to_string();
+        assert!(size_err.contains("maximum size limit"));
+        assert!(!size_err.contains(&oversized_path.display().to_string()));
+
+        #[cfg(unix)]
+        {
+            let target_path = dir.path().join("real.secret");
+            write_file_0600(&target_path, b"real_secret_value\n").unwrap();
+            let link_path = dir.path().join("link.secret");
+            std::os::unix::fs::symlink(&target_path, &link_path).unwrap();
+            let link_ref = SecretRef::new(format!("file:{}", link_path.display()));
+            let link_err = vault.resolve_secret(&link_ref).unwrap_err().to_string();
+            assert!(link_err.contains("regular file"));
+            assert!(!link_err.contains(&link_path.display().to_string()));
+            assert!(!link_err.contains("real_secret_value"));
+
+            let fifo_path = dir.path().join("named.fifo");
+            #[allow(clippy::disallowed_methods)]
+            let mkfifo_status = std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status();
+            if let Ok(status) = mkfifo_status
+                && status.success()
+            {
+                let fifo_ref = SecretRef::new(format!("file:{}", fifo_path.display()));
+                let fifo_err = vault.resolve_secret(&fifo_ref).unwrap_err().to_string();
+                assert!(fifo_err.contains("regular file"));
+                assert!(!fifo_err.contains(&fifo_path.display().to_string()));
+            }
         }
     }
 }

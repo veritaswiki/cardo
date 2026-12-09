@@ -151,6 +151,7 @@ impl DefaultAiPipe {
 
         let upstream_url = upstream.url.trim();
         if upstream_url.is_empty()
+            || upstream.url.chars().any(char::is_control)
             || (!upstream_url.starts_with("http://") && !upstream_url.starts_with("https://"))
         {
             return ModelRouteDecision::Deny {
