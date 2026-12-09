@@ -593,13 +593,14 @@ async fn auth_store_failure_fails_closed_instead_of_granting_open_dev() -> Resul
 
 #[tokio::test]
 async fn admin_read_endpoints_enforce_pat_scope_matrix_and_canonical_whitelist() -> Result<()> {
-    const ADMIN_READ_ENDPOINTS: [&str; 6] = [
+    const ADMIN_READ_ENDPOINTS: [&str; 7] = [
         "/api/hub",
         "/api/network",
         "/api/ai-connect",
         "/api/modules",
         "/api/outbound",
         "/api/update/status",
+        "/api/release/status",
     ];
 
     let tmp = TempDir::new()?;
