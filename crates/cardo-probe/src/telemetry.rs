@@ -1,5 +1,3 @@
-//! Edge node telemetry collection (CPU/steal%, memory, disks, Tailscale IP, systemd units).
-
 use cardo_core::exec::run_cmd;
 use cardo_core::model::{DiskUsageView, ProbeHeartbeat, ServiceUnitStatus, Severity};
 use cardo_core::telemetry::{
@@ -72,14 +70,8 @@ async fn collect_tailscale_ip() -> Option<String> {
         .map(String::from)
 }
 
-async fn collect_disks() -> Vec<DiskUsageView> {
-    let Ok(out) = run_cmd("df", &["-PB1", "/"], None, 3).await else {
-        return Vec::new();
-    };
-    if out.status_code != 0 {
-        return Vec::new();
-    }
-    parse_df_all_mounts(&out.stdout)
+pub(crate) fn disks_from_df_output(stdout: &str) -> Vec<DiskUsageView> {
+    parse_df_all_mounts(stdout)
         .into_iter()
         .map(|d| {
             let severity = if d.used_pct >= 90 {
@@ -102,7 +94,17 @@ async fn collect_disks() -> Vec<DiskUsageView> {
         .collect()
 }
 
-async fn collect_services(allowlisted_units: &[String]) -> Vec<ServiceUnitStatus> {
+pub(crate) async fn collect_disks() -> Vec<DiskUsageView> {
+    let Ok(out) = run_cmd("df", &["-PB1", "/"], None, 3).await else {
+        return Vec::new();
+    };
+    if out.status_code != 0 {
+        return Vec::new();
+    }
+    disks_from_df_output(&out.stdout)
+}
+
+pub(crate) async fn collect_services(allowlisted_units: &[String]) -> Vec<ServiceUnitStatus> {
     if !allowlisted_units.is_empty() {
         let mut results = Vec::new();
         for unit in allowlisted_units {

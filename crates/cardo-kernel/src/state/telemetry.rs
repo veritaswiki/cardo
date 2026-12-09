@@ -367,6 +367,7 @@ impl KernelState {
         if let Ok(mut guard) = self.hub_snapshot.write() {
             *guard = Some(hub_snap.clone());
         }
+        let _ = self.publish_yin_health_projection(&hub_snap, &net_snap);
 
         (hub_snap, net_snap)
     }
