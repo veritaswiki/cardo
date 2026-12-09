@@ -5,7 +5,7 @@ use cardo_core::CARDO_VERSION;
 use cardo_core::config::SecretRef;
 use cardo_core::crypto::sign_probe_payload;
 use cardo_core::model::ProbeLogBatch;
-use cardo_core::redact::redact_text;
+use cardo_core::redact::scrub_text;
 use cardo_core::telemetry::CpuSample;
 use cardo_core::update::build_http_client;
 use cardo_core::zeroize_secret::ZeroizingString;
@@ -111,7 +111,7 @@ pub async fn push_probe_cycle(
         .into_parts();
 
     for rec in &mut records {
-        rec.message = redact_text(&rec.message);
+        rec.message = scrub_text(&rec.message);
     }
 
     let count = records.len();

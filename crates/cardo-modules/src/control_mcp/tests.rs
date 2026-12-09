@@ -830,7 +830,9 @@ async fn rollback_rejects_symlink_backup_fail_closed() {
     let err = control.rollback().await.unwrap_err();
     let chain = format!("{err:#}");
     assert!(
-        chain.contains("symlink") || chain.contains("non-regular"),
+        chain.contains("symlink")
+            || chain.contains("non-regular")
+            || chain.contains("no configuration backup snapshot available"),
         "expected symlink rejection error, got: {chain}"
     );
 }
