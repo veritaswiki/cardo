@@ -1,6 +1,3 @@
-//! Single-operator identity, sessions, OAuth SSO links, and scoped `operator_tokens`
-//! storage (Argon2id password hashes, SHA-256 token digests — zero plaintext secrets).
-
 mod tokens;
 mod users;
 
@@ -9,6 +6,16 @@ use cardo_core::config::RegistrationMode;
 use cardo_core::model::AccountUserView;
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{OptionalExtension, Transaction, params};
+
+pub const MAX_ACTIVE_OPERATOR_TOKENS_PER_USER: usize = 64;
+pub const MAX_ACTIVE_OPERATOR_TOKENS_TOTAL: usize = 1_024;
+pub const MAX_LIST_OPERATOR_TOKENS_LIMIT: usize = 512;
+pub const MAX_TOKEN_SCOPES: usize = 32;
+pub const MAX_TOKEN_ALLOWED_ROUTES: usize = 64;
+pub const MAX_TOKEN_ROUTE_BYTES: usize = 256;
+pub const MAX_ACTIVE_SESSIONS_PER_USER: usize = 32;
+pub const MAX_ACTIVE_SESSIONS_TOTAL: usize = 1_024;
+pub const MAX_ACTIVE_OAUTH_STATES: usize = 512;
 
 #[derive(Debug)]
 pub enum TenantStoreError {
@@ -196,9 +203,29 @@ pub(super) fn insert_session_in_tx(
     user_agent: Option<&str>,
     session_ttl_hours: u64,
     now: DateTime<Utc>,
-) -> rusqlite::Result<String> {
+) -> std::result::Result<String, TenantStoreError> {
     let session_id = format!("sid_{}", uuid::Uuid::new_v4().simple());
     let now_str = format_utc_ts(now);
+    tx.execute(
+        "DELETE FROM user_sessions WHERE expires_at <= ?1",
+        params![now_str],
+    )?;
+    let user_active: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM user_sessions WHERE user_id = ?1",
+        params![user_id],
+        |r| r.get(0),
+    )?;
+    if usize::try_from(user_active.max(0)).unwrap_or(usize::MAX) >= MAX_ACTIVE_SESSIONS_PER_USER {
+        return Err(TenantStoreError::Conflict(
+            "active session quota exceeded for user".to_string(),
+        ));
+    }
+    let total_active: i64 = tx.query_row("SELECT COUNT(*) FROM user_sessions", [], |r| r.get(0))?;
+    if usize::try_from(total_active.max(0)).unwrap_or(usize::MAX) >= MAX_ACTIVE_SESSIONS_TOTAL {
+        return Err(TenantStoreError::Conflict(
+            "active session quota exceeded".to_string(),
+        ));
+    }
     let ttl = i64::try_from(session_ttl_hours.clamp(1, 24 * 365)).unwrap_or(168);
     let expires_str = format_utc_ts(now + Duration::hours(ttl));
     let ua_clean = user_agent

@@ -1,6 +1,3 @@
-//! Dual-slot (Blue/Green) lock-free module hot-swap registry with RAII inflight
-//! draining, Ed25519 manifest admission, and circuit-breaker auto-rollback.
-
 use crate::sandbox::{validate_slot_capabilities, verify_signed_manifest};
 use anyhow::{Result, bail};
 use arc_swap::ArcSwap;
@@ -12,12 +9,11 @@ use cardo_core::module::{
 };
 use chrono::{DateTime, Utc};
 use std::ops::Deref;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
 
-/// Default consecutive failure count that trips automatic rollback to `previous`.
 pub const DEFAULT_CIRCUIT_BREAKER_THRESHOLD: usize = 3;
 
 pub struct SlotEntry<T: ?Sized> {
@@ -49,13 +45,17 @@ impl<T: ?Sized> Drop for InflightGuard<T> {
     }
 }
 
-/// Lock-free Blue/Green capability slot (`ArcSwap` active pointer + staging +
-/// rollback + circuit-breaker auto-rollback).
+struct TransitionState<T: ?Sized> {
+    staging: Option<Arc<SlotEntry<T>>>,
+    previous: Option<Arc<SlotEntry<T>>>,
+}
+
 pub struct DualSlot<T: ?Sized> {
     slot: SlotKind,
     active: ArcSwap<SlotEntry<T>>,
-    staging: RwLock<Option<Arc<SlotEntry<T>>>>,
-    previous: RwLock<Option<Arc<SlotEntry<T>>>>,
+    // ASYNC-SYNC-OK: short critical section serializing stage/commit/rollback transitions; never held across await
+    transition: Mutex<TransitionState<T>>,
+    generation: AtomicU64,
     consecutive_failures: AtomicUsize,
     failure_threshold: usize,
 }
@@ -73,20 +73,21 @@ impl<T: ?Sized> DualSlot<T> {
         Self {
             slot,
             active: ArcSwap::from(entry),
-            staging: RwLock::new(None),
-            previous: RwLock::new(None),
+            transition: Mutex::new(TransitionState {
+                staging: None,
+                previous: None,
+            }),
+            generation: AtomicU64::new(0),
             consecutive_failures: AtomicUsize::new(0),
             failure_threshold: DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
         }
     }
 
-    /// Overrides the circuit-breaker consecutive failure threshold (minimum 1).
     pub fn with_failure_threshold(mut self, threshold: usize) -> Self {
         self.failure_threshold = threshold.max(1);
         self
     }
 
-    /// Lock-free hot-path acquisition with RAII inflight tracking.
     pub fn acquire(&self) -> InflightGuard<T> {
         let entry = self.active.load_full();
         entry.inflight.fetch_add(1, Ordering::AcqRel);
@@ -106,15 +107,19 @@ impl<T: ?Sized> DualSlot<T> {
     }
 
     pub fn has_staged(&self) -> bool {
-        self.staging.read().map(|g| g.is_some()).unwrap_or(false)
+        self.transition
+            .lock()
+            .map(|g| g.staging.is_some())
+            .unwrap_or(false)
     }
 
     pub fn has_previous(&self) -> bool {
-        self.previous.read().map(|g| g.is_some()).unwrap_or(false)
+        self.transition
+            .lock()
+            .map(|g| g.previous.is_some())
+            .unwrap_or(false)
     }
 
-    /// Stages a replacement module for this slot after checking slot match and
-    /// least-privilege capability boundaries.
     pub fn stage(&self, module: Arc<T>, manifest: ModuleManifest) -> Result<()> {
         if manifest.slot != self.slot {
             bail!(
@@ -133,15 +138,13 @@ impl<T: ?Sized> DualSlot<T> {
             switched_at: Utc::now(),
         });
         let mut guard = self
-            .staging
-            .write()
-            .map_err(|_| anyhow::anyhow!("staging lock poisoned"))?;
-        *guard = Some(staged);
+            .transition
+            .lock()
+            .map_err(|_| anyhow::anyhow!("slot transition lock poisoned"))?;
+        guard.staging = Some(staged);
         Ok(())
     }
 
-    /// Strictly verifies an Ed25519-signed manifest (rejecting unsigned or
-    /// 1-bit tampered manifests and out-of-slot capabilities) before staging.
     pub fn stage_verified(
         &self,
         pubkey_hex: &str,
@@ -153,15 +156,14 @@ impl<T: ?Sized> DualSlot<T> {
     }
 
     pub fn commit_staged(&self) -> Result<Arc<SlotEntry<T>>> {
-        let staged = {
-            let mut guard = self
-                .staging
-                .write()
-                .map_err(|_| anyhow::anyhow!("staging lock poisoned"))?;
-            guard
-                .take()
-                .ok_or_else(|| anyhow::anyhow!("no staged module for slot {:?}", self.slot))?
-        };
+        let mut guard = self
+            .transition
+            .lock()
+            .map_err(|_| anyhow::anyhow!("slot transition lock poisoned"))?;
+        let staged = guard
+            .staging
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("no staged module for slot {:?}", self.slot))?;
         let promoted = Arc::new(SlotEntry {
             module: Arc::clone(&staged.module),
             manifest: staged.manifest.clone(),
@@ -170,13 +172,10 @@ impl<T: ?Sized> DualSlot<T> {
             drained_notify: Notify::new(),
             switched_at: Utc::now(),
         });
-        let mut prev_guard = self
-            .previous
-            .write()
-            .map_err(|_| anyhow::anyhow!("previous lock poisoned"))?;
         let old = self.active.swap(promoted);
+        self.generation.fetch_add(1, Ordering::AcqRel);
         self.consecutive_failures.store(0, Ordering::Release);
-        *prev_guard = Some(Arc::clone(&old));
+        guard.previous = Some(Arc::clone(&old));
         Ok(old)
     }
 
@@ -218,15 +217,16 @@ impl<T: ?Sized> DualSlot<T> {
 
     #[inline]
     pub fn record_success(&self) {
-        if self.consecutive_failures.load(Ordering::Relaxed) != 0 {
+        if self.consecutive_failures.load(Ordering::Acquire) != 0 {
             self.consecutive_failures.store(0, Ordering::Release);
         }
     }
 
     pub fn record_failure_and_maybe_trip(&self) -> Result<bool> {
+        let observed_gen = self.generation.load(Ordering::Acquire);
         let failures = self.consecutive_failures.fetch_add(1, Ordering::AcqRel) + 1;
         if failures >= self.failure_threshold {
-            if self.try_rollback()? {
+            if self.try_rollback_for_generation(Some(observed_gen))? {
                 tracing::warn!(
                     slot = self.slot.as_str(),
                     failures,
@@ -245,12 +245,18 @@ impl<T: ?Sized> DualSlot<T> {
         Ok(false)
     }
 
-    fn try_rollback(&self) -> Result<bool> {
+    fn try_rollback_for_generation(&self, expected_gen: Option<u64>) -> Result<bool> {
         let mut guard = self
-            .previous
-            .write()
-            .map_err(|_| anyhow::anyhow!("previous lock poisoned"))?;
-        let Some(prev) = guard.take() else {
+            .transition
+            .lock()
+            .map_err(|_| anyhow::anyhow!("slot transition lock poisoned"))?;
+        if let Some(target_gen) = expected_gen
+            && (self.generation.load(Ordering::Acquire) != target_gen
+                || self.consecutive_failures.load(Ordering::Acquire) < self.failure_threshold)
+        {
+            return Ok(false);
+        }
+        let Some(prev) = guard.previous.take() else {
             return Ok(false);
         };
         let restored = Arc::new(SlotEntry {
@@ -262,12 +268,13 @@ impl<T: ?Sized> DualSlot<T> {
             switched_at: Utc::now(),
         });
         self.active.store(restored);
+        self.generation.fetch_add(1, Ordering::AcqRel);
         self.consecutive_failures.store(0, Ordering::Release);
         Ok(true)
     }
 
     pub fn rollback(&self) -> Result<()> {
-        if self.try_rollback()? {
+        if self.try_rollback_for_generation(None)? {
             Ok(())
         } else {
             bail!("no previous module available for rollback")
@@ -290,9 +297,6 @@ impl<T: ?Sized> DualSlot<T> {
     }
 }
 
-/// Live handle forwarding every `VaultRefSlot` call through a shared
-/// `Arc<DualSlot<dyn VaultRefSlot>>`, so single-slot hot-swaps of `vault_ref`
-/// take effect immediately across `Identity`, `AiPipe`, `Ledger`, and `ControlMcp`.
 #[derive(Clone)]
 pub struct VaultRefHandle {
     slot: Arc<DualSlot<dyn VaultRefSlot>>,
@@ -339,7 +343,6 @@ impl VaultRefSlot for VaultRefHandle {
     }
 }
 
-/// Registry holding all 8 orthogonal Bagua dual-slots.
 pub struct ModuleRegistry {
     pub identity: DualSlot<dyn IdentitySlot>,
     pub vault_ref: Arc<DualSlot<dyn VaultRefSlot>>,
@@ -367,17 +370,25 @@ impl ModuleRegistry {
         ]
     }
 
-    /// Verifies a third-party/external module manifest signature AND slot capability ceiling.
     pub fn verify_manifest(pubkey_hex: &str, manifest: &ModuleManifest) -> Result<()> {
         let _guard = verify_signed_manifest(pubkey_hex, manifest, manifest.slot)?;
         Ok(())
     }
 }
 
-/// Primary handle shared by `cardo-kernel` (stored inside `ArcSwap<RuntimeState>`).
 #[derive(Clone)]
 pub struct CardoModules {
     registry: Arc<ModuleRegistry>,
+}
+
+macro_rules! impl_slot_accessors {
+    ($($name:ident => $trait_ty:ty),+ $(,)?) => {
+        $(
+            pub fn $name(&self) -> InflightGuard<$trait_ty> {
+                self.registry.$name.acquire()
+            }
+        )+
+    };
 }
 
 impl CardoModules {
@@ -391,37 +402,16 @@ impl CardoModules {
         &self.registry
     }
 
-    pub fn identity(&self) -> InflightGuard<dyn IdentitySlot> {
-        self.registry.identity.acquire()
-    }
-
-    pub fn vault_ref(&self) -> InflightGuard<dyn VaultRefSlot> {
-        self.registry.vault_ref.acquire()
-    }
-
-    pub fn ingress(&self) -> InflightGuard<dyn IngressSlot> {
-        self.registry.ingress.acquire()
-    }
-
-    pub fn mesh(&self) -> InflightGuard<dyn MeshSlot> {
-        self.registry.mesh.acquire()
-    }
-
-    pub fn ai_pipe(&self) -> InflightGuard<dyn AiPipeSlot> {
-        self.registry.ai_pipe.acquire()
-    }
-
-    pub fn portal(&self) -> InflightGuard<dyn PortalSlot> {
-        self.registry.portal.acquire()
-    }
-
-    pub fn ledger(&self) -> InflightGuard<dyn LedgerSlot> {
-        self.registry.ledger.acquire()
-    }
-
-    pub fn control_mcp(&self) -> InflightGuard<dyn ControlMcpSlot> {
-        self.registry.control_mcp.acquire()
-    }
+    impl_slot_accessors!(
+        identity => dyn IdentitySlot,
+        vault_ref => dyn VaultRefSlot,
+        ingress => dyn IngressSlot,
+        mesh => dyn MeshSlot,
+        ai_pipe => dyn AiPipeSlot,
+        portal => dyn PortalSlot,
+        ledger => dyn LedgerSlot,
+        control_mcp => dyn ControlMcpSlot,
+    );
 
     pub fn status_views(&self) -> Vec<ModuleStatusView> {
         self.registry.status_views()
@@ -625,6 +615,68 @@ mod tests {
                 "iter {iter}: drain took {:?}",
                 start.elapsed()
             );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn commit_rollback_and_stale_generation_interleaving_stays_consistent() {
+        let slot = Arc::new(
+            DualSlot::new(
+                SlotKind::Portal,
+                Arc::new(DummySlot("v1")),
+                manifest_for("portal.v1", "0.1.0"),
+            )
+            .with_failure_threshold(2),
+        );
+        slot.stage(
+            Arc::new(DummySlot("v2")),
+            manifest_for("portal.v2", "0.2.0"),
+        )
+        .unwrap();
+        let _ = slot.commit_staged().unwrap();
+        let gen_v2 = slot.generation.load(Ordering::Acquire);
+        assert!(!slot.record_failure_and_maybe_trip().unwrap());
+
+        slot.stage(
+            Arc::new(DummySlot("v3")),
+            manifest_for("portal.v3", "0.3.0"),
+        )
+        .unwrap();
+        let displaced_v2 = slot.commit_staged().unwrap();
+        assert_eq!(slot.acquire().0, "v3");
+        assert!(!slot.try_rollback_for_generation(Some(gen_v2)).unwrap());
+        assert_eq!(slot.acquire().0, "v3");
+        DualSlot::drain_entry(&displaced_v2, Duration::from_millis(100))
+            .await
+            .unwrap();
+
+        let readers: Vec<_> = (0..4)
+            .map(|_| {
+                let s = Arc::clone(&slot);
+                tokio::spawn(async move {
+                    for _ in 0..32 {
+                        let g = s.acquire();
+                        assert!(matches!(g.0, "v2" | "v3" | "v4"));
+                        tokio::task::yield_now().await;
+                    }
+                })
+            })
+            .collect();
+
+        slot.stage(
+            Arc::new(DummySlot("v4")),
+            manifest_for("portal.v4", "0.4.0"),
+        )
+        .unwrap();
+        let displaced_v3 = slot.commit_staged().unwrap();
+        DualSlot::drain_entry(&displaced_v3, Duration::from_secs(1))
+            .await
+            .unwrap();
+        slot.rollback().unwrap();
+        assert_eq!(slot.acquire().0, "v3");
+
+        for r in readers {
+            r.await.unwrap();
         }
     }
 }

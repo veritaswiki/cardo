@@ -207,6 +207,11 @@ impl KernelState {
     }
 
     pub async fn collect_snapshots_once(&self) -> (HubSnapshot, NetworkSnapshot) {
+        let (hub, net) = self.collect_snapshots_arc().await;
+        ((*hub).clone(), (*net).clone())
+    }
+
+    pub async fn collect_snapshots_arc(&self) -> (Arc<HubSnapshot>, Arc<NetworkSnapshot>) {
         let rt = self.runtime.load();
 
         let ingress_routes = match rt.modules.ingress().reconcile_status().await {
@@ -256,23 +261,16 @@ impl KernelState {
         let modules = rt.modules.status_views();
         let alerts = evaluate_runtime_alerts(&rt.config, &net_snap);
 
+        let prev_update = self.update_status.load();
         let update_view = build_update_status_view(
             &rt.config.update,
             self.active_stream_count(),
             self.idle_for_secs(),
             self.is_config_tx_active(),
-            self.update_status
-                .read()
-                .ok()
-                .and_then(|u| u.latest_version.clone()),
-            self.update_status
-                .read()
-                .ok()
-                .and_then(|u| u.last_checked_at),
+            prev_update.latest_version.clone(),
+            prev_update.last_checked_at,
         );
-        if let Ok(mut u) = self.update_status.write() {
-            *u = update_view.clone();
-        }
+        self.update_status.store(Arc::new(update_view.clone()));
 
         let mut hub_snap = match rt
             .modules
@@ -361,14 +359,12 @@ impl KernelState {
             let _ = self.with_store(move |s| s.prune_expired(now)).await;
         }
 
-        if let Ok(mut guard) = self.network_snapshot.write() {
-            *guard = Some(net_snap.clone());
-        }
-        if let Ok(mut guard) = self.hub_snapshot.write() {
-            *guard = Some(hub_snap.clone());
-        }
+        let net_arc = Arc::new(net_snap);
+        let hub_arc = Arc::new(hub_snap);
+        self.network_snapshot.store(Some(Arc::clone(&net_arc)));
+        self.hub_snapshot.store(Some(Arc::clone(&hub_arc)));
 
-        (hub_snap, net_snap)
+        (hub_arc, net_arc)
     }
 
     pub fn spawn_periodic_collector(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
@@ -479,8 +475,8 @@ impl KernelState {
         log_query: Option<LogQuery>,
     ) -> RuntimeContext {
         let rt = self.runtime.load();
-        let hub_snapshot = self.hub_snapshot.read().ok().and_then(|g| g.clone());
-        let network_snapshot = self.network_snapshot.read().ok().and_then(|g| g.clone());
+        let hub_snapshot = self.hub_snapshot.load_full().map(|g| (*g).clone());
+        let network_snapshot = self.network_snapshot.load_full().map(|g| (*g).clone());
         let recent_plans = rt.modules.control_mcp().recent_plans();
         let can_rollback = self.can_rollback();
         let ai_connect_snapshot = Some(
@@ -545,6 +541,44 @@ mod tests {
         assert!(finished.is_ok_and(|res| res.is_ok()));
 
         let _ = tokio::fs::remove_dir_all(&data_dir).await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn lock_free_snapshots_publish_share_arc_and_invalidate_atomically() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut cfg = CardoConfig::default();
+        cfg.server.data_dir = dir.path().join("data");
+        let (state, _pulse_rx) = KernelState::initialize(cfg, None)?;
+
+        assert!(state.hub_snapshot.load_full().is_none());
+        assert!(state.network_snapshot.load_full().is_none());
+
+        let (hub, net) = state.collect_snapshots_arc().await;
+        let loaded_hub = state.hub_snapshot.load_full().unwrap();
+        let loaded_net = state.network_snapshot.load_full().unwrap();
+        assert!(Arc::ptr_eq(&hub, &loaded_hub));
+        assert!(Arc::ptr_eq(&net, &loaded_net));
+
+        let mut readers = Vec::new();
+        for _ in 0..8 {
+            let st = Arc::clone(&state);
+            readers.push(tokio::spawn(async move {
+                for _ in 0..64 {
+                    let _ = st.hub_snapshot.load_full();
+                    let _ = st.network_snapshot.load_full();
+                    let _ = st.update_status.load();
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+        state.invalidate_snapshots();
+        assert!(state.hub_snapshot.load_full().is_none());
+        assert!(state.network_snapshot.load_full().is_none());
+
+        for r in readers {
+            r.await?;
+        }
         Ok(())
     }
 }

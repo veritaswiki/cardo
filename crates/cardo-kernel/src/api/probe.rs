@@ -281,12 +281,7 @@ pub(super) async fn api_probe_heartbeat_handler(
         .modules
         .mesh()
         .ingest_probe_heartbeat_at(hb.clone(), received_at);
-    if let Ok(mut net_guard) = state.network_snapshot.write() {
-        *net_guard = None;
-    }
-    if let Ok(mut hub_guard) = state.hub_snapshot.write() {
-        *hub_guard = None;
-    }
+    state.invalidate_snapshots();
 
     Json(ApiEnvelope::ok(ProbeHeartbeatAck {
         accepted: true,
@@ -439,7 +434,7 @@ mod tests {
             node_id: node_id.to_string(),
             hostname: "edge-host".to_string(),
             role: "edge".to_string(),
-            tailscale_ip: Some("100.64.0.10".to_string()),
+            tailscale_ip: Some("198.51.100.10".to_string()),
             cpu_cores: 4,
             cpu_user_pct: 12.5,
             cpu_system_pct: 2.5,
@@ -597,7 +592,7 @@ mod tests {
         hb.hostname = format!("host-PROBE_SENSITIVE_MARKER-{}", "h".repeat(200));
         hb.role = format!("role-PROBE_SENSITIVE_MARKER-{}", "r".repeat(200));
         hb.tailscale_ip = Some(format!(
-            "100.64.0.9-PROBE_SENSITIVE_MARKER-{}",
+            "198.51.100.9-PROBE_SENSITIVE_MARKER-{}",
             "i".repeat(200)
         ));
         hb.disks[0].mount = format!("/mnt/PROBE_SENSITIVE_MARKER/{}", "m".repeat(200));

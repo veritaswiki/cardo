@@ -1,7 +1,3 @@
-//! 离 (`PortalSlot`) — Unified personal service directory, optimal-access URL
-//! selection (TailnetDirect vs LocalLoopback vs CloudflarePublic), and Hub
-//! snapshot assembly with severity & alert banner aggregation.
-
 use anyhow::Result;
 use async_trait::async_trait;
 use cardo_core::CARDO_VERSION;
@@ -16,8 +12,10 @@ use cardo_core::module::{
 use cardo_core::redact::redact_text;
 use chrono::Utc;
 use std::collections::BTreeSet;
+use url::Url;
 
-/// Builtin 离 (`PortalSlot`) implementation.
+pub const MAX_HUB_ALERTS: usize = 128;
+
 pub struct DefaultPortal {
     manifest: ModuleManifest,
     guard: CapabilityGuard,
@@ -35,27 +33,29 @@ impl DefaultPortal {
     }
 }
 
-/// Selects `(primary_url, fallback_url, access_badge)` for a portal service
-/// given whether the Tailnet mesh is currently available.
+fn sanitize_portal_url(raw: Option<&str>) -> Option<&str> {
+    let raw = raw?;
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    Some(trimmed)
+}
+
 pub fn select_optimal_access(
     svc: &PortalServiceConfig,
     tailnet_available: bool,
 ) -> (String, Option<String>, PortalAccessBadge) {
-    let local = svc
-        .local_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let tailnet = svc
-        .tailnet_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let public = svc
-        .public_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let local = sanitize_portal_url(svc.local_url.as_deref());
+    let tailnet = sanitize_portal_url(svc.tailnet_url.as_deref());
+    let public = sanitize_portal_url(svc.public_url.as_deref());
 
     if tailnet_available {
         if let Some(t) = tailnet {
@@ -161,36 +161,22 @@ impl PortalSlot for DefaultPortal {
 
         let mut existing_ids: BTreeSet<String> = alerts.iter().map(|a| a.id.clone()).collect();
 
-        // Synthesize module health alerts without duplicating caller-provided IDs.
         for m in &modules {
-            match &m.health {
-                SlotHealth::Healthy => {}
-                SlotHealth::Degraded { reason } => {
-                    let id = format!("module-degraded:{}", m.slot.as_str());
-                    if existing_ids.insert(id.clone()) {
-                        alerts.push(AlertBannerItem {
-                            id,
-                            severity: Severity::Warn,
-                            source: format!("module:{}", m.slot.as_str()),
-                            title: format!("Slot {} degraded", m.slot.as_str()),
-                            detail: redact_text(reason),
-                            ts: now,
-                        });
-                    }
-                }
-                SlotHealth::Unhealthy { reason } => {
-                    let id = format!("module-unhealthy:{}", m.slot.as_str());
-                    if existing_ids.insert(id.clone()) {
-                        alerts.push(AlertBannerItem {
-                            id,
-                            severity: Severity::Critical,
-                            source: format!("module:{}", m.slot.as_str()),
-                            title: format!("Slot {} unhealthy", m.slot.as_str()),
-                            detail: redact_text(reason),
-                            ts: now,
-                        });
-                    }
-                }
+            let (kind_tag, severity, reason) = match &m.health {
+                SlotHealth::Healthy => continue,
+                SlotHealth::Degraded { reason } => ("degraded", Severity::Warn, reason),
+                SlotHealth::Unhealthy { reason } => ("unhealthy", Severity::Critical, reason),
+            };
+            let id = format!("module-{kind_tag}:{}", m.slot.as_str());
+            if existing_ids.insert(id.clone()) {
+                alerts.push(AlertBannerItem {
+                    id,
+                    severity,
+                    source: format!("module:{}", m.slot.as_str()),
+                    title: format!("Slot {} {kind_tag}", m.slot.as_str()),
+                    detail: redact_text(reason),
+                    ts: now,
+                });
             }
         }
 
@@ -210,7 +196,6 @@ impl PortalSlot for DefaultPortal {
             }
         }
 
-        // Compute overall severity from alerts and portal service health.
         let mut overall = Severity::Ok;
         for alert in &alerts {
             overall = Severity::max_severity(overall, alert.severity);
@@ -229,13 +214,13 @@ impl PortalSlot for DefaultPortal {
             }
         }
 
-        // Sort alerts highest-severity first, then newest first.
         alerts.sort_by(|a, b| {
             b.severity
                 .rank()
                 .cmp(&a.severity.rank())
                 .then_with(|| b.ts.cmp(&a.ts))
         });
+        alerts.truncate(MAX_HUB_ALERTS);
 
         Ok(HubSnapshot {
             version: CARDO_VERSION.to_string(),
@@ -284,8 +269,8 @@ mod tests {
                     PortalServiceConfig {
                         id: "svc-all".to_string(),
                         name: "All URLs".to_string(),
-                        local_url: Some("http://127.0.0.1:14242".to_string()),
-                        tailnet_url: Some("http://100.64.0.10:14242".to_string()),
+                        local_url: Some("http://127.0.0.1:8080".to_string()),
+                        tailnet_url: Some("http://198.51.100.10:8080".to_string()),
                         public_url: Some("https://mem.cardo.example".to_string()),
                         health_url: None,
                         endpoint_id: Some("nmem".to_string()),
@@ -322,7 +307,7 @@ mod tests {
             with_ts[0].services[0].access_badge,
             PortalAccessBadge::TailnetDirect
         );
-        assert_eq!(with_ts[0].services[0].url, "http://100.64.0.10:14242");
+        assert_eq!(with_ts[0].services[0].url, "http://198.51.100.10:8080");
         assert_eq!(
             with_ts[0].services[0].fallback_url.as_deref(),
             Some("https://mem.cardo.example")
@@ -341,9 +326,8 @@ mod tests {
             without_ts[0].services[0].access_badge,
             PortalAccessBadge::LocalLoopback
         );
-        assert_eq!(without_ts[0].services[0].url, "http://127.0.0.1:14242");
+        assert_eq!(without_ts[0].services[0].url, "http://127.0.0.1:8080");
 
-        // Build snapshot with a degraded module + dropped events + offline service -> Critical
         let modules = vec![ModuleStatusView {
             slot: SlotKind::Mesh,
             module_id: "cardo.builtin.mesh".to_string(),
@@ -364,5 +348,74 @@ mod tests {
         assert_eq!(snap.overall, Severity::Critical);
         assert!(snap.alerts.iter().any(|a| a.id == "module-degraded:mesh"));
         assert!(snap.alerts.iter().any(|a| a.id == "yang-pulse-drops"));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rejects_unsafe_portal_urls_and_bounds_hub_alerts() {
+        let unsafe_svc = PortalServiceConfig {
+            id: "svc-bad".to_string(),
+            name: "Unsafe".to_string(),
+            local_url: Some("javascript:alert(1)".to_string()),
+            tailnet_url: Some("file:///etc/passwd".to_string()),
+            public_url: Some("https://ok.cardo.example\r\nX-Injected: 1".to_string()),
+            health_url: None,
+            endpoint_id: None,
+            labels: BTreeMap::new(),
+        };
+        assert_eq!(
+            select_optimal_access(&unsafe_svc, true),
+            (String::new(), None, PortalAccessBadge::Offline)
+        );
+        assert_eq!(
+            select_optimal_access(&unsafe_svc, false),
+            (String::new(), None, PortalAccessBadge::Offline)
+        );
+
+        let mixed_svc = PortalServiceConfig {
+            id: "svc-mixed".to_string(),
+            name: "Mixed".to_string(),
+            local_url: Some("javascript:void(0)".to_string()),
+            tailnet_url: Some("file:///etc/hosts".to_string()),
+            public_url: Some("https://safe.cardo.example".to_string()),
+            health_url: None,
+            endpoint_id: None,
+            labels: BTreeMap::new(),
+        };
+        assert_eq!(
+            select_optimal_access(&mixed_svc, true),
+            (
+                "https://safe.cardo.example".to_string(),
+                None,
+                PortalAccessBadge::CloudflarePublic
+            )
+        );
+
+        let portal = DefaultPortal::new(test_manifest(), PortalConfig::default());
+        let now = Utc::now();
+        let mut alerts: Vec<AlertBannerItem> = (0..(MAX_HUB_ALERTS + 40))
+            .map(|idx| AlertBannerItem {
+                id: format!("warn-{idx}"),
+                severity: Severity::Warn,
+                source: "test".to_string(),
+                title: format!("Warn {idx}"),
+                detail: "detail".to_string(),
+                ts: now,
+            })
+            .collect();
+        alerts.push(AlertBannerItem {
+            id: "crit-top".to_string(),
+            severity: Severity::Critical,
+            source: "test".to_string(),
+            title: "Critical".to_string(),
+            detail: "critical".to_string(),
+            ts: now,
+        });
+        let snap = portal
+            .build_hub_snapshot(0, 0, alerts, Vec::new(), UpdateStatusView::default(), true)
+            .await
+            .unwrap();
+        assert_eq!(snap.overall, Severity::Critical);
+        assert_eq!(snap.alerts.len(), MAX_HUB_ALERTS);
+        assert_eq!(snap.alerts[0].id, "crit-top");
     }
 }

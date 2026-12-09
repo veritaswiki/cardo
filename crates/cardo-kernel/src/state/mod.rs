@@ -2,7 +2,7 @@ use crate::store::{DEFAULT_WORKSPACE_ID, KernelStore};
 use crate::tenant::{LoginRateLimiter, OperatorTokenTable};
 use crate::updater::build_update_status_view;
 use anyhow::{Context, Result};
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use cardo_core::config::{CardoConfig, OutboundConfig, OutboundLane};
 use cardo_core::crypto::{ReplayGuard, ensure_dir_0700};
 use cardo_core::model::{HubSnapshot, NetworkSnapshot, StreamEvent, UpdateStatusView};
@@ -11,8 +11,8 @@ use cardo_modules::{CardoModules, build_default_modules};
 use chrono::Utc;
 use std::borrow::Cow;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as TokioMutex, Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
@@ -251,9 +251,9 @@ pub struct KernelState {
     pub pulse_tx: mpsc::Sender<PulseEnvelope>,
     shutdown_tx: watch::Sender<bool>,
     pulse_shutdown_tx: watch::Sender<bool>,
-    pub hub_snapshot: Arc<RwLock<Option<HubSnapshot>>>,
-    pub network_snapshot: Arc<RwLock<Option<NetworkSnapshot>>>,
-    pub update_status: Arc<RwLock<UpdateStatusView>>,
+    pub hub_snapshot: Arc<ArcSwapOption<HubSnapshot>>,
+    pub network_snapshot: Arc<ArcSwapOption<NetworkSnapshot>>,
+    pub update_status: Arc<ArcSwap<UpdateStatusView>>,
     module_builder: ModuleBuilder,
 }
 
@@ -328,13 +328,18 @@ impl KernelState {
             pulse_tx,
             shutdown_tx,
             pulse_shutdown_tx,
-            hub_snapshot: Arc::new(RwLock::new(None)),
-            network_snapshot: Arc::new(RwLock::new(None)),
-            update_status: Arc::new(RwLock::new(initial_update)),
+            hub_snapshot: Arc::new(ArcSwapOption::empty()),
+            network_snapshot: Arc::new(ArcSwapOption::empty()),
+            update_status: Arc::new(ArcSwap::from_pointee(initial_update)),
             module_builder,
         });
 
         Ok((state, pulse_rx))
+    }
+
+    pub fn invalidate_snapshots(&self) {
+        self.network_snapshot.store(None);
+        self.hub_snapshot.store(None);
     }
 
     pub async fn refresh_operator_tokens(&self) -> Result<()> {

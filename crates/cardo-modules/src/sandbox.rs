@@ -1,22 +1,8 @@
-//! Market security sandbox & default Deny-All capability enforcement for Bagua
-//! capability slots.
-//!
-//! Every third-party / hot-swapped module MUST pass:
-//! 1. Slot identity check (`manifest.slot == expected_slot`);
-//! 2. Strict Ed25519 signature verification over canonical manifest bytes;
-//! 3. Least-privilege capability boundary check for its target slot;
-//! 4. Runtime default Deny-All `CapabilityGuard` checks on privileged actions.
-
 use anyhow::{Result, bail};
 use cardo_core::module::{
     Capability, CapabilityGuard, ModuleManifest, SlotKind, verify_manifest_signature,
 };
 
-/// Least-privilege capability ceiling permitted for each Bagua slot.
-///
-/// Even a signed manifest cannot request capabilities outside its slot's
-/// orthogonal domain (e.g. a `Portal` module can never claim `ApplyConfig` or
-/// `ReadSecretsRef`).
 pub const fn allowed_capabilities_for_slot(slot: SlotKind) -> &'static [Capability] {
     match slot {
         SlotKind::Identity => &[
@@ -57,8 +43,6 @@ pub const fn allowed_capabilities_for_slot(slot: SlotKind) -> &'static [Capabili
     }
 }
 
-/// Validates that every requested capability is permitted within `slot`'s
-/// orthogonal least-privilege boundary.
 pub fn validate_slot_capabilities(slot: SlotKind, capabilities: &[Capability]) -> Result<()> {
     let ceiling = allowed_capabilities_for_slot(slot);
     for cap in capabilities {
@@ -71,11 +55,6 @@ pub fn validate_slot_capabilities(slot: SlotKind, capabilities: &[Capability]) -
     Ok(())
 }
 
-/// Strictly verifies a signed module manifest for `expected_slot`:
-/// - rejects slot mismatch,
-/// - rejects empty/unsigned or 1-bit tampered Ed25519 signatures,
-/// - rejects capabilities outside the slot's least-privilege ceiling,
-/// - returns a concrete default Deny-All `CapabilityGuard`.
 pub fn verify_signed_manifest(
     pubkey_hex: &str,
     manifest: &ModuleManifest,

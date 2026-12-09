@@ -1,6 +1,3 @@
-//! Core `/v1/*` model proxy execution: body parsing, model route selection,
-//! upstream HTTP/SSE streaming, and pulse emission.
-
 use crate::http_util::{
     PulseParams, api_err, emit_workspace_pulse, overloaded_503_response, read_body_bounded,
     scrub_text,
@@ -21,6 +18,96 @@ use cardo_core::module::{AuthPrincipal, ModelRouteDecision, ModelRouteRequest};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+const TOKEN_LIMIT_FIELDS: &[&str] = &["max_tokens", "max_completion_tokens", "max_output_tokens"];
+
+fn enforce_max_output_tokens(
+    payload: &serde_json::Value,
+    ceiling: Option<u32>,
+) -> std::result::Result<(), String> {
+    let Some(obj) = payload.as_object() else {
+        return Err("request payload must be a JSON object".to_string());
+    };
+    for &field in TOKEN_LIMIT_FIELDS {
+        let Some(raw) = obj.get(field) else {
+            continue;
+        };
+        if raw.is_null() {
+            continue;
+        }
+        let Some(requested) = raw.as_u64() else {
+            return Err(format!(
+                "invalid '{field}' value: must be a positive integer"
+            ));
+        };
+        if requested == 0 {
+            return Err(format!("invalid '{field}' value: must be greater than 0"));
+        }
+        if let Some(max_allowed) = ceiling
+            && requested > u64::from(max_allowed)
+        {
+            return Err(format!(
+                "requested '{field}' ({requested}) exceeds max_output_tokens ceiling ({max_allowed})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn build_upstream_headers(
+    auth_header: Option<(String, String)>,
+) -> std::result::Result<HeaderMap, &'static str> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if let Some((k, v)) = auth_header {
+        let (Ok(hn), Ok(hv)) = (
+            HeaderName::from_bytes(k.as_bytes()),
+            HeaderValue::from_str(&v),
+        ) else {
+            return Err("upstream auth header is invalid");
+        };
+        headers.insert(hn, hv);
+    }
+    Ok(headers)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_model_pulse(
+    state: &KernelState,
+    workspace_id: Option<String>,
+    used_token_id: Option<String>,
+    req_id: String,
+    endpoint_id: Option<String>,
+    severity: Severity,
+    status: StatusCode,
+    err_class: ErrorClass,
+    ttft_ms: Option<u64>,
+    started: Instant,
+    bytes: Option<u64>,
+    summary: &str,
+) {
+    emit_workspace_pulse(
+        state,
+        workspace_id,
+        used_token_id,
+        PulseParams {
+            req_id: Some(req_id),
+            source: "ai_pipe:models".to_string(),
+            endpoint_id,
+            kind: StreamKind::GatewayPulse,
+            severity,
+            status: Some(status.as_u16()),
+            err_class,
+            ttft_ms,
+            total_ms: Some(started.elapsed().as_millis() as u64),
+            bytes,
+            summary,
+        },
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_v1_model_proxy(
     state: Arc<KernelState>,
@@ -38,23 +125,19 @@ pub(super) async fn execute_v1_model_proxy(
 
     let Some(stream_guard) = state.try_acquire_stream_guard(&rt) else {
         let summary = format!("POST /v1/{subpath} overloaded (max_inflight_streams reached)");
-        emit_workspace_pulse(
+        emit_model_pulse(
             &state,
             workspace_id,
             used_token_id,
-            PulseParams {
-                req_id: Some(req_id),
-                source: "ai_pipe:models".to_string(),
-                endpoint_id: None,
-                kind: StreamKind::GatewayPulse,
-                severity: Severity::Warn,
-                status: Some(StatusCode::SERVICE_UNAVAILABLE.as_u16()),
-                err_class: ErrorClass::RateLimited,
-                ttft_ms: None,
-                total_ms: Some(started.elapsed().as_millis() as u64),
-                bytes: None,
-                summary: &summary,
-            },
+            req_id,
+            None,
+            Severity::Warn,
+            StatusCode::SERVICE_UNAVAILABLE,
+            ErrorClass::RateLimited,
+            None,
+            started,
+            None,
+            &summary,
         );
         return overloaded_503_response(&rt);
     };
@@ -121,23 +204,19 @@ pub(super) async fn execute_v1_model_proxy(
             let status = StatusCode::from_u16(http_status).unwrap_or(StatusCode::FORBIDDEN);
             let clean_reason = scrub_text(&rt, &reason);
             let summary = format!("POST /v1/{subpath} denied: {clean_reason}");
-            emit_workspace_pulse(
+            emit_model_pulse(
                 &state,
                 workspace_id,
                 used_token_id,
-                PulseParams {
-                    req_id: Some(req_id),
-                    source: "ai_pipe:models".to_string(),
-                    endpoint_id: Some(alias),
-                    kind: StreamKind::GatewayPulse,
-                    severity: Severity::Warn,
-                    status: Some(status.as_u16()),
-                    err_class,
-                    ttft_ms: None,
-                    total_ms: Some(started.elapsed().as_millis() as u64),
-                    bytes: None,
-                    summary: &summary,
-                },
+                req_id,
+                Some(alias),
+                Severity::Warn,
+                status,
+                err_class,
+                None,
+                started,
+                None,
+                &summary,
             );
             api_err(&rt, status, "model_route_denied", err_class, clean_reason)
         }
@@ -145,31 +224,81 @@ pub(super) async fn execute_v1_model_proxy(
             upstream_id,
             upstream_url,
             upstream_model,
+            max_output_tokens,
             auth_header,
             ..
         } => {
+            if let Err(reason) = enforce_max_output_tokens(&payload, max_output_tokens) {
+                let summary = format!("POST /v1/{subpath} denied: {reason}");
+                emit_model_pulse(
+                    &state,
+                    workspace_id,
+                    used_token_id,
+                    req_id,
+                    Some(alias),
+                    Severity::Warn,
+                    StatusCode::BAD_REQUEST,
+                    ErrorClass::PolicyBlocked,
+                    None,
+                    started,
+                    None,
+                    &summary,
+                );
+                return api_err(
+                    &rt,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_max_output_tokens",
+                    ErrorClass::PolicyBlocked,
+                    reason,
+                );
+            }
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert(
                     "model".to_string(),
                     serde_json::Value::String(upstream_model.clone()),
                 );
             }
-            let encoded_body = serde_json::to_vec(&payload).unwrap_or_else(|_| raw_body.to_vec());
+            let encoded_body = match serde_json::to_vec(&payload) {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return api_err(
+                        &rt,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "payload_encode_failed",
+                        ErrorClass::Internal,
+                        "failed encoding upstream model request payload",
+                    );
+                }
+            };
             let target_url = format!("{}/{}", upstream_url.trim_end_matches('/'), subpath);
 
-            let mut headers = HeaderMap::new();
-            headers.insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            );
-            if let Some((k, v)) = auth_header
-                && let (Ok(hn), Ok(hv)) = (
-                    HeaderName::from_bytes(k.as_bytes()),
-                    HeaderValue::from_str(&v),
-                )
-            {
-                headers.insert(hn, hv);
-            }
+            let headers = match build_upstream_headers(auth_header) {
+                Ok(h) => h,
+                Err(msg) => {
+                    let summary = format!("POST /v1/{subpath} upstream auth header invalid");
+                    emit_model_pulse(
+                        &state,
+                        workspace_id,
+                        used_token_id,
+                        req_id,
+                        Some(upstream_id),
+                        Severity::Critical,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        ErrorClass::ConfigInvalid,
+                        None,
+                        started,
+                        None,
+                        &summary,
+                    );
+                    return api_err(
+                        &rt,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "invalid_upstream_auth_header",
+                        ErrorClass::ConfigInvalid,
+                        msg,
+                    );
+                }
+            };
 
             let upstream_cfg = rt
                 .config
@@ -196,23 +325,19 @@ pub(super) async fn execute_v1_model_proxy(
                 Ok(Ok(r)) => r,
                 Ok(Err(_)) => {
                     let summary = format!("POST /v1/{subpath} model upstream unreachable");
-                    emit_workspace_pulse(
+                    emit_model_pulse(
                         &state,
                         workspace_id,
                         used_token_id,
-                        PulseParams {
-                            req_id: Some(req_id),
-                            source: "ai_pipe:models".to_string(),
-                            endpoint_id: Some(upstream_id),
-                            kind: StreamKind::GatewayPulse,
-                            severity: Severity::Critical,
-                            status: Some(StatusCode::BAD_GATEWAY.as_u16()),
-                            err_class: ErrorClass::UpstreamError,
-                            ttft_ms: None,
-                            total_ms: Some(started.elapsed().as_millis() as u64),
-                            bytes: None,
-                            summary: &summary,
-                        },
+                        req_id,
+                        Some(upstream_id),
+                        Severity::Critical,
+                        StatusCode::BAD_GATEWAY,
+                        ErrorClass::UpstreamError,
+                        None,
+                        started,
+                        None,
+                        &summary,
                     );
                     return api_err(
                         &rt,
@@ -224,23 +349,19 @@ pub(super) async fn execute_v1_model_proxy(
                 }
                 Err(_) => {
                     let summary = format!("POST /v1/{subpath} model upstream timed out");
-                    emit_workspace_pulse(
+                    emit_model_pulse(
                         &state,
                         workspace_id,
                         used_token_id,
-                        PulseParams {
-                            req_id: Some(req_id),
-                            source: "ai_pipe:models".to_string(),
-                            endpoint_id: Some(upstream_id),
-                            kind: StreamKind::GatewayPulse,
-                            severity: Severity::Critical,
-                            status: Some(StatusCode::GATEWAY_TIMEOUT.as_u16()),
-                            err_class: ErrorClass::UpstreamTimeout,
-                            ttft_ms: None,
-                            total_ms: Some(started.elapsed().as_millis() as u64),
-                            bytes: None,
-                            summary: &summary,
-                        },
+                        req_id,
+                        Some(upstream_id),
+                        Severity::Critical,
+                        StatusCode::GATEWAY_TIMEOUT,
+                        ErrorClass::UpstreamTimeout,
+                        None,
+                        started,
+                        None,
+                        &summary,
                     );
                     return api_err(
                         &rt,
@@ -294,23 +415,19 @@ pub(super) async fn execute_v1_model_proxy(
                     drop(stream_guard);
                     let summary =
                         format!("POST /v1/{subpath} alias={alias} upstream body read error");
-                    emit_workspace_pulse(
+                    emit_model_pulse(
                         &state,
                         workspace_id,
                         used_token_id,
-                        PulseParams {
-                            req_id: Some(req_id),
-                            source: "ai_pipe:models".to_string(),
-                            endpoint_id: Some(upstream_id),
-                            kind: StreamKind::GatewayPulse,
-                            severity: Severity::Critical,
-                            status: Some(StatusCode::BAD_GATEWAY.as_u16()),
-                            err_class: ErrorClass::UpstreamError,
-                            ttft_ms: Some(ttft_ms),
-                            total_ms: Some(started.elapsed().as_millis() as u64),
-                            bytes: None,
-                            summary: &summary,
-                        },
+                        req_id,
+                        Some(upstream_id),
+                        Severity::Critical,
+                        StatusCode::BAD_GATEWAY,
+                        ErrorClass::UpstreamError,
+                        Some(ttft_ms),
+                        started,
+                        None,
+                        &summary,
                     );
                     return api_err(
                         &rt,
@@ -324,23 +441,19 @@ pub(super) async fn execute_v1_model_proxy(
                     drop(stream_guard);
                     let summary =
                         format!("POST /v1/{subpath} alias={alias} upstream body read timed out");
-                    emit_workspace_pulse(
+                    emit_model_pulse(
                         &state,
                         workspace_id,
                         used_token_id,
-                        PulseParams {
-                            req_id: Some(req_id),
-                            source: "ai_pipe:models".to_string(),
-                            endpoint_id: Some(upstream_id),
-                            kind: StreamKind::GatewayPulse,
-                            severity: Severity::Critical,
-                            status: Some(StatusCode::GATEWAY_TIMEOUT.as_u16()),
-                            err_class: ErrorClass::UpstreamTimeout,
-                            ttft_ms: Some(ttft_ms),
-                            total_ms: Some(started.elapsed().as_millis() as u64),
-                            bytes: None,
-                            summary: &summary,
-                        },
+                        req_id,
+                        Some(upstream_id),
+                        Severity::Critical,
+                        StatusCode::GATEWAY_TIMEOUT,
+                        ErrorClass::UpstreamTimeout,
+                        Some(ttft_ms),
+                        started,
+                        None,
+                        &summary,
                     );
                     return api_err(
                         &rt,
@@ -358,33 +471,29 @@ pub(super) async fn execute_v1_model_proxy(
                 "POST /v1/{subpath} alias={alias} -> {upstream_model} ({})",
                 status.as_u16()
             );
-            emit_workspace_pulse(
+            emit_model_pulse(
                 &state,
                 workspace_id,
                 used_token_id,
-                PulseParams {
-                    req_id: Some(req_id),
-                    source: "ai_pipe:models".to_string(),
-                    endpoint_id: Some(upstream_id),
-                    kind: StreamKind::GatewayPulse,
-                    severity: if status.as_u16() >= 500 {
-                        Severity::Critical
-                    } else if status.as_u16() >= 400 {
-                        Severity::Warn
-                    } else {
-                        Severity::Ok
-                    },
-                    status: Some(status.as_u16()),
-                    err_class: if status.as_u16() >= 400 {
-                        ErrorClass::UpstreamError
-                    } else {
-                        ErrorClass::None
-                    },
-                    ttft_ms: Some(ttft_ms),
-                    total_ms: Some(started.elapsed().as_millis() as u64),
-                    bytes: Some(total_bytes),
-                    summary: &summary,
+                req_id,
+                Some(upstream_id),
+                if status.as_u16() >= 500 {
+                    Severity::Critical
+                } else if status.as_u16() >= 400 {
+                    Severity::Warn
+                } else {
+                    Severity::Ok
                 },
+                status,
+                if status.as_u16() >= 400 {
+                    ErrorClass::UpstreamError
+                } else {
+                    ErrorClass::None
+                },
+                Some(ttft_ms),
+                started,
+                Some(total_bytes),
+                &summary,
             );
 
             let mut response = Response::new(Body::from(bytes));
@@ -392,5 +501,51 @@ pub(super) async fn execute_v1_model_proxy(
             *response.headers_mut() = out_headers;
             response
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{build_upstream_headers, enforce_max_output_tokens};
+    use serde_json::json;
+
+    #[test]
+    fn enforce_max_output_tokens_rejects_invalid_and_over_ceiling_values() {
+        for field in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
+            assert!(enforce_max_output_tokens(&json!({ field: 4096 }), Some(4096)).is_ok());
+            assert!(enforce_max_output_tokens(&json!({ field: null }), Some(4096)).is_ok());
+            assert!(enforce_max_output_tokens(&json!({ field: 4097 }), Some(4096)).is_err());
+            assert!(enforce_max_output_tokens(&json!({ field: 0 }), Some(4096)).is_err());
+            assert!(enforce_max_output_tokens(&json!({ field: -1 }), Some(4096)).is_err());
+            assert!(enforce_max_output_tokens(&json!({ field: 12.5 }), Some(4096)).is_err());
+            assert!(enforce_max_output_tokens(&json!({ field: "100" }), Some(4096)).is_err());
+            assert!(enforce_max_output_tokens(&json!({ field: true }), Some(4096)).is_err());
+            assert!(enforce_max_output_tokens(&json!({ field: 0 }), None).is_err());
+            assert!(enforce_max_output_tokens(&json!({ field: -5 }), None).is_err());
+        }
+        assert!(enforce_max_output_tokens(&json!({ "model": "m1" }), Some(4096)).is_ok());
+    }
+
+    #[test]
+    fn build_upstream_headers_fails_closed_on_invalid_auth_header() {
+        assert!(build_upstream_headers(None).is_ok());
+        assert!(
+            build_upstream_headers(Some((
+                "Authorization".to_string(),
+                "Bearer valid-token".to_string()
+            )))
+            .is_ok()
+        );
+        assert!(
+            build_upstream_headers(Some(("Bad Header".to_string(), "Bearer ok".to_string())))
+                .is_err()
+        );
+        assert!(
+            build_upstream_headers(Some((
+                "Authorization".to_string(),
+                "Bearer bad\r\nX-Injected: 1".to_string()
+            )))
+            .is_err()
+        );
     }
 }

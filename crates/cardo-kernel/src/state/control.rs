@@ -148,15 +148,6 @@ impl KernelState {
         Ok(Arc::new(RuntimeState::new(cfg.clone(), new_modules)?))
     }
 
-    fn invalidate_snapshots(&self) {
-        if let Ok(mut g) = self.network_snapshot.write() {
-            *g = None;
-        }
-        if let Ok(mut g) = self.hub_snapshot.write() {
-            *g = None;
-        }
-    }
-
     pub async fn apply_new_config(
         &self,
         new_cfg: CardoConfig,

@@ -1,11 +1,10 @@
-//! Single-operator user accounts, Argon2id sessions, and external OAuth SSO storage.
-
 use super::{
-    OAuthLoginStateRow, OAuthUpsertParams, RegisterUserParams, SessionAuthRecord, TenantStoreError,
-    UserRow, allocate_unique_username, insert_session_in_tx, map_user_row, username_exists,
+    MAX_ACTIVE_OAUTH_STATES, OAuthLoginStateRow, OAuthUpsertParams, RegisterUserParams,
+    SessionAuthRecord, TenantStoreError, UserRow, allocate_unique_username, insert_session_in_tx,
+    map_user_row, username_exists,
 };
 use crate::store::{KernelStore, format_utc_ts, parse_utc_ts};
-use anyhow::Result;
+use anyhow::{Result, bail};
 use cardo_core::config::RegistrationMode;
 use cardo_core::model::UserSessionView;
 use chrono::{DateTime, Utc};
@@ -312,6 +311,11 @@ impl KernelStore {
             "DELETE FROM oauth_login_states WHERE expires_at <= ?1",
             params![now_str],
         )?;
+        let active_states: i64 =
+            tx.query_row("SELECT COUNT(*) FROM oauth_login_states", [], |r| r.get(0))?;
+        if usize::try_from(active_states.max(0)).unwrap_or(usize::MAX) >= MAX_ACTIVE_OAUTH_STATES {
+            bail!("active oauth login state quota exceeded");
+        }
         tx.execute(
             "INSERT INTO oauth_login_states (state, provider, pkce_verifier, redirect_to, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -377,7 +381,6 @@ impl KernelStore {
             .filter(|s| !s.is_empty())
             .map(|s| s.to_ascii_lowercase());
 
-        // 1. Existing link by (provider, provider_sub)
         let linked_uid: Option<String> = tx
             .query_row(
                 "SELECT user_id FROM oauth_identities WHERE provider = ?1 AND provider_sub = ?2 LIMIT 1",
@@ -401,7 +404,6 @@ impl KernelStore {
             )?;
             uid
         } else {
-            // 2. Auto-link by verified email ONLY when email_verified == true
             let matched_uid: Option<String> = if params_in.email_verified {
                 if let Some(ref em) = email_norm {
                     tx.query_row(
@@ -420,7 +422,6 @@ impl KernelStore {
             let uid = if let Some(existing_uid) = matched_uid {
                 existing_uid
             } else {
-                // 3. Provision new operator user if allowed
                 let existing_users: i64 =
                     tx.query_row("SELECT COUNT(*) FROM users", [], |r| r.get(0))?;
                 let is_bootstrap = existing_users == 0;
@@ -508,5 +509,83 @@ impl KernelStore {
         )?;
         tx.commit()?;
         Ok((user, session_id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::tenants::MAX_ACTIVE_SESSIONS_PER_USER;
+    use chrono::Duration;
+
+    #[test]
+    fn session_and_oauth_state_quotas_prune_expired_then_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = KernelStore::open(dir.path(), None, 7).unwrap();
+        let (user, first_sid) = store
+            .register_operator_user(RegisterUserParams {
+                username: "bob",
+                email: Some("bob@example.com"),
+                display_name: "Bob",
+                password_hash: "argon2id-test-hash",
+                registration_mode: RegistrationMode::Open,
+                session_token_hash: "sess_hash_0",
+                user_agent: None,
+                session_ttl_hours: 24,
+            })
+            .unwrap();
+
+        for idx in 1..MAX_ACTIVE_SESSIONS_PER_USER {
+            store
+                .create_user_session(&user.id, &format!("sess_hash_{idx}"), None, 24)
+                .unwrap();
+        }
+        let overflow_err = store
+            .create_user_session(&user.id, "sess_hash_overflow", None, 24)
+            .unwrap_err();
+        assert!(matches!(overflow_err, TenantStoreError::Conflict(_)));
+
+        let expired_ts = format_utc_ts(Utc::now() - Duration::minutes(5));
+        {
+            let conn = store.lock_conn();
+            conn.execute(
+                "UPDATE user_sessions SET expires_at = ?1 WHERE id = ?2",
+                params![expired_ts, first_sid],
+            )
+            .unwrap();
+        }
+        store
+            .create_user_session(&user.id, "sess_hash_after_prune", None, 24)
+            .unwrap();
+
+        let future = Utc::now() + Duration::minutes(10);
+        for idx in 0..MAX_ACTIVE_OAUTH_STATES {
+            store
+                .insert_oauth_login_state(
+                    &format!("st_{idx}"),
+                    "github",
+                    "pkce_verifier",
+                    "/",
+                    future,
+                )
+                .unwrap();
+        }
+        assert!(
+            store
+                .insert_oauth_login_state("st_overflow", "github", "pkce_verifier", "/", future)
+                .is_err()
+        );
+
+        {
+            let conn = store.lock_conn();
+            conn.execute(
+                "UPDATE oauth_login_states SET expires_at = ?1 WHERE state = 'st_0'",
+                params![expired_ts],
+            )
+            .unwrap();
+        }
+        store
+            .insert_oauth_login_state("st_after_prune", "github", "pkce_verifier", "/", future)
+            .unwrap();
     }
 }

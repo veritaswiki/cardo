@@ -99,6 +99,9 @@ impl OperatorTokenEntry {
     }
 }
 
+pub const MAX_PAT_TOKEN_BYTES: usize = 512;
+pub const MAX_RATE_LIMITER_KEY_BYTES: usize = 256;
+
 #[derive(Default)]
 pub struct OperatorTokenTable {
     pub tokens_by_hash: HashMap<String, OperatorTokenEntry>,
@@ -125,7 +128,7 @@ impl OperatorTokenTable {
 
     pub fn resolve_pat(&self, raw_token: &str) -> Option<&OperatorTokenEntry> {
         let trimmed = raw_token.trim();
-        if !trimmed.starts_with("cardo_pat_") {
+        if trimmed.len() > MAX_PAT_TOKEN_BYTES || !trimmed.starts_with("cardo_pat_") {
             return None;
         }
         let digest = hash_token_sha256_hex(trimmed);
@@ -161,20 +164,29 @@ impl LoginRateLimiter {
         }
     }
 
+    fn bound_key(key: &str) -> &str {
+        crate::http_util::safe_utf8_prefix(key, MAX_RATE_LIMITER_KEY_BYTES)
+    }
+
+    fn prune_window(queue: &mut VecDeque<Instant>, now: Instant, window: Duration) {
+        while let Some(&front) = queue.front() {
+            if now.duration_since(front) >= window {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
     pub fn check_allowed(&self, key: &str) -> Result<(), u64> {
+        let key = Self::bound_key(key);
         let now = Instant::now();
         let mut map = match self.buckets.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
         if let Some(q) = map.get_mut(key) {
-            while let Some(&front) = q.front() {
-                if now.duration_since(front) >= self.window {
-                    q.pop_front();
-                } else {
-                    break;
-                }
-            }
+            Self::prune_window(q, now, self.window);
             if q.len() >= self.max_failures {
                 let retry_after = q
                     .front()
@@ -188,6 +200,7 @@ impl LoginRateLimiter {
     }
 
     pub fn record_failure(&self, key: &str) {
+        let key = Self::bound_key(key);
         let now = Instant::now();
         let mut map = match self.buckets.lock() {
             Ok(g) => g,
@@ -199,27 +212,89 @@ impl LoginRateLimiter {
                     .is_some_and(|&t| now.duration_since(t) < self.window)
             });
             if map.len() >= self.max_keys
-                && let Some(evict_key) = map.keys().next().cloned()
+                && let Some(evict_key) = map
+                    .iter()
+                    .min_by(|(ka, qa), (kb, qb)| qa.back().cmp(&qb.back()).then_with(|| ka.cmp(kb)))
+                    .map(|(k, _)| k.clone())
             {
                 map.remove(&evict_key);
             }
         }
         let q = map.entry(key.to_string()).or_default();
-        while let Some(&front) = q.front() {
-            if now.duration_since(front) >= self.window {
-                q.pop_front();
-            } else {
-                break;
-            }
-        }
+        Self::prune_window(q, now, self.window);
         q.push_back(now);
     }
 
     pub fn record_success(&self, key: &str) {
+        let key = Self::bound_key(key);
         let mut map = match self.buckets.lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
         map.remove(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_pat_rejects_oversized_tokens_before_hashing() {
+        let oversized = format!("cardo_pat_{}", "a".repeat(MAX_PAT_TOKEN_BYTES));
+        let digest = hash_token_sha256_hex(&oversized);
+        let table = OperatorTokenTable::build(&[ActiveOperatorTokenRow {
+            id: "tok_oversized".to_string(),
+            user_id: "usr_1".to_string(),
+            name: "oversized".to_string(),
+            token_hash: digest,
+            scopes: vec!["admin:read".to_string()],
+            allowed_routes: Vec::new(),
+            expires_at: None,
+        }]);
+        assert!(table.resolve_pat(&oversized).is_none());
+
+        let valid = "cardo_pat_valid_token_1234567890";
+        let valid_table = OperatorTokenTable::build(&[ActiveOperatorTokenRow {
+            id: "tok_ok".to_string(),
+            user_id: "usr_1".to_string(),
+            name: "valid".to_string(),
+            token_hash: hash_token_sha256_hex(valid),
+            scopes: vec!["admin:read".to_string()],
+            allowed_routes: Vec::new(),
+            expires_at: None,
+        }]);
+        assert_eq!(
+            valid_table.resolve_pat(valid).map(|e| e.token_id.as_str()),
+            Some("tok_ok")
+        );
+    }
+
+    #[test]
+    fn login_rate_limiter_bounds_keys_and_evicts_oldest_activity_deterministically() {
+        let limiter = LoginRateLimiter::new(2, Duration::from_secs(60), 16);
+        let shared_prefix = "k".repeat(MAX_RATE_LIMITER_KEY_BYTES);
+        let long_a = format!("{shared_prefix}-suffix-a");
+        let long_b = format!("{shared_prefix}-suffix-b");
+        limiter.record_failure(&long_a);
+        limiter.record_failure(&long_b);
+        assert!(limiter.check_allowed(&long_a).is_err());
+        limiter.record_success(&long_b);
+        assert!(limiter.check_allowed(&long_a).is_ok());
+
+        for idx in 0..16usize {
+            let k = format!("user-{idx:02}");
+            limiter.record_failure(&k);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        limiter.record_failure("user-00");
+        std::thread::sleep(Duration::from_millis(1));
+        limiter.record_failure("user-new");
+
+        let map = limiter.buckets.lock().unwrap();
+        assert_eq!(map.len(), 16);
+        assert!(map.contains_key("user-00"));
+        assert!(!map.contains_key("user-01"));
+        assert!(map.contains_key("user-new"));
     }
 }

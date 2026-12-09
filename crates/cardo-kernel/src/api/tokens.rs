@@ -17,6 +17,32 @@ const MAX_TOKEN_NAME_BYTES: usize = 128;
 const MAX_TOKEN_SCOPES: usize = 32;
 const MAX_TOKEN_ALLOWED_ROUTES: usize = 64;
 
+fn emit_token_audit_pulse(
+    state: &KernelState,
+    token_id: String,
+    severity: Severity,
+    status: StatusCode,
+    err_class: ErrorClass,
+    summary: &str,
+) {
+    emit_gateway_pulse(
+        state,
+        PulseParams {
+            req_id: None,
+            source: "tokens".to_string(),
+            endpoint_id: Some(token_id),
+            kind: StreamKind::AuditEvent,
+            severity,
+            status: Some(status.as_u16()),
+            err_class,
+            ttft_ms: None,
+            total_ms: None,
+            bytes: None,
+            summary,
+        },
+    );
+}
+
 #[derive(Debug, Deserialize)]
 struct CreateTokenBody {
     name: String,
@@ -168,21 +194,13 @@ pub(in crate::api) async fn api_tokens_create_handler(
             "failed to refresh operator token table after minting PAT '{}': {err}",
             created.token.id
         );
-        emit_gateway_pulse(
+        emit_token_audit_pulse(
             &state,
-            PulseParams {
-                req_id: None,
-                source: "tokens".to_string(),
-                endpoint_id: Some(created.token.id.clone()),
-                kind: StreamKind::AuditEvent,
-                severity: Severity::Critical,
-                status: Some(StatusCode::INTERNAL_SERVER_ERROR.as_u16()),
-                err_class: ErrorClass::Internal,
-                ttft_ms: None,
-                total_ms: None,
-                bytes: None,
-                summary: &summary,
-            },
+            created.token.id.clone(),
+            Severity::Critical,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorClass::Internal,
+            &summary,
         );
         return api_err(
             &rt,
@@ -197,21 +215,13 @@ pub(in crate::api) async fn api_tokens_create_handler(
         "operator '{}' minted scoped PAT '{}' ({})",
         actor_name, created.token.name, created.token.prefix
     );
-    emit_gateway_pulse(
+    emit_token_audit_pulse(
         &state,
-        PulseParams {
-            req_id: None,
-            source: "tokens".to_string(),
-            endpoint_id: Some(created.token.id.clone()),
-            kind: StreamKind::AuditEvent,
-            severity: Severity::Ok,
-            status: Some(StatusCode::CREATED.as_u16()),
-            err_class: ErrorClass::None,
-            ttft_ms: None,
-            total_ms: None,
-            bytes: None,
-            summary: &summary,
-        },
+        created.token.id.clone(),
+        Severity::Ok,
+        StatusCode::CREATED,
+        ErrorClass::None,
+        &summary,
     );
 
     (
@@ -272,21 +282,13 @@ pub(in crate::api) async fn api_tokens_delete_handler(
                 let summary = format!(
                     "failed to refresh operator token table after revoking PAT '{token_id}': {err}"
                 );
-                emit_gateway_pulse(
+                emit_token_audit_pulse(
                     &state,
-                    PulseParams {
-                        req_id: None,
-                        source: "tokens".to_string(),
-                        endpoint_id: Some(token_id),
-                        kind: StreamKind::AuditEvent,
-                        severity: Severity::Critical,
-                        status: Some(StatusCode::INTERNAL_SERVER_ERROR.as_u16()),
-                        err_class: ErrorClass::Internal,
-                        ttft_ms: None,
-                        total_ms: None,
-                        bytes: None,
-                        summary: &summary,
-                    },
+                    token_id,
+                    Severity::Critical,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ErrorClass::Internal,
+                    &summary,
                 );
                 return api_err(
                     &rt,
@@ -297,21 +299,13 @@ pub(in crate::api) async fn api_tokens_delete_handler(
                 );
             }
             let summary = format!("operator '{}' revoked PAT '{token_id}'", actor_name);
-            emit_gateway_pulse(
+            emit_token_audit_pulse(
                 &state,
-                PulseParams {
-                    req_id: None,
-                    source: "tokens".to_string(),
-                    endpoint_id: Some(token_id),
-                    kind: StreamKind::AuditEvent,
-                    severity: Severity::Warn,
-                    status: Some(StatusCode::OK.as_u16()),
-                    err_class: ErrorClass::None,
-                    ttft_ms: None,
-                    total_ms: None,
-                    bytes: None,
-                    summary: &summary,
-                },
+                token_id,
+                Severity::Warn,
+                StatusCode::OK,
+                ErrorClass::None,
+                &summary,
             );
             Json(ApiEnvelope::ok(serde_json::json!({ "revoked": true }))).into_response()
         }
