@@ -281,6 +281,7 @@ pub(super) async fn api_probe_heartbeat_handler(
         .modules
         .mesh()
         .ingest_probe_heartbeat_at(hb.clone(), received_at);
+    let _ = state.publish_yin_heartbeat(&hb);
     state.invalidate_snapshots();
 
     Json(ApiEnvelope::ok(ProbeHeartbeatAck {
@@ -357,7 +358,11 @@ pub(super) async fn api_probe_logs_handler(
     }
 
     let node_id = batch.node_id.clone();
-    let persisted = match state.with_store(move |s| s.insert_probe_logs(&batch)).await {
+    let batch_for_db = batch.clone();
+    let persisted = match state
+        .with_store(move |s| s.insert_probe_logs(&batch_for_db))
+        .await
+    {
         Ok(n) => n,
         Err(err) => {
             warn!(
@@ -373,6 +378,7 @@ pub(super) async fn api_probe_logs_handler(
             );
         }
     };
+    let _ = state.publish_yin_probe_logs(&batch);
 
     Json(ApiEnvelope::ok(ProbeLogsAck {
         ingested: persisted,

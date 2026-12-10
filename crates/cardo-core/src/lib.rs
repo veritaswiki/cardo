@@ -8,6 +8,7 @@
 //!   `cardo-probe`, and `web/`.
 //! - Defines the 8 orthogonal Bagua capability slot traits (`module` / `traits`).
 
+pub mod anomaly;
 pub mod config;
 pub mod crypto;
 pub mod exec;
