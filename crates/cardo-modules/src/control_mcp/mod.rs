@@ -2,7 +2,7 @@ use crate::snippets::{AiPipeSnippetContext, generate_client_snippets};
 use anyhow::{Context, Result, bail};
 use cardo_core::CARDO_VERSION;
 use cardo_core::config::{CardoConfig, ConfigDiff, ControlMcpConfig};
-use cardo_core::crypto::{ensure_dir_0700, write_file_0600};
+use cardo_core::crypto::{ensure_dir_0700, sha256_hex, write_file_0600};
 use cardo_core::model::{
     ControlPlanSummary, ErrorClass, LogQuery, Severity, StreamKind, matches_log_query,
 };
@@ -19,6 +19,7 @@ use std::sync::{Arc, RwLock};
 use tokio::io::AsyncReadExt;
 
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+pub const CONTROL_MCP_TOOL_COUNT: usize = 9;
 const MAX_STORED_PLANS: usize = 64;
 const MAX_PROPOSED_YAML_BYTES: usize = 512 * 1024;
 const MAX_CONTROL_MCP_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -144,88 +145,15 @@ impl DefaultControlMcp {
     }
 
     fn tools_list_payload(&self) -> Value {
-        json!({
-            "tools": [
-                {
-                    "name": "cardo_status",
-                    "description": "[L1 Read-Only] Return Cardo runtime status, active streams, config hash, and module health summary.",
-                    "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-                },
-                {
-                    "name": "cardo_routes_list",
-                    "description": "[L1 Read-Only] List declarative ingress routes, virtual MCP profiles, and logical model contracts.",
-                    "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-                },
-                {
-                    "name": "cardo_logs_query",
-                    "description": "[L1 Read-Only] Query redacted logs & gateway pulses from the current runtime snapshot.",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "source": { "type": "string" },
-                            "node_id": { "type": "string" },
-                            "service": { "type": "string" },
-                            "only_errors": { "type": "boolean" },
-                            "keyword": { "type": "string" },
-                            "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
-                        }
-                    }
-                },
-                {
-                    "name": "cardo_diagnose_pulse",
-                    "description": "[L1 Read-Only] Summarize recent gateway pulse error classes, latency outliers, and top fault causes.",
-                    "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-                },
-                {
-                    "name": "cardo_generate_client_config",
-                    "description": "[L1 Read-Only] Generate sanitized 30-second client setup snippets (Claude, Amp, Codex, Antigravity, Generic).",
-                    "inputSchema": {
-                        "type": "object",
-                        "properties": {
-                            "client": { "type": "string" }
-                        }
-                    }
-                },
-                {
-                    "name": "cardo_modules_list",
-                    "description": "[L1 Read-Only] List all 8 Bagua capability slots, versions, lifecycle states, health, and granted capabilities.",
-                    "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-                },
-                {
-                    "name": "cardo_plan_config",
-                    "description": "[L2 Preview · Zero Mutation] Validate proposed YAML config, compute structural Diff, and issue a time-bounded plan_id.",
-                    "inputSchema": {
-                        "type": "object",
-                        "required": ["proposed_yaml"],
-                        "properties": {
-                            "proposed_yaml": { "type": "string" }
-                        }
-                    }
-                },
-                {
-                    "name": "cardo_apply_plan",
-                    "description": "[L3 Controlled Apply] Verify plan_id & base config hash, create a 0600 backup snapshot, and atomically apply the planned config.",
-                    "inputSchema": {
-                        "type": "object",
-                        "required": ["plan_id"],
-                        "properties": {
-                            "plan_id": { "type": "string" }
-                        }
-                    }
-                },
-                {
-                    "name": "cardo_rollback",
-                    "description": "[L3 Controlled Rollback] Restore the latest 0600 configuration backup snapshot.",
-                    "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
-                }
-            ]
-        })
+        control_mcp_tools_manifest()
     }
 
     fn handle_l1_status(&self, ctx: &RuntimeContext) -> Value {
         json!({
             "version": CARDO_VERSION,
             "config_sha256": ctx.config.canonical_sha256().unwrap_or_default(),
+            "tools_manifest_sha256": control_mcp_manifest_sha256(),
+            "tools_count": CONTROL_MCP_TOOL_COUNT,
             "active_streams": ctx.active_streams,
             "dropped_events": ctx.dropped_events,
             "can_rollback": self.can_rollback(),
@@ -463,6 +391,144 @@ async fn load_persisted_plans_async(path: &Path) -> BTreeMap<String, StoredPlan>
         return BTreeMap::new();
     };
     parse_persisted_plans(&raw)
+}
+
+pub fn control_mcp_tools_manifest() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "cardo_status",
+                "description": "[L1 Read-Only] Return Cardo runtime status, active streams, config hash, and module health summary.",
+                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                }
+            },
+            {
+                "name": "cardo_routes_list",
+                "description": "[L1 Read-Only] List declarative ingress routes, virtual MCP profiles, and logical model contracts.",
+                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                }
+            },
+            {
+                "name": "cardo_logs_query",
+                "description": "[L1 Read-Only] Query redacted logs & gateway pulses from the current runtime snapshot.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "source": { "type": "string" },
+                        "node_id": { "type": "string" },
+                        "service": { "type": "string" },
+                        "only_errors": { "type": "boolean" },
+                        "keyword": { "type": "string" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+                    }
+                },
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                }
+            },
+            {
+                "name": "cardo_diagnose_pulse",
+                "description": "[L1 Read-Only] Summarize recent gateway pulse error classes, latency outliers, and top fault causes.",
+                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                }
+            },
+            {
+                "name": "cardo_generate_client_config",
+                "description": "[L1 Read-Only] Generate sanitized 30-second client setup snippets (Claude, Amp, Codex, Antigravity, Generic).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "client": { "type": "string" }
+                    }
+                },
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                }
+            },
+            {
+                "name": "cardo_modules_list",
+                "description": "[L1 Read-Only] List all 8 Bagua capability slots, versions, lifecycle states, health, and granted capabilities.",
+                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                }
+            },
+            {
+                "name": "cardo_plan_config",
+                "description": "[L2 Preview · Zero Mutation] Validate proposed YAML config, compute structural Diff, and issue a time-bounded plan_id.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["proposed_yaml"],
+                    "properties": {
+                        "proposed_yaml": { "type": "string" }
+                    }
+                },
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": false,
+                    "openWorldHint": false
+                }
+            },
+            {
+                "name": "cardo_apply_plan",
+                "description": "[L3 Controlled Apply] Verify plan_id & base config hash, create a 0600 backup snapshot, and atomically apply the planned config.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["plan_id"],
+                    "properties": {
+                        "plan_id": { "type": "string" }
+                    }
+                },
+                "annotations": {
+                    "readOnlyHint": false,
+                    "destructiveHint": true,
+                    "idempotentHint": false,
+                    "openWorldHint": false
+                }
+            },
+            {
+                "name": "cardo_rollback",
+                "description": "[L3 Controlled Rollback] Restore the latest 0600 configuration backup snapshot.",
+                "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+                "annotations": {
+                    "readOnlyHint": false,
+                    "destructiveHint": true,
+                    "idempotentHint": false,
+                    "openWorldHint": false
+                }
+            }
+        ]
+    })
+}
+
+pub fn control_mcp_manifest_sha256() -> String {
+    let bytes = serde_json::to_vec(&control_mcp_tools_manifest()).unwrap_or_default();
+    sha256_hex(&bytes)
 }
 
 mod slot;

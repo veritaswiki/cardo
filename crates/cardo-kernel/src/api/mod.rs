@@ -10,6 +10,7 @@
 
 mod admin;
 mod auth;
+mod compliance;
 mod control;
 mod oauth;
 mod probe;
@@ -91,6 +92,11 @@ pub fn build_router(state: Arc<KernelState>) -> Router {
         .route(
             "/api/release/status",
             get(admin::api_release_status_handler),
+        )
+        .route(
+            "/api/compliance/check",
+            get(compliance::api_compliance_status_handler)
+                .post(compliance::api_compliance_check_handler),
         )
         .route("/api/control/plan", post(control::api_control_plan_handler))
         .route(

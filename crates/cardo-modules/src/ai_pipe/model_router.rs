@@ -75,6 +75,13 @@ impl DefaultAiPipe {
                 reason: "missing logical model alias".to_string(),
             };
         }
+        if crate::compliance_gate::is_banned_model_id(req_alias) {
+            return ModelRouteDecision::Deny {
+                err_class: ErrorClass::PolicyBlocked,
+                http_status: 403,
+                reason: format!("logical model alias '{req_alias}' is blocked by compliance gate"),
+            };
+        }
 
         let Some(alias) = self.find_alias(req_alias) else {
             return ModelRouteDecision::Deny {
@@ -168,6 +175,16 @@ impl DefaultAiPipe {
                 err_class: ErrorClass::ConfigInvalid,
                 http_status: 500,
                 reason: format!("alias '{}' has empty upstream_model", alias.alias),
+            };
+        }
+        if crate::compliance_gate::is_banned_model_id(&alias.upstream_model) {
+            return ModelRouteDecision::Deny {
+                err_class: ErrorClass::PolicyBlocked,
+                http_status: 403,
+                reason: format!(
+                    "upstream model for alias '{}' is blocked by compliance gate",
+                    alias.alias
+                ),
             };
         }
 
@@ -679,5 +696,24 @@ ai_pipe:
             assert!(p.rpm_windows.lock().unwrap().is_empty());
             assert!(p.daily_spend.lock().unwrap().is_empty());
         }
+    }
+
+    #[test]
+    fn route_model_rejects_banned_carbon_alias_fail_closed() {
+        let pipe = build_router_pipe(None, None);
+        let decision = pipe.route_model(&ModelRouteRequest {
+            alias: "gemini-4-carbon".to_string(),
+            effort: None,
+            principal: "agent-1".to_string(),
+            estimated_cost_usd: None,
+        });
+        assert!(matches!(
+            decision,
+            ModelRouteDecision::Deny {
+                err_class: ErrorClass::PolicyBlocked,
+                http_status: 403,
+                ..
+            }
+        ));
     }
 }

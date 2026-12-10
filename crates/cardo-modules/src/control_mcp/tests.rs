@@ -836,3 +836,122 @@ async fn rollback_rejects_symlink_backup_fail_closed() {
         "expected fail-closed symlink rejection error, got: {chain}"
     );
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn control_mcp_exposes_mcp_2025_03_26_annotations_and_deterministic_manifest_sha256() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault: Arc<dyn VaultRefSlot> = Arc::new(DefaultVaultRef::new(
+        test_manifest(
+            SlotKind::VaultRef,
+            vec![Capability::ReadConfig, Capability::ReadSecretsRef],
+        ),
+        VaultConfig::default(),
+    ));
+    let control = DefaultControlMcp::new(
+        test_manifest(
+            SlotKind::ControlMcp,
+            vec![
+                Capability::ReadConfig,
+                Capability::ProposeConfig,
+                Capability::ApplyConfig,
+                Capability::ReadLogs,
+            ],
+        ),
+        ControlMcpConfig::default(),
+        dir.path().to_path_buf(),
+        vault,
+    );
+    let ctx = RuntimeContext {
+        config: CardoConfig::default(),
+        active_streams: 0,
+        dropped_events: 0,
+        hub_snapshot: None,
+        network_snapshot: None,
+        ai_connect_snapshot: None,
+        recent_logs: Vec::new(),
+        recent_pulses: Vec::new(),
+        modules: Vec::new(),
+    };
+
+    let init = control
+        .handle_call(
+            &ControlMcpCall {
+                jsonrpc_id: Some(json!(1)),
+                method: "initialize".to_string(),
+                tool_name: None,
+                arguments: json!({}),
+                principal: admin_principal(),
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let list = control
+        .handle_call(
+            &ControlMcpCall {
+                jsonrpc_id: Some(json!(2)),
+                method: "tools/list".to_string(),
+                tool_name: None,
+                arguments: json!({}),
+                principal: admin_principal(),
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+    let status = control
+        .handle_call(
+            &ControlMcpCall {
+                jsonrpc_id: Some(json!(3)),
+                method: "tools/call".to_string(),
+                tool_name: Some("cardo_status".to_string()),
+                arguments: json!({}),
+                principal: admin_principal(),
+            },
+            &ctx,
+        )
+        .await
+        .unwrap();
+
+    let tools = list.payload["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), CONTROL_MCP_TOOL_COUNT);
+
+    for tool in tools {
+        let name = tool["name"].as_str().unwrap();
+        let ann = &tool["annotations"];
+        assert_eq!(ann["openWorldHint"], json!(false), "tool={name}");
+        match name {
+            "cardo_apply_plan" | "cardo_rollback" => {
+                assert_eq!(ann["readOnlyHint"], json!(false), "tool={name}");
+                assert_eq!(ann["destructiveHint"], json!(true), "tool={name}");
+                assert_eq!(ann["idempotentHint"], json!(false), "tool={name}");
+            }
+            "cardo_plan_config" => {
+                assert_eq!(ann["readOnlyHint"], json!(true), "tool={name}");
+                assert_eq!(ann["destructiveHint"], json!(false), "tool={name}");
+                assert_eq!(ann["idempotentHint"], json!(false), "tool={name}");
+            }
+            _ => {
+                assert_eq!(ann["readOnlyHint"], json!(true), "tool={name}");
+                assert_eq!(ann["destructiveHint"], json!(false), "tool={name}");
+                assert_eq!(ann["idempotentHint"], json!(true), "tool={name}");
+            }
+        }
+    }
+
+    let expected_hash = control_mcp_manifest_sha256();
+    assert_eq!(expected_hash.len(), 64);
+    assert_eq!(expected_hash, control_mcp_manifest_sha256());
+    assert_eq!(
+        init.payload["result"]["serverInfo"]["manifestSha256"],
+        json!(expected_hash)
+    );
+    assert_eq!(
+        status.payload["result"]["structuredContent"]["tools_manifest_sha256"],
+        json!(expected_hash)
+    );
+    assert_eq!(
+        status.payload["result"]["structuredContent"]["tools_count"],
+        json!(CONTROL_MCP_TOOL_COUNT)
+    );
+}

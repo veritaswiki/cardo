@@ -1,4 +1,5 @@
 pub mod ai_pipe;
+pub mod compliance_gate;
 pub mod control_mcp;
 pub mod identity;
 pub mod ingress;
@@ -12,7 +13,16 @@ pub mod snippets;
 pub mod vault_ref;
 
 pub use crate::ai_pipe::DefaultAiPipe;
-pub use crate::control_mcp::DefaultControlMcp;
+pub use crate::compliance_gate::{
+    BANNED_MODEL_TOKENS, COMPLIANCE_POLICY_VERSION, ComplianceCategory, ComplianceCheckRequest,
+    CompliancePolicySummary, ComplianceVerdict, ComplianceViolation, MAX_COMPLIANCE_JSON_DEPTH,
+    MAX_COMPLIANCE_JSON_NODES, MAX_COMPLIANCE_PAYLOAD_BYTES, compliance_policy_summary,
+    evaluate_compliance, evaluate_compliance_raw_json, is_banned_model_id,
+};
+pub use crate::control_mcp::{
+    CONTROL_MCP_TOOL_COUNT, DefaultControlMcp, control_mcp_manifest_sha256,
+    control_mcp_tools_manifest,
+};
 pub use crate::identity::DefaultIdentity;
 pub use crate::ingress::DefaultIngress;
 pub use crate::ledger::DefaultLedger;
