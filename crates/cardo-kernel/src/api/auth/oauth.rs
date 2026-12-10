@@ -1,5 +1,3 @@
-//! External OAuth / OIDC SSO start and callback handlers with PKCE S256 and dual state checks.
-
 use super::{
     NormalizedOAuthProfile, find_oauth_provider, json_string_or_int, map_tenant_store_error,
     redirect_302, sanitize_relative_redirect, user_agent_header,
@@ -22,9 +20,12 @@ use cardo_core::crypto::{
 };
 use cardo_core::model::{ErrorClass, Severity, StreamKind};
 use cardo_core::update::build_http_client;
+use cardo_core::zeroize_secret::ZeroizingString;
 use chrono::{Duration as ChronoDuration, Utc};
 use std::collections::HashMap;
+use std::hint::black_box;
 use std::sync::Arc;
+use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::Duration;
 
 const MAX_OAUTH_UPSTREAM_BODY_BYTES: usize = 256 * 1024;
@@ -78,6 +79,41 @@ async fn read_oauth_body_or_fail<'a>(
             format!("failed reading {label} response body"),
         )),
     }
+}
+
+fn zeroizing_from_bytes(bytes: Vec<u8>) -> ZeroizingString {
+    match String::from_utf8(bytes) {
+        Ok(s) => ZeroizingString::new(s),
+        Err(err) => {
+            let mut raw = err.into_bytes();
+            let lossy = ZeroizingString::new(String::from_utf8_lossy(&raw).into_owned());
+            raw.fill(0);
+            black_box(&raw);
+            compiler_fence(Ordering::SeqCst);
+            lossy
+        }
+    }
+}
+
+fn extract_oauth_access_token(token_bytes: Vec<u8>) -> Option<ZeroizingString> {
+    let token_text = zeroizing_from_bytes(token_bytes);
+    let candidate = serde_json::from_str::<serde_json::Value>(token_text.as_str())
+        .ok()
+        .and_then(|v| {
+            v.get("access_token")
+                .and_then(serde_json::Value::as_str)
+                .map(ZeroizingString::new)
+        })
+        .or_else(|| {
+            let synthetic =
+                ZeroizingString::new(format!("http://cardo.example/?{}", token_text.as_str()));
+            reqwest::Url::parse(synthetic.as_str()).ok().and_then(|u| {
+                u.query_pairs()
+                    .find(|(k, _)| k == "access_token")
+                    .map(|(_, v)| ZeroizingString::new(v.into_owned()))
+            })
+        });
+    candidate.filter(|s| !s.trim().is_empty())
 }
 
 fn extract_oidc_profile(userinfo_json: &serde_json::Value) -> Option<NormalizedOAuthProfile> {
@@ -251,6 +287,15 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
     };
     let bad_req =
         |code, msg: &str| fail(StatusCode::BAD_REQUEST, code, ErrorClass::AuthDenied, msg);
+    let internal_err = |code, msg: &str| {
+        fail(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            code,
+            ErrorClass::Internal,
+            msg,
+        )
+    };
+    let non_empty_query = |k: &str| query.get(k).map(|s| s.trim()).filter(|s| !s.is_empty());
 
     if !rt.config.identity.accounts.enabled {
         return fail(
@@ -270,11 +315,7 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
         );
     };
 
-    if let Some(idp_err) = query
-        .get("error")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(idp_err) = non_empty_query("error") {
         let clean = scrub_text(&rt, idp_err);
         let mut dest = reqwest::Url::parse("http://cardo.example/").ok();
         let location = if let Some(ref mut u) = dest {
@@ -288,11 +329,7 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
         return resp;
     }
 
-    let Some(query_state) = query
-        .get("state")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    else {
+    let Some(query_state) = non_empty_query("state") else {
         return bad_req("invalid_oauth_state", "missing OAuth state parameter");
     };
 
@@ -317,27 +354,11 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
                 "OAuth state is invalid, expired, or already used",
             );
         }
-        Err(err) => {
-            return fail(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "oauth_state_lookup_failed",
-                ErrorClass::Internal,
-                &err.to_string(),
-            );
-        }
+        Err(err) => return internal_err("oauth_state_lookup_failed", &err.to_string()),
     };
 
-    let Some(code) = query
-        .get("code")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-    else {
-        return fail(
-            StatusCode::BAD_REQUEST,
-            "missing_oauth_code",
-            ErrorClass::AuthDenied,
-            "missing OAuth authorization code",
-        );
+    let Some(code) = non_empty_query("code") else {
+        return bad_req("missing_oauth_code", "missing OAuth authorization code");
     };
 
     let (Some(token_url), Some(userinfo_url)) = (
@@ -353,7 +374,7 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
     };
 
     let client_secret = match resolve_secret_value(&rt, &provider.client_secret_ref) {
-        Ok(s) => s,
+        Ok(s) => ZeroizingString::new(s),
         Err(_) => {
             return fail(
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -390,20 +411,12 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
         true,
     ) {
         Ok(c) => c,
-        Err(err) => {
-            return fail(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "oauth_http_client_failed",
-                ErrorClass::Internal,
-                &err.to_string(),
-            );
-        }
+        Err(err) => return internal_err("oauth_http_client_failed", &err.to_string()),
     };
 
     let public_base = resolve_public_base_url(&rt, &headers);
     let callback_url = format!("{public_base}/api/auth/oauth/{}/callback", provider.id);
 
-    // 1. Exchange authorization code for access_token
     let bad_gw = |code, msg: &str| {
         fail(
             StatusCode::BAD_GATEWAY,
@@ -457,38 +470,19 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
         Ok(b) => b,
         Err((c, m)) => return bad_gw(c, &m),
     };
-    let token_text = String::from_utf8_lossy(&token_bytes);
 
-    let access_token = serde_json::from_str::<serde_json::Value>(&token_text)
-        .ok()
-        .and_then(|v| {
-            v.get("access_token")
-                .and_then(serde_json::Value::as_str)
-                .map(String::from)
-        })
-        .or_else(|| {
-            // Fallback for x-www-form-urlencoded token responses
-            reqwest::Url::parse(&format!("http://cardo.example/?{token_text}"))
-                .ok()
-                .and_then(|u| {
-                    u.query_pairs()
-                        .find(|(k, _)| k == "access_token")
-                        .map(|(_, v)| v.into_owned())
-                })
-        });
-
-    let Some(access_token) = access_token.filter(|s| !s.trim().is_empty()) else {
+    let Some(access_token) = extract_oauth_access_token(token_bytes) else {
         return bad_gw(
             "oauth_missing_access_token",
             "OAuth token response did not contain an access_token",
         );
     };
 
-    // 2. Fetch userinfo profile (+ GitHub `/user/emails` fallback)
+    let bearer_header = ZeroizingString::new(format!("Bearer {}", access_token.as_str()));
     let userinfo_resp = match http_client
         .get(userinfo_url)
         .header(header::ACCEPT, "application/json")
-        .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+        .header(header::AUTHORIZATION, bearer_header.as_str())
         .send()
         .await
     {
@@ -547,7 +541,7 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
             let emails_items = if let Ok(emails_resp) = http_client
                 .get(&emails_url)
                 .header(header::ACCEPT, "application/json")
-                .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+                .header(header::AUTHORIZATION, bearer_header.as_str())
                 .send()
                 .await
                 && emails_resp.status().is_success()
@@ -568,7 +562,6 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
         }
     };
 
-    // 3. Link or provision user + Personal Workspace + Session
     let session_token = generate_prefixed_token("cardo_sid");
     let session_token_hash = hash_token_sha256_hex(&session_token);
     let ttl_hours = rt.config.identity.accounts.session_ttl_hours.max(1);
@@ -603,14 +596,7 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
             append_set_cookie(&mut resp, &clear_state_cookie);
             return resp;
         }
-        Err(err) => {
-            return fail(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "oauth_upsert_failed",
-                ErrorClass::Internal,
-                &err.to_string(),
-            );
-        }
+        Err(err) => return internal_err("oauth_upsert_failed", &err.to_string()),
     };
 
     let summary = format!(
@@ -651,6 +637,26 @@ pub(in crate::api) async fn api_auth_oauth_callback_handler(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn oauth_token_extraction_zeroizes_and_redacts_debug() {
+        let tok = extract_oauth_access_token(br#"{"access_token":"tok-json-secret"}"#.to_vec())
+            .expect("json token");
+        assert_eq!(tok.as_str(), "tok-json-secret");
+        assert_eq!(format!("{tok:?}"), "[REDACTED]");
+
+        let form_tok =
+            extract_oauth_access_token(b"access_token=tok-form-secret&token_type=bearer".to_vec())
+                .expect("form token");
+        assert_eq!(form_tok.as_str(), "tok-form-secret");
+        assert_eq!(format!("{form_tok:?}"), "[REDACTED]");
+
+        let invalid_utf8 = zeroizing_from_bytes(vec![0xff, b'a', b'b']);
+        assert_eq!(format!("{invalid_utf8:?}"), "[REDACTED]");
+
+        assert!(extract_oauth_access_token(br#"{"access_token":"   "}"#.to_vec()).is_none());
+        assert!(extract_oauth_access_token(b"token_type=bearer".to_vec()).is_none());
+    }
 
     #[test]
     fn oidc_profile_email_verified_is_fail_closed() {
