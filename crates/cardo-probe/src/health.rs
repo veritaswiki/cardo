@@ -5,6 +5,7 @@ use crate::bounded::{
 use crate::tailer::LogFileSpec;
 use crate::telemetry::{collect_disks, collect_services, disks_from_df_output};
 use anyhow::{Context, Result, bail};
+use cardo_core::anomaly::{AnomalyCluster, BoundedAnomalyRollup};
 use cardo_core::crypto::{ensure_dir_0700, write_file_0600};
 use cardo_core::model::{DiskUsageView, ServiceUnitStatus, Severity};
 use chrono::{DateTime, Utc};
@@ -15,6 +16,7 @@ use std::time::Duration;
 pub const DEFAULT_MAX_HEALTH_LOG_BYTES: usize = MAX_TAIL_BYTES_PER_TICK;
 pub const DEFAULT_MAX_EXCERPTS_PER_FILE: usize = 8;
 pub const DEFAULT_MAX_EXCERPT_BYTES: usize = 512;
+pub const DEFAULT_MAX_CLUSTERS_PER_FILE: usize = 16;
 pub const DEFAULT_MAX_HEALTH_DISKS: usize = 64;
 pub const DEFAULT_MAX_HEALTH_SERVICES: usize = 128;
 pub const DEFAULT_MAX_FIELD_BYTES: usize = 128;
@@ -33,6 +35,10 @@ pub struct YinLogHealthSummary {
     pub rejected_reason: Option<String>,
     #[serde(default)]
     pub recent_excerpts: Vec<String>,
+    #[serde(default)]
+    pub dropped_clusters: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub anomaly_clusters: Vec<AnomalyCluster>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -61,6 +67,7 @@ pub struct YinHealthProbeConfig {
     pub max_log_bytes_per_file: usize,
     pub max_excerpts_per_file: usize,
     pub max_excerpt_bytes: usize,
+    pub max_clusters_per_file: usize,
     pub max_disks: usize,
     pub max_services: usize,
 }
@@ -75,6 +82,7 @@ impl YinHealthProbeConfig {
             max_log_bytes_per_file: DEFAULT_MAX_HEALTH_LOG_BYTES,
             max_excerpts_per_file: DEFAULT_MAX_EXCERPTS_PER_FILE,
             max_excerpt_bytes: DEFAULT_MAX_EXCERPT_BYTES,
+            max_clusters_per_file: DEFAULT_MAX_CLUSTERS_PER_FILE,
             max_disks: DEFAULT_MAX_HEALTH_DISKS,
             max_services: DEFAULT_MAX_HEALTH_SERVICES,
         }
@@ -174,6 +182,7 @@ impl YinHealthProbeEngine {
                 self.config.max_log_bytes_per_file,
                 self.config.max_excerpts_per_file,
                 self.config.max_excerpt_bytes,
+                self.config.max_clusters_per_file,
             )
             .await;
             summaries.push(summary);
@@ -256,6 +265,7 @@ async fn probe_log_file_bounded(
     max_bytes: usize,
     max_excerpts: usize,
     max_excerpt_bytes: usize,
+    max_clusters: usize,
 ) -> YinLogHealthSummary {
     let service = scrub_and_bound(&spec.service, DEFAULT_MAX_FIELD_BYTES);
     let path_label = spec
@@ -278,6 +288,8 @@ async fn probe_log_file_bounded(
                 truncated: false,
                 rejected_reason: Some(scrub_and_bound(&err.to_string(), DEFAULT_MAX_FIELD_BYTES)),
                 recent_excerpts: Vec::new(),
+                dropped_clusters: 0,
+                anomaly_clusters: Vec::new(),
             };
         }
     };
@@ -295,9 +307,8 @@ async fn probe_log_file_bounded(
     let mut lines_sampled = 0usize;
     let mut error_lines = 0usize;
     let mut warn_lines = 0usize;
-    let mut recent_excerpts: Vec<String> = Vec::new();
-    let excerpt_cap = max_excerpts.max(1);
-    let excerpt_bytes = max_excerpt_bytes.max(32);
+    let mut rollup = BoundedAnomalyRollup::new(max_clusters, max_excerpts, max_excerpt_bytes);
+    let sampled_at = Utc::now();
 
     for raw_line in text.lines() {
         let trimmed = raw_line.trim();
@@ -305,17 +316,12 @@ async fn probe_log_file_bounded(
             continue;
         }
         lines_sampled = lines_sampled.saturating_add(1);
-        let clean = scrub_and_bound(trimmed, excerpt_bytes);
-        let sev = Severity::infer_from_log_line(&clean);
+        let sev = rollup.ingest(&service, trimmed, sampled_at);
         match sev {
             Severity::Critical => error_lines = error_lines.saturating_add(1),
             Severity::Warn => warn_lines = warn_lines.saturating_add(1),
             _ => {}
         }
-        if recent_excerpts.len() >= excerpt_cap {
-            recent_excerpts.remove(0);
-        }
-        recent_excerpts.push(clean);
     }
 
     let status = if error_lines > 0 {
@@ -325,6 +331,9 @@ async fn probe_log_file_bounded(
     } else {
         Severity::Ok
     };
+
+    let recent_excerpts = rollup.recent_excerpts();
+    let summary = rollup.summary();
 
     YinLogHealthSummary {
         service,
@@ -336,6 +345,8 @@ async fn probe_log_file_bounded(
         truncated,
         rejected_reason: None,
         recent_excerpts,
+        dropped_clusters: summary.dropped_clusters,
+        anomaly_clusters: summary.clusters,
     }
 }
 
@@ -459,5 +470,48 @@ mod tests {
 
         assert_eq!(engine.record_probe_success().as_secs(), 15);
         assert_eq!(engine.backoff().consecutive_failures(), 0);
+    }
+
+    #[tokio::test]
+    async fn yin_health_probe_clusters_error_storms_with_bounded_memory_and_redaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log_path = tmp.path().join("storm.log");
+        let canary = ["sk", "-", "probeclusterstormcanary987654"].concat();
+        let mut body = String::new();
+        for i in 0..80 {
+            body.push_str(&format!(
+                "ERROR 2026-12-09T12:00:00Z upstream 198.51.100.{}:443 timeout {}ms token={canary}\n",
+                (i % 200) + 1,
+                100 + i
+            ));
+        }
+        for i in 0..20 {
+            body.push_str(&format!("WARN distinct-warn-kind-{i:02} retry={i}\n"));
+        }
+        std::fs::write(&log_path, &body).unwrap();
+
+        let mut cfg = YinHealthProbeConfig::new("edge-storm", "relay");
+        cfg.log_specs = vec![LogFileSpec::parse(&format!("relay:{}", log_path.display())).unwrap()];
+        cfg.max_clusters_per_file = 4;
+        cfg.max_excerpts_per_file = 6;
+        cfg.max_excerpt_bytes = 192;
+
+        let engine = YinHealthProbeEngine::new(cfg, 15, 120);
+        let snap = engine.probe_from_sources(None, Vec::new()).await;
+        assert_eq!(snap.overall, Severity::Critical);
+        assert_eq!(snap.logs.len(), 1);
+        let log = &snap.logs[0];
+        assert_eq!(log.error_lines, 80);
+        assert_eq!(log.warn_lines, 20);
+        assert_eq!(log.recent_excerpts.len(), 6);
+        assert_eq!(log.anomaly_clusters.len(), 4);
+        assert!(log.dropped_clusters >= 16);
+        assert_eq!(log.anomaly_clusters[0].severity, Severity::Critical);
+        assert_eq!(log.anomaly_clusters[0].count, 80);
+        for cluster in &log.anomaly_clusters {
+            assert!(!cluster.pattern.contains(&canary));
+            assert!(!cluster.sample.contains(&canary));
+            assert!(cluster.sample.len() <= 192);
+        }
     }
 }

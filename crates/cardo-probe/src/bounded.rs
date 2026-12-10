@@ -1,4 +1,9 @@
 use anyhow::{Result, bail};
+#[cfg(test)]
+pub(crate) use cardo_core::anomaly::TRUNCATED_SUFFIX;
+pub(crate) use cardo_core::anomaly::{
+    scrub_and_bound, truncate_utf8_bounded as truncate_log_message, utf8_floor_boundary,
+};
 use cardo_core::model::{ProbeLogRecord, Severity};
 use cardo_core::redact::scrub_text;
 use chrono::Utc;
@@ -9,36 +14,6 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
 
 pub(crate) const MAX_TAIL_BYTES_PER_TICK: usize = 64 * 1024;
 pub(crate) const MAX_LOG_LINE_BYTES: usize = 4096;
-pub(crate) const TRUNCATED_SUFFIX: &str = "...[truncated]";
-
-pub(crate) fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
-    let mut idx = max_bytes.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-
-pub(crate) fn truncate_log_message(msg: &str, max_bytes: usize) -> String {
-    if msg.len() <= max_bytes {
-        return msg.to_string();
-    }
-    if max_bytes <= TRUNCATED_SUFFIX.len() {
-        let cut = floor_char_boundary(msg, max_bytes);
-        return msg.get(..cut).unwrap_or_default().to_string();
-    }
-    let prefix_budget = max_bytes.saturating_sub(TRUNCATED_SUFFIX.len());
-    let cut = floor_char_boundary(msg, prefix_budget);
-    let mut out = String::with_capacity(cut.saturating_add(TRUNCATED_SUFFIX.len()));
-    out.push_str(msg.get(..cut).unwrap_or_default());
-    out.push_str(TRUNCATED_SUFFIX);
-    out
-}
-
-pub(crate) fn scrub_and_bound(raw: &str, max_bytes: usize) -> String {
-    let clean = scrub_text(raw);
-    truncate_log_message(&clean, max_bytes)
-}
 
 pub(crate) fn build_redacted_log_record(
     service: &str,
@@ -53,50 +28,6 @@ pub(crate) fn build_redacted_log_record(
         service: service.to_string(),
         severity,
         message,
-    }
-}
-
-pub(crate) fn utf8_floor_boundary(buf: &[u8]) -> usize {
-    match std::str::from_utf8(buf) {
-        Ok(_) => buf.len(),
-        Err(err) => {
-            if err.error_len().is_none() {
-                err.valid_up_to()
-            } else {
-                let mut end = buf.len();
-                let mut back = 0usize;
-                while end > 0
-                    && back < 3
-                    && buf
-                        .get(end.saturating_sub(1))
-                        .copied()
-                        .is_some_and(|b| (b & 0b1100_0000) == 0b1000_0000)
-                {
-                    end -= 1;
-                    back += 1;
-                }
-                if end > 0
-                    && let Some(lead) = buf.get(end.saturating_sub(1)).copied()
-                    && (lead & 0b1100_0000) == 0b1100_0000
-                {
-                    let expected_len = if lead & 0b1111_1000 == 0b1111_0000 {
-                        4
-                    } else if lead & 0b1111_0000 == 0b1110_0000 {
-                        3
-                    } else if lead & 0b1110_0000 == 0b1100_0000 {
-                        2
-                    } else {
-                        1
-                    };
-                    if buf.len().saturating_sub(end.saturating_sub(1)) < expected_len {
-                        end -= 1;
-                    } else {
-                        return buf.len();
-                    }
-                }
-                if end == 0 { buf.len() } else { end }
-            }
-        }
     }
 }
 

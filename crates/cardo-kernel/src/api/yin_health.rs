@@ -176,4 +176,260 @@ mod tests {
         }
         assert_eq!(state.load_yin_health_snapshot().snapshot_seq, 32);
     }
+
+    #[tokio::test]
+    async fn api_probe_ingest_updates_arc_swap_projection_with_clustered_anomalies_and_queue_health()
+     {
+        use crate::api::probe::{api_probe_heartbeat_handler, api_probe_logs_handler};
+        use axum::body::Body;
+        use axum::extract::Request;
+        use cardo_core::crypto::sign_probe_payload;
+        use cardo_core::model::{ProbeLogBatch, ProbeLogRecord};
+
+        let dir = tempfile::tempdir().unwrap();
+        let probe_secret = "yin-integration-probe-secret-0123456789";
+        let secret_path = dir.path().join("probe.hmac");
+        write_file_0600(&secret_path, probe_secret.as_bytes()).unwrap();
+
+        let mut cfg = CardoConfig::default();
+        cfg.server.data_dir = dir.path().join("data");
+        cfg.ledger.accept_probe_logs = true;
+        cfg.identity.probe_hmac_secret =
+            Some(SecretRef::new(format!("file:{}", secret_path.display())));
+        let (state, _pulse_rx) = KernelState::initialize(cfg, None).unwrap();
+
+        let sign_req = |uri: &str, node: &str, nonce: &str, body: Vec<u8>| -> Request {
+            let ts = Utc::now().timestamp();
+            let sig = sign_probe_payload(probe_secret.as_bytes(), ts, nonce, &body).unwrap();
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .header("x-cardo-node", node)
+                .header("x-cardo-timestamp", ts.to_string())
+                .header("x-cardo-nonce", nonce)
+                .header("x-cardo-signature", sig)
+                .body(Body::from(body))
+                .unwrap()
+        };
+
+        let hb = make_heartbeat("edge-int-01", "relay", 40);
+        let hb_req = sign_req(
+            "/api/probe/heartbeat",
+            "edge-int-01",
+            "nonce-hb-1",
+            serde_json::to_vec(&hb).unwrap(),
+        );
+        let (hb_status, _) =
+            decode_json(api_probe_heartbeat_handler(State(Arc::clone(&state)), hb_req).await).await;
+        assert_eq!(hb_status, StatusCode::OK);
+
+        let canary = ["sk", "-", "kernelprobeclustersecret987654"].concat();
+        let mut records = Vec::new();
+        for i in 0..40 {
+            records.push(ProbeLogRecord {
+                ts: Utc::now(),
+                service: "relay-svc".to_string(),
+                severity: Severity::Critical,
+                message: format!(
+                    "ERROR upstream 198.51.100.{}:443 failed latency={}ms token={canary}",
+                    (i % 200) + 1,
+                    50 + i
+                ),
+            });
+        }
+        let batch = ProbeLogBatch {
+            node_id: "edge-int-01".to_string(),
+            sent_at: Utc::now(),
+            records,
+        };
+        let log_req = sign_req(
+            "/api/probe/logs",
+            "edge-int-01",
+            "nonce-log-1",
+            serde_json::to_vec(&batch).unwrap(),
+        );
+        let (log_status, _) =
+            decode_json(api_probe_logs_handler(State(Arc::clone(&state)), log_req).await).await;
+        assert_eq!(log_status, StatusCode::OK);
+
+        let resp = api_probe_health_handler(State(Arc::clone(&state)), HeaderMap::new()).await;
+        let (status, body) = decode_json(resp).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["data"]["snapshot_seq"], 2);
+        assert_eq!(body["data"]["node_count"], 1);
+        assert_eq!(body["data"]["total_probe_log_events"], 40);
+        assert_eq!(body["data"]["anomaly_probe_log_events"], 40);
+        assert_eq!(
+            body["data"]["anomaly_clusters"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(body["data"]["anomaly_clusters"][0]["count"], 40);
+        assert_eq!(body["data"]["queue_health"]["status"], "ok");
+        assert!(!body.to_string().contains(&canary));
+    }
+
+    #[tokio::test]
+    async fn chaos_malformed_and_oversized_probe_frames_never_block_yang_plane_or_leak_secrets() {
+        use crate::api::probe::{api_probe_heartbeat_handler, api_probe_logs_handler};
+        use axum::body::Body;
+        use axum::extract::Request;
+        use cardo_core::crypto::sign_probe_payload;
+        use cardo_core::model::{
+            ErrorClass, ProbeLogBatch, ProbeLogRecord, StreamEvent, StreamKind,
+        };
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let probe_secret = "yin-chaos-probe-secret-abcdef0123456789";
+        let secret_path = dir.path().join("probe.hmac");
+        write_file_0600(&secret_path, probe_secret.as_bytes()).unwrap();
+
+        let mut cfg = CardoConfig::default();
+        cfg.server.data_dir = dir.path().join("data");
+        cfg.server.max_request_body_bytes = 64 * 1024;
+        cfg.ledger.accept_probe_logs = true;
+        cfg.identity.probe_hmac_secret =
+            Some(SecretRef::new(format!("file:{}", secret_path.display())));
+        let (state, _pulse_rx) = KernelState::initialize(cfg, None).unwrap();
+
+        let secret_canary = ["sk", "-", "chaosframecanarysecret1234567890"].concat();
+        let chaos_state = Arc::clone(&state);
+        let canary_for_chaos = secret_canary.clone();
+        let chaos_writer = tokio::spawn(async move {
+            let sign_req = |uri: &str, node: &str, nonce: &str, body: Vec<u8>| -> Request {
+                let ts = Utc::now().timestamp();
+                let sig = sign_probe_payload(probe_secret.as_bytes(), ts, nonce, &body).unwrap();
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .header("x-cardo-node", node)
+                    .header("x-cardo-timestamp", ts.to_string())
+                    .header("x-cardo-nonce", nonce)
+                    .header("x-cardo-signature", sig)
+                    .body(Body::from(body))
+                    .unwrap()
+            };
+
+            let malformed_frames: Vec<Vec<u8>> = vec![
+                vec![0xff, 0xfe, 0x80, 0x00, 0xc3, 0x28],
+                b"{not-valid-json".to_vec(),
+                vec![b'A'; 96 * 1024],
+                format!("{{\"node_id\":\"edge-chaos\",\"bad\":\"{canary_for_chaos}\"}}")
+                    .into_bytes(),
+            ];
+
+            for (idx, frame) in malformed_frames.into_iter().enumerate() {
+                let req_hb = sign_req(
+                    "/api/probe/heartbeat",
+                    "edge-chaos",
+                    &format!("chaos-hb-{idx}"),
+                    frame.clone(),
+                );
+                let resp_hb =
+                    api_probe_heartbeat_handler(State(Arc::clone(&chaos_state)), req_hb).await;
+                assert!(resp_hb.status().is_client_error());
+                let (_, body_hb) = decode_json(resp_hb).await;
+                assert!(!body_hb.to_string().contains(&canary_for_chaos));
+
+                let req_log = sign_req(
+                    "/api/probe/logs",
+                    "edge-chaos",
+                    &format!("chaos-log-{idx}"),
+                    frame,
+                );
+                let resp_log =
+                    api_probe_logs_handler(State(Arc::clone(&chaos_state)), req_log).await;
+                assert!(resp_log.status().is_client_error());
+                let (_, body_log) = decode_json(resp_log).await;
+                assert!(!body_log.to_string().contains(&canary_for_chaos));
+            }
+
+            for burst in 0..40usize {
+                let mut records = Vec::with_capacity(4);
+                for k in 0..4usize {
+                    records.push(ProbeLogRecord {
+                        ts: Utc::now(),
+                        service: format!("svc-{}", (burst + k) % 3),
+                        severity: Severity::Critical,
+                        message: format!(
+                            "ERROR storm-pattern-{burst}-{k} 中文🦀 key={canary_for_chaos} {}",
+                            "z".repeat(512)
+                        ),
+                    });
+                }
+                let batch = ProbeLogBatch {
+                    node_id: "edge-chaos".to_string(),
+                    sent_at: Utc::now(),
+                    records,
+                };
+                let req = sign_req(
+                    "/api/probe/logs",
+                    "edge-chaos",
+                    &format!("chaos-storm-{burst}"),
+                    serde_json::to_vec(&batch).unwrap(),
+                );
+                let resp = api_probe_logs_handler(State(Arc::clone(&chaos_state)), req).await;
+                assert_eq!(resp.status(), StatusCode::OK);
+            }
+        });
+
+        let mut yang_readers = Vec::new();
+        for worker in 0..6 {
+            let st = Arc::clone(&state);
+            let canary_check = secret_canary.clone();
+            yang_readers.push(tokio::spawn(async move {
+                let mut prev_seq = 0u64;
+                for step in 0..64u64 {
+                    let started = Instant::now();
+                    let _rt = st.runtime.load();
+                    let snap = st.load_yin_health_snapshot();
+                    let elapsed = started.elapsed();
+                    assert!(
+                        elapsed < Duration::from_millis(50),
+                        "Yang read blocked for {elapsed:?}"
+                    );
+                    assert!(snap.snapshot_seq >= prev_seq);
+                    prev_seq = snap.snapshot_seq;
+                    assert!(snap.anomaly_clusters.len() <= 32);
+                    assert!(snap.nodes.len() <= 128);
+                    for cluster in &snap.anomaly_clusters {
+                        assert!(!cluster.pattern.contains(&canary_check));
+                        assert!(!cluster.sample.contains(&canary_check));
+                    }
+                    if step % 8 == 0 {
+                        st.emit_pulse(StreamEvent {
+                            ts: Utc::now(),
+                            req_id: format!("yang-{worker}-{step}"),
+                            source: "yang-plane".to_string(),
+                            endpoint_id: None,
+                            kind: StreamKind::GatewayPulse,
+                            severity: Severity::Ok,
+                            status: Some(200),
+                            err_class: ErrorClass::None,
+                            ttft_ms: Some(1),
+                            total_ms: Some(2),
+                            bytes: Some(64),
+                            redacted_summary: "yang ok".to_string(),
+                        });
+                    }
+                    tokio::task::yield_now().await;
+                }
+            }));
+        }
+
+        chaos_writer.await.unwrap();
+        for r in yang_readers {
+            r.await.unwrap();
+        }
+
+        let final_snap = state.load_yin_health_snapshot();
+        assert_eq!(final_snap.anomaly_clusters.len(), 32);
+        assert!(final_snap.dropped_anomaly_clusters > 0);
+        assert_eq!(final_snap.total_probe_log_events, 160);
+        assert_eq!(final_snap.anomaly_probe_log_events, 160);
+        let serialized = serde_json::to_string(&*final_snap).unwrap();
+        assert!(!serialized.contains(&secret_canary));
+    }
 }

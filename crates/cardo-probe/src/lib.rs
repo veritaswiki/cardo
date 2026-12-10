@@ -6,8 +6,12 @@ mod telemetry;
 mod transport;
 
 pub use backoff::BackoffState;
+pub use cardo_core::anomaly::{
+    AnomalyCluster, AnomalyRollupSummary, BoundedAnomalyRollup, normalize_error_fingerprint,
+};
 pub use health::{
-    YinHealthProbeConfig, YinHealthProbeEngine, YinHealthSnapshot, YinLogHealthSummary,
+    DEFAULT_MAX_CLUSTERS_PER_FILE, YinHealthProbeConfig, YinHealthProbeEngine, YinHealthSnapshot,
+    YinLogHealthSummary,
 };
 pub use tailer::{IncrementalLogTailer, LogFileSpec};
 pub use telemetry::collect_heartbeat;
