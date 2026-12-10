@@ -1,5 +1,7 @@
 //! Cardo unified personal network, ops & AI hub microkernel binary (`cardo`).
 
+mod logging;
+
 use anyhow::{Context, Result, bail};
 use cardo_core::CARDO_VERSION;
 use cardo_core::config::{CardoConfig, UpdateConfig};
@@ -11,8 +13,9 @@ use cardo_kernel::updater::{
     probe_local_daemon_health, run_self_update, verify_module_manifest_file,
 };
 use clap::{Args, Parser, Subcommand};
+use logging::{StructuredLogEvent, elapsed_ms, emit_lifecycle_event, init_logging};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Cardo unified hub microkernel (Yang/Yin dual-plane runtime).
 #[derive(Parser, Debug)]
@@ -223,12 +226,7 @@ fn build_bounded_runtime() -> Result<tokio::runtime::Runtime> {
 }
 
 fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "cardo=info,cardo_kernel=info".into()),
-        )
-        .init();
+    let _ = init_logging();
 
     let cli = Cli::parse();
 
@@ -246,14 +244,34 @@ fn main() -> Result<()> {
         };
     }
 
-    let mut cfg = load_config(cli.config.as_ref())?;
+    let startup_started = Instant::now();
+    let mut cfg = match load_config(cli.config.as_ref()) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            emit_lifecycle_event(&StructuredLogEvent::lifecycle(
+                "error",
+                "config_validation_failed",
+                Some(elapsed_ms(startup_started)),
+                Some("CONFIG_LOAD_FAILED"),
+            ));
+            return Err(err);
+        }
+    };
     if let Some(h) = cli.host {
         cfg.server.bind_host = h;
     }
     if let Some(p) = cli.port {
         cfg.server.port = p;
     }
-    cfg.validate()?;
+    if let Err(err) = cfg.validate() {
+        emit_lifecycle_event(&StructuredLogEvent::lifecycle(
+            "error",
+            "config_validation_failed",
+            Some(elapsed_ms(startup_started)),
+            Some("CONFIG_VALIDATION_FAILED"),
+        ));
+        return Err(err);
+    }
 
     let rt = build_bounded_runtime()?;
     rt.block_on(async move {
@@ -277,15 +295,54 @@ fn main() -> Result<()> {
             return Ok(());
         }
 
-        run_server(cfg, cli.config).await
+        emit_lifecycle_event(&StructuredLogEvent::lifecycle(
+            "info",
+            "service_starting",
+            Some(elapsed_ms(startup_started)),
+            None,
+        ));
+        if let Err(err) = run_server(cfg, cli.config).await {
+            emit_lifecycle_event(&StructuredLogEvent::lifecycle(
+                "error",
+                "service_start_failed",
+                Some(elapsed_ms(startup_started)),
+                Some("SERVER_RUNTIME_ERROR"),
+            ));
+            return Err(err);
+        }
+        Ok(())
     })
 }
 
 fn handle_validate(args: ValidateArgs) -> Result<()> {
-    let raw = std::fs::read_to_string(&args.config) // ASYNC-SYNC-OK: sync CLI-only path
-        .with_context(|| format!("failed reading config file {}", args.config.display()))?;
+    let started = Instant::now();
+    let raw = match std::fs::read_to_string(&args.config) // ASYNC-SYNC-OK: sync CLI-only path
+        .with_context(|| format!("failed reading config file {}", args.config.display()))
+    {
+        Ok(raw) => raw,
+        Err(err) => {
+            emit_lifecycle_event(&StructuredLogEvent::lifecycle(
+                "error",
+                "config_validation_failed",
+                Some(elapsed_ms(started)),
+                Some("CONFIG_READ_FAILED"),
+            ));
+            return Err(err);
+        }
+    };
     let cfg: CardoConfig =
-        serde_yaml::from_str(&raw).context("failed parsing YAML into CardoConfig")?;
+        match serde_yaml::from_str(&raw).context("failed parsing YAML into CardoConfig") {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                emit_lifecycle_event(&StructuredLogEvent::lifecycle(
+                    "error",
+                    "config_validation_failed",
+                    Some(elapsed_ms(started)),
+                    Some("CONFIG_PARSE_FAILED"),
+                ));
+                return Err(err);
+            }
+        };
     let report = cfg.validate_report();
     let sha256 = cfg.canonical_sha256().unwrap_or_default();
 
@@ -319,6 +376,12 @@ fn handle_validate(args: ValidateArgs) -> Result<()> {
     }
 
     if !report.valid {
+        emit_lifecycle_event(&StructuredLogEvent::lifecycle(
+            "error",
+            "config_validation_failed",
+            Some(elapsed_ms(started)),
+            Some("CONFIG_VALIDATION_FAILED"),
+        ));
         bail!(
             "config validation failed with {} error(s)",
             report.errors.len()
@@ -328,9 +391,21 @@ fn handle_validate(args: ValidateArgs) -> Result<()> {
 }
 
 async fn handle_self_update(args: SelfUpdateArgs) -> Result<()> {
+    let started = Instant::now();
     let (mut update_cfg, enforce_0600, local_server_addr) = match args.config.as_ref() {
         Some(path) => {
-            let cfg = CardoConfig::load_from_file(path)?;
+            let cfg = match CardoConfig::load_from_file(path) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    emit_lifecycle_event(&StructuredLogEvent::lifecycle(
+                        "error",
+                        "self_update_failed",
+                        Some(elapsed_ms(started)),
+                        Some("SELF_UPDATE_CONFIG_FAILED"),
+                    ));
+                    return Err(err);
+                }
+            };
             (
                 cfg.update,
                 cfg.vault.enforce_mode_0600,
@@ -379,7 +454,7 @@ async fn handle_self_update(args: SelfUpdateArgs) -> Result<()> {
     };
 
     let check_only = args.check || (!args.apply && !args.rollback);
-    let outcome = run_self_update(&SelfUpdateOptions {
+    let outcome = match run_self_update(&SelfUpdateOptions {
         component: "cardo".to_string(),
         current_version: CARDO_VERSION.to_string(),
         config: update_cfg,
@@ -394,7 +469,19 @@ async fn handle_self_update(args: SelfUpdateArgs) -> Result<()> {
         github_token,
         verify_staged_binary: true,
     })
-    .await?;
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            emit_lifecycle_event(&StructuredLogEvent::lifecycle(
+                "error",
+                "self_update_failed",
+                Some(elapsed_ms(started)),
+                Some("SELF_UPDATE_FAILED"),
+            ));
+            return Err(err);
+        }
+    };
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&outcome)?);
