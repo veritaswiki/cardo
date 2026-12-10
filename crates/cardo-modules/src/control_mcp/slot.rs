@@ -1,7 +1,7 @@
 use super::{
     DefaultControlMcp, MAX_CONTROL_MCP_FILE_BYTES, MAX_PROPOSED_YAML_BYTES, MAX_STORED_PLANS,
-    MCP_PROTOCOL_VERSION, StoredPlan, load_persisted_plans, load_persisted_plans_async,
-    read_regular_text_bounded_async,
+    MCP_PROTOCOL_VERSION, StoredPlan, control_mcp_manifest_sha256, load_persisted_plans,
+    load_persisted_plans_async, read_regular_text_bounded_async,
 };
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -49,7 +49,8 @@ impl ControlMcpSlot for DefaultControlMcp {
                         },
                         "serverInfo": {
                             "name": "cardo-control-mcp",
-                            "version": CARDO_VERSION
+                            "version": CARDO_VERSION,
+                            "manifestSha256": control_mcp_manifest_sha256()
                         }
                     }),
                 ),
