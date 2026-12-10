@@ -1,7 +1,3 @@
-/**
- * Node hardware, CPU/RAM/disk telemetry, and systemd unit detail drawer extracted from NetworkView.
- */
-
 import {
   formatBytes,
   formatLatencyMs,
@@ -10,11 +6,7 @@ import {
   formatUptime,
   severityTone,
 } from "../lib/format.ts";
-import type {
-  HealthStatus,
-  NodeStatus,
-  ServiceUnitStatus,
-} from "../types/cardo.ts";
+import type { HealthStatus, NodeStatus, ServiceUnitStatus } from "../types/cardo.ts";
 import { Drawer } from "./Drawer.tsx";
 import {
   Badge,
@@ -26,31 +18,40 @@ import {
   StatusDot,
 } from "./Primitives.tsx";
 
+type Tone = "ok" | "warn" | "crit";
+
 const STEAL_WARN_PCT = 20;
 const STEAL_CRIT_PCT = 35;
+const isFiniteNum = (n: number | null | undefined): n is number =>
+  typeof n === "number" && Number.isFinite(n);
+const clampPct = (n: number): number =>
+  Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : 0;
+const fmtFixed = (n: number | null, digits: number): string =>
+  isFiniteNum(n) ? n.toFixed(digits) : "—";
 
 export function stealBadgeTone(pct: number | null): "warn" | "crit" | null {
-  if (pct === null) return null;
-  if (pct >= STEAL_CRIT_PCT) return "crit";
-  return pct >= STEAL_WARN_PCT ? "warn" : null;
+  if (!isFiniteNum(pct)) return null;
+  return pct >= STEAL_CRIT_PCT ? "crit" : pct >= STEAL_WARN_PCT ? "warn" : null;
 }
 
-export function utilTone(pct: number): "ok" | "warn" | "crit" {
+export function utilTone(pct: number): Tone {
+  if (!Number.isFinite(pct)) return "ok";
   return pct >= 85 ? "crit" : pct >= 65 ? "warn" : "ok";
 }
 
-export function nodeTone(node: NodeStatus): "ok" | "warn" | "crit" {
+export function nodeTone(node: NodeStatus): Tone {
+  const steal = stealBadgeTone(node.cpu_steal_pct);
   if (
     !node.reachable ||
     node.error ||
-    (node.cpu_steal_pct !== null && node.cpu_steal_pct >= STEAL_CRIT_PCT) ||
+    steal === "crit" ||
     node.disks.some((d) => d.severity === "critical")
   ) {
     return "crit";
   }
   if (
     node.tailscale_relay ||
-    (node.cpu_steal_pct !== null && node.cpu_steal_pct >= STEAL_WARN_PCT) ||
+    steal === "warn" ||
     node.disks.some((d) => d.severity === "warn") ||
     node.services.some((s) => !s.active)
   ) {
@@ -64,84 +65,58 @@ export function nodeHealth(node: NodeStatus): HealthStatus {
   return tone === "ok" ? "healthy" : tone === "warn" ? "degraded" : "unhealthy";
 }
 
-export function nodeTileDotTone(node: NodeStatus): "ok" | "warn" | "crit" {
-  if (!node.reachable || node.error) {
-    return "crit";
-  }
-  const full = nodeTone(node);
-  return full === "ok" ? "ok" : "warn";
+export function nodeTileDotTone(node: NodeStatus): Tone {
+  if (!node.reachable || node.error) return "crit";
+  return nodeTone(node) === "ok" ? "ok" : "warn";
 }
 
-export function nodeToneLabel(tone: "ok" | "warn" | "crit"): string {
-  return tone === "ok"
-    ? "Node healthy"
-    : tone === "warn"
-      ? "Node degraded"
-      : "Node critical";
+export function nodeToneLabel(tone: Tone): string {
+  return tone === "ok" ? "Node healthy" : tone === "warn" ? "Node degraded" : "Node critical";
 }
 
 export function nodeRttLabel(node: NodeStatus): string {
-  if (node.rtt_ms !== null) return formatLatencyMs(node.rtt_ms);
+  if (isFiniteNum(node.rtt_ms)) return formatLatencyMs(node.rtt_ms);
   if (!node.reachable) return "offline";
   return node.source === "local" ? "local" : "—";
 }
 
-export function unitTone(unit: ServiceUnitStatus): "ok" | "warn" | "crit" {
-  const st = unit.state.toLowerCase();
-  if (!unit.active || st === "failed" || st === "inactive" || st === "dead") {
-    return "crit";
-  }
-  if (st === "degraded" || st === "activating" || st === "reloading") {
-    return "warn";
-  }
+export function unitTone(unit: ServiceUnitStatus): Tone {
+  const st = unit.state.trim().toLowerCase();
+  if (!unit.active || st === "failed" || st === "inactive" || st === "dead") return "crit";
+  if (st === "degraded" || st === "activating" || st === "reloading") return "warn";
   return "ok";
 }
 
 export function totalCpuPct(node: NodeStatus): number | null {
   if (node.cpu_user_pct === null && node.cpu_system_pct === null) return null;
-  return Math.min(
-    100,
-    Math.max(
-      0,
-      (node.cpu_user_pct ?? 0) +
-        (node.cpu_system_pct ?? 0) +
-        (node.cpu_steal_pct ?? 0),
-    ),
-  );
+  const sum = (node.cpu_user_pct ?? 0) + (node.cpu_system_pct ?? 0) + (node.cpu_steal_pct ?? 0);
+  return Number.isFinite(sum) ? clampPct(sum) : null;
 }
 
 export function memUsagePct(node: NodeStatus): number | null {
-  if (
-    node.mem_used_mib === null ||
-    node.mem_total_mib === null ||
-    node.mem_total_mib <= 0
-  ) {
+  if (!isFiniteNum(node.mem_used_mib) || !isFiniteNum(node.mem_total_mib) || node.mem_total_mib <= 0) {
     return null;
   }
   return Math.min(100, Math.max(0, (node.mem_used_mib / node.mem_total_mib) * 100));
 }
 
-export function NodeDetailDrawer({
-  node,
-  onClose,
-}: {
-  node: NodeStatus;
-  onClose: () => void;
-}) {
+export function NodeDetailDrawer({ node, onClose }: { node: NodeStatus; onClose: () => void }) {
   const tone = nodeTone(node);
   const cpuPct = totalCpuPct(node);
   const memPct = memUsagePct(node);
   const stealTone = stealBadgeTone(node.cpu_steal_pct);
+  const pathValue = !node.reachable
+    ? "Unreachable"
+    : `${node.tailscale_relay ? `Relay (${node.tailscale_relay})` : "Direct"} · ${formatLatencyMs(node.rtt_ms)}`;
+  const memValue =
+    isFiniteNum(node.mem_used_mib) && isFiniteNum(node.mem_total_mib)
+      ? `${node.mem_used_mib} / ${node.mem_total_mib} MiB`
+      : "—";
 
   return (
     <Drawer
       title={node.display_name}
-      titlePrefix={
-        <StatusDot
-          tone={nodeTileDotTone(node)}
-          label={nodeToneLabel(tone)}
-        />
-      }
+      titlePrefix={<StatusDot tone={nodeTileDotTone(node)} label={nodeToneLabel(tone)} />}
       titleSuffix={
         <MetaText tone="muted" mono>
           {node.role}
@@ -163,14 +138,7 @@ export function NodeDetailDrawer({
         <h4 class="section-eyebrow">Compute &amp; Connectivity</h4>
         <dl class="kv-grid">
           <KvItem label="Tailscale IP" value={node.tailscale_ip ?? "local"} />
-          <KvItem
-            label="Path / RTT"
-            value={
-              !node.reachable
-                ? "Unreachable"
-                : `${node.tailscale_relay ? `Relay (${node.tailscale_relay})` : "Direct"} · ${formatLatencyMs(node.rtt_ms)}`
-            }
-          />
+          <KvItem label="Path / RTT" value={pathValue} />
           <KvItem
             label="CPU User / Sys"
             value={`${formatPct(node.cpu_user_pct)} / ${formatPct(node.cpu_system_pct)}`}
@@ -195,9 +163,9 @@ export function NodeDetailDrawer({
               )
             }
           >
-            {node.cpu_steal_pct !== null ? (
+            {isFiniteNum(node.cpu_steal_pct) ? (
               <MicroBar
-                ratio={node.cpu_steal_pct / 100}
+                ratio={clampPct(node.cpu_steal_pct) / 100}
                 tone={stealTone ?? "ok"}
                 label={`CPU steal ${node.cpu_steal_pct.toFixed(1)}%`}
               />
@@ -205,16 +173,9 @@ export function NodeDetailDrawer({
           </KvItem>
           <KvItem
             label="Load 1m / Cores"
-            value={`${node.load_1m !== null ? node.load_1m.toFixed(2) : "—"} / ${node.cpu_cores ?? "—"}`}
+            value={`${fmtFixed(node.load_1m, 2)} / ${node.cpu_cores ?? "—"}`}
           />
-          <KvItem
-            label="Memory"
-            value={
-              node.mem_used_mib !== null && node.mem_total_mib !== null
-                ? `${node.mem_used_mib} / ${node.mem_total_mib} MiB`
-                : "—"
-            }
-          >
+          <KvItem label="Memory" value={memValue}>
             {memPct !== null ? (
               <MicroBar
                 ratio={memPct / 100}
@@ -225,7 +186,7 @@ export function NodeDetailDrawer({
           </KvItem>
           <KvItem
             label="Agent RSS"
-            value={node.rss_kib !== null ? formatBytes(node.rss_kib * 1024) : "—"}
+            value={isFiniteNum(node.rss_kib) ? formatBytes(node.rss_kib * 1024) : "—"}
           />
           <KvItem label="Uptime" value={formatUptime(node.uptime_secs)} />
         </dl>
@@ -237,25 +198,26 @@ export function NodeDetailDrawer({
           <EmptyState text="No disk telemetry reported for this node." />
         ) : (
           <div class="disk-list">
-            {node.disks.map((disk) => (
-              <div key={`${disk.mount}-${disk.filesystem}`} class="disk-item">
-                <div class="disk-item-head">
-                  <span class="mono cell-primary">
-                    {disk.mount}{" "}
-                    <span class="cell-sub">({disk.filesystem})</span>
-                  </span>
-                  <span class="mono">
-                    {disk.used_gib.toFixed(1)} / {disk.total_gib.toFixed(1)} GiB (
-                    {disk.used_pct}%)
-                  </span>
+            {node.disks.map((disk) => {
+              const diskPct = clampPct(disk.used_pct);
+              return (
+                <div key={`${disk.mount}-${disk.filesystem}`} class="disk-item">
+                  <div class="disk-item-head">
+                    <span class="mono cell-primary">
+                      {disk.mount} <span class="cell-sub">({disk.filesystem})</span>
+                    </span>
+                    <span class="mono">
+                      {fmtFixed(disk.used_gib, 1)} / {fmtFixed(disk.total_gib, 1)} GiB ({diskPct}%)
+                    </span>
+                  </div>
+                  <MicroBar
+                    ratio={diskPct / 100}
+                    tone={severityTone(disk.severity)}
+                    label={`${disk.mount} disk usage ${diskPct}%`}
+                  />
                 </div>
-                <MicroBar
-                  ratio={disk.used_pct / 100}
-                  tone={severityTone(disk.severity)}
-                  label={`${disk.mount} disk usage ${disk.used_pct}%`}
-                />
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </section>
@@ -266,39 +228,31 @@ export function NodeDetailDrawer({
           <EmptyState text="No systemd units monitored on this node." />
         ) : (
           <div class="unit-list">
-            {node.services.map((unit) => {
-              const uTone = unitTone(unit);
-              return (
-                <div key={`${unit.scope}:${unit.name}`} class="unit-row">
-                  <div class="unit-ident">
-                    <StatusDot tone={uTone} label={`Unit ${unit.state}`} />
-                    <span class="mono cell-primary unit-name" title={unit.name}>
-                      {unit.name}
-                    </span>
-                    <MetaText tone="muted" mono>
-                      {unit.scope}
-                    </MetaText>
-                  </div>
-                  <div class="unit-metrics mono">
-                    <span>{unit.state}</span>
-                    <span class="cell-sub">
-                      {unit.memory_mib !== null
-                        ? `${unit.memory_mib.toFixed(1)} MiB`
-                        : "—"}
-                    </span>
-                    <span class="cell-sub">
-                      {unit.latency_ms !== null
-                        ? formatLatencyMs(unit.latency_ms)
-                        : "—"}
-                    </span>
-                  </div>
+            {node.services.map((unit) => (
+              <div key={`${unit.scope}:${unit.name}`} class="unit-row">
+                <div class="unit-ident">
+                  <StatusDot tone={unitTone(unit)} label={`Unit ${unit.state}`} />
+                  <span class="mono cell-primary unit-name" title={unit.name}>
+                    {unit.name}
+                  </span>
+                  <MetaText tone="muted" mono>
+                    {unit.scope}
+                  </MetaText>
                 </div>
-              );
-            })}
+                <div class="unit-metrics mono">
+                  <span>{unit.state}</span>
+                  <span class="cell-sub">
+                    {isFiniteNum(unit.memory_mib) ? `${unit.memory_mib.toFixed(1)} MiB` : "—"}
+                  </span>
+                  <span class="cell-sub">
+                    {isFiniteNum(unit.latency_ms) ? formatLatencyMs(unit.latency_ms) : "—"}
+                  </span>
+                </div>
+              </div>
+            ))}
           </div>
         )}
       </section>
     </Drawer>
   );
 }
-

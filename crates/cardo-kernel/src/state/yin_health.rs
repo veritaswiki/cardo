@@ -23,6 +23,14 @@ pub struct YinNodeHealthSummary {
     pub last_seen: DateTime<Utc>,
 }
 
+impl YinNodeHealthSummary {
+    pub(crate) fn is_unhealthy(&self) -> bool {
+        !self.reachable
+            || matches!(self.disk_severity, Severity::Warn | Severity::Critical)
+            || self.active_services < self.total_services
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct YinHealthProjection {
@@ -43,22 +51,36 @@ pub struct YinHealthProjection {
     pub alerts: Vec<AlertBannerItem>,
 }
 
+fn summarize_disks_and_services<D, S>(
+    disks: &[D],
+    disk_fn: impl Fn(&D) -> (u8, Severity),
+    services: &[S],
+    svc_active: impl Fn(&S) -> bool,
+) -> (Option<u8>, Severity, usize, usize) {
+    let (max_pct, sev) =
+        disks
+            .iter()
+            .map(disk_fn)
+            .fold((None::<u8>, Severity::Ok), |(m, s), (p, ds)| {
+                (
+                    Some(m.map_or(p, |cur| cur.max(p))),
+                    Severity::max_severity(s, ds),
+                )
+            });
+    (
+        max_pct,
+        sev,
+        services.iter().filter(|s| svc_active(s)).count(),
+        services.len(),
+    )
+}
+
 impl YinHealthProjection {
     pub fn initial(rss_kib: Option<u64>) -> Self {
         Self {
             status: "initializing".to_string(),
-            overall: Severity::Unknown,
-            generated_at: Utc::now(),
-            snapshot_seq: 0,
             initialized: false,
-            node_count: 0,
-            reachable_nodes: 0,
-            unhealthy_nodes: 0,
-            active_streams: 0,
-            dropped_events: 0,
-            rss_kib,
-            nodes: Vec::new(),
-            alerts: Vec::new(),
+            ..Self::finalize(0, Severity::Unknown, Vec::new(), Vec::new(), 0, 0, rss_kib)
         }
     }
 
@@ -70,16 +92,18 @@ impl YinHealthProjection {
         dropped_events: u64,
         rss_kib: Option<u64>,
     ) -> Self {
-        let mut nodes: Vec<YinNodeHealthSummary> = net
+        let mut nodes: Vec<_> = net
             .nodes
             .iter()
             .take(MAX_YIN_PROJECTION_NODES)
             .map(|n| {
-                let disk_max_used_pct = n.disks.iter().map(|d| d.used_pct).max();
-                let disk_severity = n.disks.iter().fold(Severity::Ok, |acc, d| {
-                    Severity::max_severity(acc, d.severity)
-                });
-                let active_services = n.services.iter().filter(|s| s.active).count();
+                let (disk_max_used_pct, disk_severity, active_services, total_services) =
+                    summarize_disks_and_services(
+                        &n.disks,
+                        |d| (d.used_pct, d.severity),
+                        &n.services,
+                        |s| s.active,
+                    );
                 YinNodeHealthSummary {
                     node_id: scrub_text(&n.id),
                     role: scrub_text(&n.role),
@@ -91,14 +115,13 @@ impl YinHealthProjection {
                     disk_max_used_pct,
                     disk_severity,
                     active_services,
-                    total_services: n.services.len(),
+                    total_services,
                     last_seen: n.last_seen,
                 }
             })
             .collect();
         nodes.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-
-        let alerts: Vec<AlertBannerItem> = hub
+        let alerts = hub
             .alerts
             .iter()
             .take(MAX_YIN_PROJECTION_ALERTS)
@@ -111,7 +134,6 @@ impl YinHealthProjection {
                 ts: a.ts,
             })
             .collect();
-
         Self::finalize(
             snapshot_seq,
             hub.overall,
@@ -131,14 +153,15 @@ impl YinHealthProjection {
         dropped_events: u64,
         rss_kib: Option<u64>,
     ) -> Self {
-        let disk_max_used_pct = hb.disks.iter().map(|d| d.used_pct).max();
-        let disk_severity = hb.disks.iter().fold(Severity::Ok, |acc, d| {
-            Severity::max_severity(acc, d.severity)
-        });
-        let active_services = hb.services.iter().filter(|s| s.active).count();
+        let (disk_max_used_pct, disk_severity, active_services, total_services) =
+            summarize_disks_and_services(
+                &hb.disks,
+                |d| (d.used_pct, d.severity),
+                &hb.services,
+                |s| s.active,
+            );
         let clean_id = scrub_text(&hb.node_id);
-
-        let updated_node = YinNodeHealthSummary {
+        let node = YinNodeHealthSummary {
             node_id: clean_id.clone(),
             role: scrub_text(&hb.role),
             reachable: true,
@@ -149,32 +172,29 @@ impl YinHealthProjection {
             disk_max_used_pct,
             disk_severity,
             active_services,
-            total_services: hb.services.len(),
+            total_services,
             last_seen: hb.timestamp,
         };
-
         let mut nodes = self.nodes.clone();
         if let Some(existing) = nodes.iter_mut().find(|n| n.node_id == clean_id) {
-            *existing = updated_node;
+            *existing = node;
         } else if nodes.len() < MAX_YIN_PROJECTION_NODES {
-            nodes.push(updated_node);
+            nodes.push(node);
         }
         nodes.sort_by(|a, b| a.node_id.cmp(&b.node_id));
-
-        let base_overall = if self.initialized {
+        let base = if self.initialized {
             self.overall
         } else {
             Severity::Ok
         };
-        let overall = nodes.iter().fold(base_overall, |acc, n| {
-            let svc_sev = if n.total_services > n.active_services {
+        let overall = nodes.iter().fold(base, |acc, n| {
+            let svc = if n.total_services > n.active_services {
                 Severity::Warn
             } else {
                 Severity::Ok
             };
-            Severity::max_severity(acc, Severity::max_severity(n.disk_severity, svc_sev))
+            Severity::max_severity(acc, Severity::max_severity(n.disk_severity, svc))
         });
-
         Self::finalize(
             snapshot_seq,
             overall,
@@ -195,33 +215,20 @@ impl YinHealthProjection {
         dropped_events: u64,
         rss_kib: Option<u64>,
     ) -> Self {
-        let node_count = nodes.len();
-        let reachable_nodes = nodes.iter().filter(|n| n.reachable).count();
-        let unhealthy_nodes = nodes
-            .iter()
-            .filter(|n| {
-                !n.reachable
-                    || matches!(n.disk_severity, Severity::Warn | Severity::Critical)
-                    || n.active_services < n.total_services
-            })
-            .count();
         let status = match overall {
             Severity::Critical => "critical",
             Severity::Warn => "warn",
-            Severity::Ok => "ok",
-            Severity::Unknown => "ok",
-        }
-        .to_string();
-
+            Severity::Ok | Severity::Unknown => "ok",
+        };
         Self {
-            status,
+            status: status.to_string(),
             overall,
             generated_at: Utc::now(),
             snapshot_seq,
             initialized: true,
-            node_count,
-            reachable_nodes,
-            unhealthy_nodes,
+            node_count: nodes.len(),
+            reachable_nodes: nodes.iter().filter(|n| n.reachable).count(),
+            unhealthy_nodes: nodes.iter().filter(|n| n.is_unhealthy()).count(),
             active_streams,
             dropped_events,
             rss_kib,
@@ -230,3 +237,7 @@ impl YinHealthProjection {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "yin_health_tests.rs"]
+mod tests;

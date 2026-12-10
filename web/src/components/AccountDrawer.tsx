@@ -20,6 +20,26 @@ import { Drawer } from "./Drawer.tsx";
 import type { AccountDrawerSection } from "./OperatorAccountButton.tsx";
 import { EmptyState, InlineBanner, MetaText, SectionHeader } from "./Primitives.tsx";
 
+export function isAbortError(err: unknown): boolean {
+  return err instanceof Error && err.name === "AbortError";
+}
+
+export function formatErrorMessage(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message.trim().length > 0 ? err.message : fallback;
+}
+
+export function unauthenticatedSession(session: AuthSessionState): AuthSessionState {
+  return { ...session, authenticated: false, user: null };
+}
+
+export function accountDrawerTitle(user: AuthSessionState["user"]): string {
+  return user ? user.display_name?.trim() || user.username : "Operator account";
+}
+
+export function accountDrawerSubtitle(user: AuthSessionState["user"]): string | undefined {
+  return user ? `@${user.username}${user.email ? ` · ${user.email}` : ""}` : undefined;
+}
+
 export interface AccountDrawerProps {
   open: boolean;
   session: AuthSessionState;
@@ -41,7 +61,6 @@ export function AccountDrawer({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [confirmId, setConfirmId] = useState<string | null>(null);
-
   const [tokens, setTokens] = useState<ApiTokenView[]>([]);
   const [tokName, setTokName] = useState("");
   const [tokScopes, setTokScopes] = useState<string[]>(["mcp:read", "models:invoke"]);
@@ -49,10 +68,15 @@ export function AccountDrawer({
   const [tokExp, setTokExp] = useState("90");
   const [newTok, setNewTok] = useState<ApiTokenCreated | null>(null);
   const [sessions, setSessions] = useState<UserSessionView[]>([]);
-
-  const mountedRef = useRef<boolean>(false);
+  const mountedRef = useRef(false);
   const mutationCtrlRef = useRef<AbortController | null>(null);
   const { copiedKey, copyError, copy, clearCopyError } = useCopyFeedback();
+
+  function clearFeedback() {
+    setError(null);
+    setNotice(null);
+    setConfirmId(null);
+  }
 
   useEffect(() => {
     mountedRef.current = true;
@@ -67,9 +91,7 @@ export function AccountDrawer({
     setNewTok(null);
     if (!open) return;
     setTab(initialSection);
-    setError(null);
-    setNotice(null);
-    setConfirmId(null);
+    clearFeedback();
     clearCopyError();
   }, [open, initialSection, clearCopyError]);
 
@@ -88,9 +110,7 @@ export function AccountDrawer({
           });
     void load
       .catch((err) => {
-        if (!ctrl.signal.aborted) {
-          setError(err instanceof Error ? err.message : "Failed to load account data.");
-        }
+        if (!ctrl.signal.aborted) setError(formatErrorMessage(err, "Failed to load account data."));
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setLoading(false);
@@ -108,12 +128,8 @@ export function AccountDrawer({
     try {
       await fn(ctrl.signal);
     } catch (err) {
-      if (
-        mountedRef.current &&
-        !ctrl.signal.aborted &&
-        !(err instanceof Error && err.name === "AbortError")
-      ) {
-        setError(err instanceof Error ? err.message : fallback);
+      if (mountedRef.current && !ctrl.signal.aborted && !isAbortError(err)) {
+        setError(formatErrorMessage(err, fallback));
       }
     } finally {
       if (mutationCtrlRef.current === ctrl) {
@@ -124,29 +140,42 @@ export function AccountDrawer({
   }
 
   if (!open) return null;
-  const user = session.user;
+
+  const signOut = () =>
+    void run(async (signal) => {
+      const r = await postLogout(signal);
+      if (!mountedRef.current || signal.aborted) return;
+      onSessionChange(r.data);
+      onClose();
+    }, "Failed to sign out.");
+
+  const revokeSession = (s: UserSessionView) =>
+    void run(async (signal) => {
+      await deleteUserSession(s.id, signal);
+      if (!mountedRef.current || signal.aborted) return;
+      if (s.current) {
+        const nextSession = await fetchAuthSession(signal).then(
+          (r) => r.data,
+          () => unauthenticatedSession(session),
+        );
+        if (!mountedRef.current || signal.aborted) return;
+        onSessionChange(nextSession);
+        onClose();
+        return;
+      }
+      setSessions((p) => p.filter((x) => x.id !== s.id));
+      setNotice("Session revoked.");
+    }, "Failed to revoke session.");
 
   return (
     <Drawer
       onClose={onClose}
-      title={user ? `${user.display_name || user.username}` : "Operator account"}
-      subtitle={user ? `@${user.username}${user.email ? ` · ${user.email}` : ""}` : undefined}
+      title={accountDrawerTitle(session.user)}
+      subtitle={accountDrawerSubtitle(session.user)}
       width="wide"
       entity="account-drawer"
       titleSuffix={
-        <button
-          type="button"
-          class="btn btn-ghost btn-sm"
-          disabled={busy}
-          onClick={() =>
-            void run(async (signal) => {
-              const r = await postLogout(signal);
-              if (!mountedRef.current || signal.aborted) return;
-              onSessionChange(r.data);
-              onClose();
-            }, "Failed to sign out.")
-          }
-        >
+        <button type="button" class="btn btn-ghost btn-sm" disabled={busy} onClick={signOut}>
           Sign out
         </button>
       }
@@ -161,9 +190,7 @@ export function AccountDrawer({
             class={tab === id ? "segment-btn segment-btn-active" : "segment-btn"}
             onClick={() => {
               setTab(id);
-              setError(null);
-              setNotice(null);
-              setConfirmId(null);
+              clearFeedback();
             }}
           >
             {label}
@@ -218,43 +245,13 @@ export function AccountDrawer({
                       type="button"
                       class="btn btn-ghost btn-sm"
                       disabled={busy}
-                      onClick={() =>
-                        void run(async (signal) => {
-                          await deleteUserSession(s.id, signal);
-                          if (!mountedRef.current || signal.aborted) return;
-                          if (s.current) {
-                            let nextSession: AuthSessionState = {
-                              ...session,
-                              authenticated: false,
-                              user: null,
-                            };
-                            try {
-                              const refreshed = await fetchAuthSession(signal);
-                              nextSession = refreshed.data;
-                            } catch {
-                              nextSession = {
-                                ...session,
-                                authenticated: false,
-                                user: null,
-                              };
-                            }
-                            if (!mountedRef.current || signal.aborted) return;
-                            onSessionChange(nextSession);
-                            onClose();
-                            return;
-                          }
-                          setSessions((p) => p.filter((x) => x.id !== s.id));
-                          setNotice("Session revoked.");
-                        }, "Failed to revoke session.")
-                      }
+                      onClick={() => revokeSession(s)}
                     >
                       {s.current ? "Sign out" : "Revoke"}
                     </button>
                   }
                 >
-                  <span class="cell-primary">
-                    {s.current ? "Current session" : "Operator session"}
-                  </span>
+                  <span class="cell-primary">{s.current ? "Current session" : "Operator session"}</span>
                   <span class="cell-sub mono">
                     {s.user_agent ? `${s.user_agent} · ` : ""}
                     last seen {formatRelativeTime(s.last_seen_at)} · expires{" "}
